@@ -15,9 +15,16 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 ## Host configuration drift coverage (2026-11-28)
 
 
+## Shared agent hooks (owner request 2026-11-28)
+
+- [x] Track the shared Claude and Codex hooks in dotfiles and install them everywhere: scripts moved into bin/ with tests, bin/src/agent-hooks.json lists links, registrations and retired hooks, install-agent-hooks links each canonical path and syncs settings; installed and verified on Thelio, the Mac, the WSL host and the Framework, which retired the Mac's no-op block-git and jj-orphan-check registrations (context: docs/agent-hooks.md; done 2026-11-28 18:33 EST; commits 7224f6a, a8db381).
+- [ ] Proposed, awaiting owner go-ahead: warn when a machine's agent settings drift from bin/src/agent-hooks.json (repo-awareness or a session hook running install-agent-hooks --check), so a hook wired by editing one machine's settings file is caught.
+- [ ] Owner decision: install shellcheck on the Mac and the WSL host; without it shellcheck-gate-hook does not lint there (it fails open with a notice).
+- [ ] Owner decision: update ~/Code/llm_skills on the Mac (1 uncommitted change), the WSL host and the Framework (5 uncommitted changes), 48 to 79 commits behind, and clone llmsend on the WSL host, then rerun install-agent-hooks so the skipped hooks register.
+
+
 ## Dotfiles cleanup (owner request 2026-11-28)
 
-- [x] Keep startup identical on macOS and Linux: the session helper moved to .bashrc, duplicated version and AWK checks left .bash_profile, and the debug-or-progress precedence bug is fixed in three files; GNU sed is still chosen twice, see recommendation 2 (context: docs/plan_context/dotfiles-cleanup.md; done 2026-11-28 02:05 EST; commit ef86777).
 - [x] Make .profile POSIX: Bash-only parts gated behind in_bash, the duplicate capture.bash source removed, and profile_posix_test runs it under dash (context: docs/plan_context/dotfiles-cleanup.md; done 2026-11-28 02:05 EST; commit ef86777).
 - [x] Delete every LM Studio and Homebrew remnant from the startup files, commented-out ones included, plus install hints in scripts and two Homebrew helper scripts (done 2026-11-28 02:05 EST; commit ef86777).
 - [x] Sanity-check .envconfig: NODE_PATH removed, truthy sourced only when missing, the duplicate LANG removed from .bashrc, certificate fallback order documented; macOS TMPDIR left for the owner as recommendation 9 (context: docs/plan_context/dotfiles-cleanup.md; done 2026-11-28 02:05 EST; commit ef86777).
