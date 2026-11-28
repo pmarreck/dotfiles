@@ -97,6 +97,25 @@ run_case "command with rm substring"          'echo perform-action'             
 run_case "rmdir is not rm"                    'rmdir /tmp/foo'                                              ALLOWED
 run_case "rm as 3rd word"                     'echo something rm'                                           ALLOWED
 
+# --- Should ALLOW: separators and # inside quotes (data, not shell syntax) ---
+run_case "grep alternation single-quoted"     "grep -c 'keep\\|rm -r' notes.txt"                            ALLOWED
+run_case "sed pipe delimiter single-quoted"   'sed -i '\''s|rm -rf "$d"|rm-safe "$d"|'\'' f'               ALLOWED
+run_case "sed slash delimiter single-quoted"  'sed -i '\''s/ rm -rf "$d"/ rm-safe "$d"/'\'' f'              ALLOWED
+run_case "double-quoted ; rm"                 'echo "a; rm b"'                                              ALLOWED
+run_case "single-quoted (rm"                  "echo '(rm foo)'"                                             ALLOWED
+run_case "double-quoted && rm"                'echo "a && rm b"'                                            ALLOWED
+run_case "double-quoted || rm"                'echo "a || rm b"'                                            ALLOWED
+run_case "double-quoted escaped quote ; rm"   'echo "escaped \"quote; rm x\""'                              ALLOWED
+run_case "escaped semicolon outside quotes"   'echo a\; rm b'                                               ALLOWED
+run_case "multiline single-quoted rm"         $'printf "%s\\n" \x27line 1\nrm -rf /tmp/foo\nline 3\x27'     ALLOWED
+
+# --- Should still BLOCK: real rm around/inside executable quote contexts ---
+run_case "real rm after quoted hash"          'echo "foo # bar"; rm x'                                      BLOCKED
+run_case "real rm inside double-quoted \$()"  'echo "$(rm /tmp/foo)"'                                       BLOCKED
+run_case "real rm after quoted alternation"   "grep 'keep\\|rm' f && rm x"                                  BLOCKED
+run_case "real rm after escaped backslash ;"  'echo a\\; rm b'                                              BLOCKED
+run_case "real rm after multiline quote"      $'echo \x27line 1\nline 2\x27; rm /tmp/foo'                   BLOCKED
+
 if [[ $fail -eq 0 ]]; then
   echo "ALL PASS"
   exit 0

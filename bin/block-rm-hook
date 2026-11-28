@@ -13,7 +13,12 @@ COMMAND=$(jq -r '.tool_input.command')
 # a full bash parser. Edge cases that slip through (rm as 3rd+ arg, rm inside
 # `bash -c '...'` strings, `find -delete`, `unlink`) are acknowledged holes.
 printf '%s\n' "$COMMAND" | awk '
-  BEGIN { in_heredoc = 0; marker = ""; found = 0 }
+  BEGIN {
+    in_heredoc = 0; marker = ""; found = 0; forced_git_rm = 0
+    in_sq = 0; in_dq = 0; sub_depth = 0
+    sq = sprintf("%c", 39)
+    hd_re = "^<<-?[[:space:]]*[" sq "\"]?[A-Za-z_][A-Za-z0-9_]*[" sq "\"]?"
+  }
 
   # Heredoc body: skip until close marker.
   {
@@ -25,30 +30,105 @@ printf '%s\n' "$COMMAND" | awk '
     }
   }
 
-  # Detect heredoc opener on this line; line itself is still scanned (the
-  # opener may share a line with a real `rm` command, e.g. `rm foo <<EOF`).
+  # Scan line quote-awarely: only split on unquoted shell separators, strip
+  # unquoted # comments, detect unquoted heredoc openers, and keep whitespace
+  # inside quoted tokens from splitting words. Inside double quotes, $(...)
+  # still starts a command substitution and is scanned.
+  # (No apostrophes anywhere in this awk program: it is single-quoted shell
+  # text, and one stray apostrophe breaks the whole hook.)
   {
-    if (match($0, /<<-?[[:space:]]*['"'"'"]?[A-Za-z_][A-Za-z0-9_]*['"'"'"]?/)) {
-      tag = substr($0, RSTART, RLENGTH)
-      sub(/^<<-?[[:space:]]*/, "", tag)
-      gsub(/['"'"'"]/, "", tag)
-      marker = tag
-      in_heredoc = 1
+    raw = (in_sq || in_dq) ? "__cont__ " : ""
+    len = length($0)
+    j = 1
+    while (j <= len) {
+      ch = substr($0, j, 1)
+      nx = (j < len) ? substr($0, j + 1, 1) : ""
+
+      if (in_sq) {
+        if (ch == sq) { in_sq = 0; raw = raw ch }
+        else if (ch ~ /[[:space:]]/) { raw = raw "\002" }
+        else { raw = raw ch }
+        j++
+        continue
+      }
+
+      if (in_dq) {
+        if (ch == "\\" && nx != "") {
+          raw = raw ((nx ~ /[[:space:]]/) ? "\002" : (ch nx))
+          j += 2
+        } else if (ch == "$" && nx == "(") {
+          sub_depth++
+          saved_dq[sub_depth] = 1
+          in_dq = 0
+          raw = raw "\001"
+          j += 2
+        } else if (ch == "\"") {
+          in_dq = 0
+          raw = raw ch
+          j++
+        } else if (ch ~ /[[:space:]]/) {
+          raw = raw "\002"
+          j++
+        } else {
+          raw = raw ch
+          j++
+        }
+        continue
+      }
+
+      # Unquoted context.
+      if (ch == "\\" && nx != "") {
+        raw = raw ((nx ~ /[[:space:]]/) ? "\002" : (ch nx))
+        j += 2
+      } else if (ch == sq) {
+        in_sq = 1
+        raw = raw ch
+        j++
+      } else if (ch == "\"") {
+        in_dq = 1
+        raw = raw ch
+        j++
+      } else if (ch == "#" && (j == 1 || substr($0, j - 1, 1) ~ /[[:space:]]/)) {
+        break
+      } else if ((ch == "&" && nx == "&") || (ch == "|" && nx == "|")) {
+        raw = raw "\001"
+        j += 2
+      } else if (ch == ";" || ch == "|") {
+        raw = raw "\001"
+        j++
+      } else if (ch == "(") {
+        if (sub_depth > 0) {
+          sub_depth++
+          saved_dq[sub_depth] = 0
+        }
+        raw = raw "\001"
+        j++
+      } else if (ch == ")") {
+        raw = raw "\001"
+        if (sub_depth > 0) {
+          if (saved_dq[sub_depth]) in_dq = 1
+          sub_depth--
+        }
+        j++
+      } else {
+        if (!in_heredoc && ch == "<" && nx == "<") {
+          rest = substr($0, j)
+          if (match(rest, hd_re)) {
+            tag = substr(rest, RSTART, RLENGTH)
+            sub(/^<<-?[[:space:]]*/, "", tag)
+            gsub("[" sq "\"]", "", tag)
+            marker = tag
+            in_heredoc = 1
+          }
+        }
+        raw = raw ch
+        j++
+      }
     }
   }
 
-  # Strip comments (best-effort; not aware of quoted-string contexts):
-  # `# ...` after whitespace, or a line starting with `#`.
+  # Inspect each logical command produced by the quote-aware scan.
   {
-    raw = $0
-    sub(/[[:space:]]#.*$/, "", raw)
-    sub(/^[[:space:]]*#.*$/, "", raw)
-  }
-
-  # Split into logical commands on shell separators. Replace each separator
-  # with NUL, then split on NUL.
-  {
-    gsub(/&&|\|\||[;|()]/, "\001", raw)
     n = split(raw, parts, "\001")
     for (i = 1; i <= n; i++) {
       cmd = parts[i]
@@ -56,8 +136,6 @@ printf '%s\n' "$COMMAND" | awk '
       sub(/[[:space:]]+$/, "", cmd)
       if (cmd == "") continue
 
-      # (No apostrophes anywhere in this awk program: it is single-quoted
-      # shell text, and one stray apostrophe breaks the whole hook.)
       nw = split(cmd, words, /[[:space:]]+/)
       w1 = words[1]
       w2 = (nw >= 2) ? words[2] : ""
@@ -77,7 +155,7 @@ printf '%s\n' "$COMMAND" | awk '
         saw_rm = 0
         for (k = gi + 1; k <= nw; k++) {
           w = words[k]
-          gsub(/["'"'"']/, "", w)
+          gsub("[" sq "\"]", "", w)
           if (!saw_rm) { if (w == "rm") saw_rm = 1; continue }
           if (w == "--") break
           if (w ~ /^-[^-]*f/ || w ~ /^--f(o(r(c(e)?)?)?)?$/) { forced_git_rm = 1; break }
