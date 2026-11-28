@@ -96,6 +96,25 @@ g checkout -q --detach yolo; check "$gate"
 g checkout -q yolo; unrelated seven
 check refuses "$gate" 2>/dev/null
 
+# 10. A fix of several commits: the printed cherry-pick takes all of them (a bare ref would
+#     take only the tip), and running exactly that command clears the gate.
+new_repo
+g checkout -q -b hulk/fix-more refs/hulk/pending/yolo/1
+printf 'z\n' >more.txt; g add more.txt; g commit -qm 'Fix b, part two'
+g update-ref refs/hulk/pending/yolo/1 "$(g rev-parse HEAD)"
+g checkout -q yolo; g branch -q -D hulk/fix-more
+unrelated three
+check refuses "$gate" 2>"$T/err"
+apply=$(sed -n 's/^    apply: \(git cherry-pick [^ ]*\) .*/\1/p' "$T/err")
+check test "$apply" = "git cherry-pick $(g rev-parse --short=12 HEAD)..refs/hulk/pending/yolo/1"
+g reset -q
+read -r -a apply_words <<<"${apply#git }"
+g "${apply_words[@]}" >/dev/null 2>&1 || g cherry-pick --abort
+check test -f more.txt
+unrelated four
+check "$gate" 2>/dev/null
+check test "$(pending_refs)" = 0
+
 # 9. Wiring: the shared staged gates run it, and a real commit through the global hooks
 #    is refused.
 check grep -q 'git-pending-fix-gate' "$root/bin/git-staged-gates"

@@ -43,7 +43,7 @@ while IFS=' ' read -r ref fix; do
 		# Not committed yet, but this commit carries it: let it through; the next run retires it.
 		git diff --binary "$base" "$fix" | git apply --cached --reverse --check >/dev/null 2>&1 && continue
 	fi
-	pending+=("${ref#refs/hulk/pending/"$branch"/}:$fix")
+	pending+=("$n:$fix:$base")
 done < <(git for-each-ref --format='%(refname) %(objectname)' "refs/hulk/pending/$branch/")
 
 ((${#pending[@]})) || exit 0
@@ -54,9 +54,14 @@ fi
 {
 	printf 'Commit refused: Hulk delivered bug fixes to %s that are not in the code yet.\n' "$branch"
 	for item in "${pending[@]}"; do
-		n=${item%%:*} fix=${item#*:}
+		IFS=: read -r n fix base <<<"$item"
 		printf '  bugfix%s: %s\n' "$n" "$(git log -1 --format=%s "$fix" 2>/dev/null)"
-		printf '    apply: git cherry-pick refs/hulk/pending/%s/%s   (or: git am -3 bugfix%s.diff)\n' "$branch" "$n" "$n"
+		# A fix of several commits needs the whole range; a bare ref picks only the tip.
+		range="refs/hulk/pending/$branch/$n"
+		if [[ -n $base ]] && (($(git rev-list --count "$base..$fix" 2>/dev/null || echo 1) > 1)); then
+			range="$(git rev-parse --short=12 "$base")..$range"
+		fi
+		printf '    apply: git cherry-pick %s   (or: git am -3 bugfix%s.diff)\n' "$range" "$n"
 	done
 	printf 'Then run the tests, delete the bugfix file and commit. Deleting the file alone does not\n'
 	printf 'unblock this; git checks whether the fix is in. If you applied it with deliberate changes or\n'
