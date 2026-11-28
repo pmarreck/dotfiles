@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# codex-time-awareness-hook: normalizes Codex's session and event fields for the time
+# hook (with Codex's own state directory) and the git-status hook, then merges their
+# context into one hook answer. Missing or silent helpers produce no output.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="$root/bin/codex-time-awareness-hook"
+T=$(mktemp -d "${TMPDIR:-/tmp}/codex-time-awareness-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+bash_path=$(command -v bash)
+H="$T/home"
+mkdir -p "$H/bin" "$H/.codex/hooks"
+
+run() { out=$(printf '%s' "$1" | HOME="$H" XDG_STATE_HOME="$T/state" "$hook" 2>&1); rc=$?; }
+
+# No helpers installed: silent success.
+run '{"session_id":"s1","hook_event_name":"UserPromptSubmit"}'
+check test "$rc" -eq 0
+check test -z "$out"
+
+# Recording helpers: each logs what it received and answers with context.
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+p=$(cat); printf '%s|%s\n' "$p" "$TIMESTAMP_HOOK_STATE_DIR" >>"$HOME/time.log"
+jq -cn '{hookSpecificOutput:{hookEventName:"x",additionalContext:"TIME CONTEXT"}}'
+SH
+} >"$H/bin/time-awareness-hook"
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+p=$(cat); printf '%s\n' "$p" >>"$HOME/git.log"
+jq -cn '{hookSpecificOutput:{hookEventName:"x",additionalContext:"GIT CONTEXT"}}'
+SH
+} >"$H/.codex/hooks/git-status-awareness.sh"
+chmod +x "$H/bin/time-awareness-hook" "$H/.codex/hooks/git-status-awareness.sh"
+
+run '{"thread_id":"t9","hookEventName":"PostToolUse","cwd":"/work/project"}'
+check test "$rc" -eq 0
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = PostToolUse
+check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" = $'TIME CONTEXT\nGIT CONTEXT'
+check grep -qF '{"session_id":"t9","hook_event_name":"PostToolUse"}|'"$T/state/codex-time-awareness" "$H/time.log"
+check grep -qF '{"session_id":"t9","hook_event_name":"PostToolUse","cwd":"/work/project"}' "$H/git.log"
+
+# Defaults when Codex sends neither a session nor an event.
+run '{}'
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = UserPromptSubmit
+check grep -qF '{"session_id":"default","hook_event_name":"UserPromptSubmit"}' "$H/time.log"
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

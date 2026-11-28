@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Classifier test for the warn-bare-glob PreToolUse hook.
+#
+# MFIC: a classifier tested OVER SETS, not a single-example predicate. The
+# real bare-glob failures (harvested from chat history via chatscan, each
+# command linked to its actual tool_result by tool_use_id) all flag.
+#
+# Policy:
+#   - warn on unquoted shell globs that will fail because globbing is disabled
+#   - warn on eval / child-shell reparsing, where a quoted `*` can be expanded
+#     by the child shell
+#   - do NOT warn on ordinary single-quoted patterns/regexes (`find -name
+#     '*.zig'`, `rg 'a.*b'`, `sed 's/.*//'`) or double-quoted literals
+#     (`echo "*.md"`) because the parent shell passes those literally
+#   - exclude contexts where a `*` PROVABLY cannot trigger a pathname glob:
+#     - arithmetic  $(( a * b ))     (multiplication, never a glob)
+#     - comments / heredoc bodies     (not executed / passed as data)
+#     - `case` patterns               (matched against the word, not the FS)
+#     - `glob`/`expand`-wrapped cmds  (globbing accounted for — different bug)
+#
+# Contract (black-box): feed the hook a PreToolUse JSON on stdin; emitting
+# `additionalContext` == FLAGGED (warn-only, never blocks). No output == clean.
+set -u
+
+HOOK="${WARN_BARE_GLOB_HOOK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/warn-bare-glob-hook}"
+pass=0; fail=0
+state_dir="${TMPDIR:-/tmp}/warn-bare-glob-test-$$"
+mkdir -p "$state_dir"
+
+run() {
+	local expect="$1" cmd="$2" out flagged
+	out=$(jq -n --arg c "$cmd" --arg s "classifier" \
+		'{session_id:$s, tool_input:{command:$c}}' \
+		| WARN_BARE_GLOB_STATE_DIR="$state_dir" "$HOOK" 2>/dev/null)
+	if printf '%s' "$out" | grep -q 'additionalContext'; then flagged="flag"; else flagged="clean"; fi
+	if [ "$flagged" = "$expect" ]; then
+		pass=$((pass+1))
+	else
+		fail=$((fail+1))
+		printf '  FAIL [expected %-5s got %-5s]: %s\n' "$expect" "$flagged" "$cmd" >&2
+	fi
+}
+
+# ---- MUST FLAG: real bare-glob failures (harvested, command->tool_result linked) ----
+flag_real=$(cat <<'POS'
+ls inbox/*.md
+ls result/*.wasm
+ls tests/*.elm
+ls build*
+ls -la README*
+ls -la report-*.pdf
+ls -la /etc/bashrc_*
+ls -1 HANDOFF-*.md
+ls 2026-06-01-code-review-*.md
+ls -ld /home/user/.omlx/models/gemma4*
+ls -la ../docscan/docs/*.md
+ls /home/user/Code/validate_gui/*.md
+ls -d /home/user/Code/*entropy*
+ls /home/user/dotfiles/bin/test/tac*
+for f in src/*.zig; do echo "$(wc -l < "$f") $f"; done
+for f in es-core/deps/*/build.zig
+for f in $(ls src/*.zig)
+wc -l *.swift
+wc -l src/*.zig
+file *.o
+grep -n "installHeadersDirectory" es-core/build.zig es-core/deps/*/build.zig
+grep -i "gemma4" /home/user/.omlx/logs/*.log
+grep -l 'return 0 2' /home/user/dotfiles/bin/test/*
+rg -n "def strip_stop_words" deps/eyecite-src/eyecite/*.py
+rg -n 'import Url' src/*.elm
+rg -l '\\' src/core/i18n/*.zig
+rg -n 'max_key_len' src/*.zig
+chmod 755 *
+rm -f build/*.o
+cat docs/*.md
+POS
+)
+
+# ---- MUST FLAG: re-parsed strings can expand in a child shell ----
+flag_reparsed=$(cat <<'WIDE'
+eval "ls *.txt"
+bash -c "ls *.txt"
+bash -lc 'ls *.txt'
+sh -c 'cat *.log'
+fish -c 'echo *.zig'
+WIDE
+)
+
+# ---- MUST NOT FLAG: quoted/regex/pattern/param-exp literal uses ----
+clean_quoted=$(cat <<'QUOTED'
+find . -name '*.zig'
+find . -type f -name '*.zig'
+find . -path '*/.zig-cache/*' -prune -o -name '*.zig'
+find "$d" -iname '*llmsend*' -o -iname '*llm*send*'
+rg 'foo.*bar'
+rg 'a.*b' src/main.zig
+grep -A 30 'libtool\|fat.*static'
+sed -E 's/\x1b\[[0-9;]*m//g'
+sed -e 's/<[^>]*>//g'
+echo "*.md"
+printf "%s\n" "*.zig"
+ls "$dir/*.md"
+echo ${f##*.}
+echo ${line%%:*}
+echo "${BASH_SOURCE[*]}"
+ls "${x:-*.c}"
+x="*.txt"
+QUOTED
+)
+
+# ---- MUST FLAG: an unquoted glob can remain adjacent to a quoted prefix ----
+flag_mixed=$(cat <<'MIXED'
+ls "$dir"/*.md
+cat "$root"/docs/*.md
+MIXED
+)
+
+# ---- MUST NOT FLAG: `*` provably cannot pathname-glob (or no `*` at all) ----
+clean=$(cat <<'NEG'
+glob ls inbox/*.md
+glob ls evening-review*
+glob ls "legal-*.pdf"
+glob ls LICENSE* COPYING* THIRD_PARTY*
+glob echo "*.png"
+$(glob ls "legal-*.pdf")
+ls -1 $(glob ls "legal-*.pdf") | wc -l
+expand -i "**/*.{png,gif,jpg}"
+echo $((5 * 3))
+result=$((count * 2))
+echo $(( lines * 2 / 5 ))
+[ -f /tmp/foo ]
+[[ -d "$HOME/x" ]]
+case "$f" in *.rkt) echo r;; *.zig) echo z;; *) echo o;; esac
+printf '%s\n' "$x"
+jj log -r '@-'
+grep -c '^[0-9a-f]\{12\}'
+grep -caP '[^\x09\x0a\x20-\x7e]'
+NEG
+)
+
+echo "warn-bare-glob classifier test (wide / zero-false-negative policy)"
+while IFS= read -r c; do [ -n "$c" ] && run flag  "$c"; done <<<"$flag_real"
+while IFS= read -r c; do [ -n "$c" ] && run flag  "$c"; done <<<"$flag_reparsed"
+while IFS= read -r c; do [ -n "$c" ] && run flag  "$c"; done <<<"$flag_mixed"
+while IFS= read -r c; do [ -n "$c" ] && run clean "$c"; done <<<"$clean_quoted"
+while IFS= read -r c; do [ -n "$c" ] && run clean "$c"; done <<<"$clean"
+
+# ---- suggestion sub-test: a CONCRETE `glob <cmd>` only when it would be correct ----
+sugg() {  # assert flagged output CONTAINS the concrete rewrite
+	local needle="$1" cmd="$2" out
+	out=$(jq -n --arg c "$cmd" --arg s "suggest" \
+		'{session_id:$s, tool_input:{command:$c}}' \
+		| WARN_BARE_GLOB_STATE_DIR="$state_dir" "$HOOK" 2>/dev/null)
+	if printf '%s' "$out" | grep -qF "$needle"; then pass=$((pass+1))
+	else fail=$((fail+1)); printf '  FAIL [missing suggestion "%s"]: %s\n' "$needle" "$cmd" >&2; fi
+}
+nosugg() {  # assert flagged, but WITHOUT a concrete "Suggested fix" (generic only)
+	local cmd="$1" out
+	out=$(jq -n --arg c "$cmd" --arg s "nosuggest" \
+		'{session_id:$s, tool_input:{command:$c}}' \
+		| WARN_BARE_GLOB_STATE_DIR="$state_dir" "$HOOK" 2>/dev/null)
+	if printf '%s' "$out" | grep -q 'additionalContext' && ! printf '%s' "$out" | grep -qF 'Suggested fix'; then pass=$((pass+1))
+	else fail=$((fail+1)); printf '  FAIL [want flag w/o concrete suggestion]: %s\n' "$cmd" >&2; fi
+}
+# simple + unquoted -> concrete rewrite (including the owner's own backup-glob case)
+sugg 'glob ls -t /tmp/foo.bak.*' 'ls -t /tmp/foo.bak.*'
+sugg 'glob chmod 755 *'          'chmod 755 *'
+sugg 'glob cat docs/*.md'        'cat docs/*.md'
+# compound / keyword / re-parsed -> generic only (glob would be wrong/brittle)
+nosugg 'wc -l *.swift | sort'
+nosugg 'for f in *.zig; do echo $f; done'
+nosugg 'eval "ls *.txt"'
+
+# ---- rate-limit sub-test: first warning is long, repeat is compact, interval restores long ----
+hook_at() {
+	local now="$1" session="$2" cmd="$3"
+	jq -n --arg c "$cmd" --arg s "$session" '{session_id:$s, tool_input:{command:$c}}' \
+		| WARN_BARE_GLOB_STATE_DIR="$state_dir" \
+			WARN_BARE_GLOB_NOW="$now" \
+			WARN_BARE_GLOB_FULL_INTERVAL=3600 \
+			"$HOOK" 2>/dev/null
+}
+rate1=$(hook_at 1000 rate 'ls *.md')
+rate2=$(hook_at 1001 rate 'ls *.zig')
+rate3=$(hook_at 4600 rate 'ls *.txt')
+if printf '%s' "$rate1" | grep -q 'GLOBALLY DISABLED' \
+	&& printf '%s' "$rate2" | grep -q 'Glob reminder' \
+	&& ! printf '%s' "$rate2" | grep -q 'GLOBALLY DISABLED' \
+	&& printf '%s' "$rate3" | grep -q 'GLOBALLY DISABLED'; then
+	pass=$((pass+1))
+else
+	fail=$((fail+1))
+	printf '  FAIL [rate limiting long/short cadence]\n' >&2
+fi
+
+echo "passed: $pass  failed: $fail"
+exit "$fail"

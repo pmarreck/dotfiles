@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -u
+
+# Block writes into Claude Code's per-project memory directory
+# (~/.claude/projects/<slug>/memory/).
+#
+# Why: that store is Claude-only and invisible to every other agent in the
+# fleet (Codex, Gemini, Grok, …), so a durable lesson recorded there is lost to
+# everyone else and silently diverges from the shared index. The owner's canonical
+# workflow is the `memories` skill, whose roots are $HOME/MEMORIES (private,
+# cross-LLM) and <project-root>/MEMORIES (committed with the project, so no
+# personal information). This hook makes the wrong location inexpressible
+# rather than merely discouraged — prose rules die at context compaction.
+#
+# Blocks Write/Edit-style tool calls whose target path lands anywhere under a
+# .claude/projects/*/memory/ directory. Everything else, including the rest of
+# ~/.claude and any unrelated directory that merely happens to be named
+# "memory", is left alone.
+
+PAYLOAD=$(cat)
+
+FILE_PATH=$(printf '%s' "$PAYLOAD" | jq -r '
+	.tool_input.file_path // .tool_input.path // .tool_input.notebook_path // empty
+' 2>/dev/null)
+
+# No path in this payload (or unparseable) — nothing for us to judge.
+[ -z "$FILE_PATH" ] && exit 0
+
+case "$FILE_PATH" in
+	*/.claude/projects/*/memory/*)
+		cat >&2 <<-EOF
+		BLOCKED: that is Claude Code's private per-project memory store, which no
+		other agent in the fleet can read.
+
+		  attempted: $FILE_PATH
+
+		Durable lessons go in the shared, cross-LLM roots via the \`memories\` skill:
+		  \$HOME/MEMORIES/                  private, shared across every project and agent
+		  <project-root>/MEMORIES/         committed with the project — NO personal info
+
+		Filename format: "concise durable lesson.frontmatter.md", with description,
+		timezone-aware datetime, and tags. Validate with:
+		  ~/.claude/skills/memories/scripts/check-frontmatter "\$HOME/MEMORIES"
+		EOF
+		exit 2
+		;;
+esac
+
+exit 0

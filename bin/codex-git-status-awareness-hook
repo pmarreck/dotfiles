@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Rate-limited git status context for Codex.
+#
+# Emits hookSpecificOutput.additionalContext at most once per interval for each
+# session+repo. It is intentionally silent outside git worktrees.
+set -u
+
+INTERVAL="${GIT_STATUS_HOOK_INTERVAL:-600}"
+
+_json_get() {
+	local json="$1" expr="$2"
+	printf '%s' "$json" | jq -r "$expr // empty" 2>/dev/null
+}
+
+_safe() {
+	printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
+}
+
+_count_z() {
+	local n
+	n="$("$@" 2>/dev/null | tr -cd '\000' | wc -c | tr -d '[:space:]')"
+	[ -n "$n" ] || n=0
+	printf '%s' "$n"
+}
+
+_emit_json() {
+	local event="$1" msg="$2"
+	jq -cn --arg event "$event" --arg msg "$msg" \
+		'{hookSpecificOutput:{hookEventName:$event,additionalContext:$msg}}'
+}
+
+_should_emit() {
+	local state_file="$1" now="$2"
+	local last="0"
+	if [ -f "$state_file" ]; then
+		read -r last < "$state_file" 2>/dev/null || last="0"
+		[ -n "$last" ] || last="0"
+	fi
+	[ $(( now - last )) -ge "$INTERVAL" ] || [ "$last" = "0" ]
+}
+
+_write_state() {
+	local state_file="$1" now="$2"
+	local tmp="$state_file.tmp.$$"
+	printf '%s\n' "$now" > "$tmp" 2>/dev/null && mv -f "$tmp" "$state_file" 2>/dev/null || true
+}
+
+_git_status_message() {
+	local root="$1"
+	local hash branch head_desc staged unstaged untracked conflicted
+
+	hash="$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || true)"
+	[ -n "$hash" ] || hash="unknown"
+
+	branch="$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+	if [ -n "$branch" ]; then
+		head_desc="branch ${branch}@${hash}"
+	else
+		head_desc="detached HEAD@${hash}"
+	fi
+
+	unstaged="$(_count_z git -C "$root" diff --name-only -z --)"
+	staged="$(_count_z git -C "$root" diff --cached --name-only -z --)"
+	untracked="$(_count_z git -C "$root" ls-files --others --exclude-standard -z)"
+	conflicted="$(_count_z git -C "$root" diff --name-only -z --diff-filter=U --)"
+
+	local msg
+	msg="git status: ${head_desc}; ${unstaged} unstaged; ${staged} staged; ${untracked} untracked"
+	if [ "$conflicted" -gt 0 ] 2>/dev/null; then
+		msg="${msg}; ${conflicted} conflicted"
+	fi
+
+	if [ -n "$branch" ]; then
+		local upstream counts behind ahead
+		upstream="$(git -C "$root" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+		if [ -n "$upstream" ]; then
+			counts="$(git -C "$root" rev-list --left-right --count "${upstream}...HEAD" 2>/dev/null || true)"
+			if [ -n "$counts" ]; then
+				read -r behind ahead <<EOF
+$counts
+EOF
+				behind="${behind:-0}"
+				ahead="${ahead:-0}"
+				if [ "$ahead" -gt 0 ] 2>/dev/null || [ "$behind" -gt 0 ] 2>/dev/null; then
+					msg="${msg}; ahead ${ahead}; behind ${behind}"
+				fi
+			fi
+		fi
+	else
+		msg="${msg}"$'\n'$'\033[1;31m'"detached HEAD state! ${hash}"$'\033[0m'
+	fi
+
+	printf '%s' "$msg"
+}
+
+_hook_main() {
+	if ! command -v jq >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+		return 0
+	fi
+
+	local input=""
+	if [ ! -t 0 ]; then
+		input="$(cat 2>/dev/null || true)"
+	fi
+
+	local session event cwd root now state_dir state_file
+	session="$(_json_get "$input" '.session_id // .sessionId // .thread_id // .threadId // .conversation_id')"
+	[ -n "$session" ] || session="${GIT_STATUS_HOOK_SESSION:-default}"
+
+	event="$(_json_get "$input" '.hook_event_name // .hookEventName // .event')"
+	[ -n "$event" ] || event="PostToolUse"
+
+	cwd="$(_json_get "$input" '.cwd // .current_working_directory // .workspace_dir // .workspaceRoot')"
+	[ -n "$cwd" ] || cwd="$PWD"
+
+	root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
+	[ -n "$root" ] || return 0
+
+	now="${GIT_STATUS_HOOK_NOW:-$(date +%s)}"
+	state_dir="${GIT_STATUS_HOOK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-git-status-awareness}"
+	mkdir -p "$state_dir" 2>/dev/null || true
+	state_file="$state_dir/state-$(_safe "${session}:${root}")"
+
+	_should_emit "$state_file" "$now" || return 0
+	_write_state "$state_file" "$now"
+
+	local msg
+	msg="$(_git_status_message "$root")"
+	_emit_json "$event" "$msg"
+}
+
+_test() {
+	command -v git >/dev/null 2>&1 || { echo "git missing" >&2; return 1; }
+	command -v jq >/dev/null 2>&1 || { echo "jq missing" >&2; return 1; }
+
+	local tmp repo state out msg failures=0
+	tmp="$(mktemp -d "${TMPDIR:-/tmp}/git-status-awareness-test.XXXXXX")"
+	if command -v rm-safe >/dev/null 2>&1; then
+		trap "rm-safe -r '$tmp'" EXIT
+	else
+		trap "rm -rf '$tmp'" EXIT
+	fi
+	repo="$tmp/repo"
+	state="$tmp/state"
+	mkdir -p "$repo" "$state"
+
+	_expect() {
+		local name="$1" pattern="$2" text="$3"
+		if ! printf '%s' "$text" | grep -Eq "$pattern"; then
+			echo "FAIL: $name" >&2
+			failures=$((failures + 1))
+		fi
+	}
+
+	_expect_empty() {
+		local name="$1" text="$2"
+		if [ -n "$text" ]; then
+			echo "FAIL: $name" >&2
+			failures=$((failures + 1))
+		fi
+	}
+
+	_run() {
+		local now="$1" dir="$2"
+		local payload
+		payload="$(jq -cn --arg cwd "$dir" '{session_id:"test-session",hook_event_name:"PostToolUse",cwd:$cwd}')"
+		GIT_STATUS_HOOK_NOW="$now" GIT_STATUS_HOOK_STATE_DIR="$state" "$0" <<<"$payload"
+	}
+
+	out="$(_run 1000 "$tmp")"
+	_expect_empty "outside git repo stays silent" "$out"
+
+	git init -b yolo "$repo" >/dev/null 2>&1 || {
+		git init "$repo" >/dev/null
+		git -C "$repo" checkout -b yolo >/dev/null
+	}
+	printf 'tracked\n' > "$repo/tracked.txt"
+	git -C "$repo" add tracked.txt
+	git -C "$repo" -c user.name='Hook Test' -c user.email='hook@example.invalid' commit -m init >/dev/null
+
+	out="$(_run 1000 "$repo")"
+	msg="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext')"
+	_expect "initial branch status" '^git status: branch yolo@[0-9a-f]+; 0 unstaged; 0 staged; 0 untracked$' "$msg"
+
+	out="$(_run 1100 "$repo")"
+	_expect_empty "rate limited repeat" "$out"
+
+	printf 'dirty\n' >> "$repo/tracked.txt"
+	printf 'staged\n' > "$repo/staged.txt"
+	git -C "$repo" add staged.txt
+	printf 'untracked\n' > "$repo/untracked.txt"
+
+	out="$(_run 1600 "$repo")"
+	msg="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext')"
+	_expect "dirty counts" '^git status: branch yolo@[0-9a-f]+; 1 unstaged; 1 staged; 1 untracked$' "$msg"
+
+	git -C "$repo" checkout --detach HEAD >/dev/null 2>&1
+	out="$(_run 2200 "$repo")"
+	msg="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext')"
+	_expect "detached status line" '^git status: detached HEAD@[0-9a-f]+; 1 unstaged; 1 staged; 1 untracked' "$msg"
+	_expect "detached warning" 'detached HEAD state! [0-9a-f]+' "$msg"
+
+	if [ "$failures" -eq 0 ]; then
+		echo "git-status-awareness tests passed"
+	fi
+	return "$failures"
+}
+
+case "${1:-}" in
+	--test) _test ;;
+	*) _hook_main ;;
+esac

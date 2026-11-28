@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Codex PreToolUse/Bash adapter for the Claude safety hooks.
+#
+# Normalizes Codex hook input to the Claude-style JSON expected by the
+# hook scripts linked under ~/.claude/hooks/ (see install-agent-hooks), then runs:
+#   - block-rm
+#   - block-attribution
+#   - warn-bare-glob
+#   - shellcheck-gate
+#   - warn about LLMsend-shaped terminal prompt injection
+set -u
+
+input="$(cat 2>/dev/null || true)"
+
+command_text="$(
+	printf '%s' "$input" | jq -r '
+		.tool_input.command //
+		.toolInput.command //
+		.input.command //
+		.arguments.command //
+		.command //
+		empty
+	' 2>/dev/null
+)"
+
+[ -n "$command_text" ] || exit 0
+
+event="$(
+	printf '%s' "$input" | jq -r '
+		.hook_event_name //
+		.hookEventName //
+		.event //
+		"PreToolUse"
+	' 2>/dev/null
+)"
+[ -n "$event" ] || event="PreToolUse"
+
+normalized="$(jq -cn --arg cmd "$command_text" --arg ev "$event" \
+	'{hook_event_name:$ev, tool_input:{command:$cmd}}')"
+
+# A guard that is not installed on this host (llmsend is optional) is skipped:
+# running it would fail with 127 on every shell command.
+run_guard() {
+	local script="$1"
+	[ -x "$script" ] || return 0
+	printf '%s\n' "$normalized" | "$script"
+}
+
+run_guard "$HOME/.claude/hooks/block-rm/block-rm.sh" || exit $?
+run_guard "$HOME/.claude/hooks/block-attribution/block-attribution.sh" || exit $?
+run_guard "$HOME/.claude/hooks/warn-bare-glob/warn-bare-glob.sh" || exit $?
+run_guard "$HOME/.claude/hooks/shellcheck-gate/shellcheck-gate.sh" || exit $?
+run_guard "$HOME/Code/llmsend/skills/llmsend/scripts/block-prompt-injection-hook" || exit $?
+
+exit 0

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Tests for block-rm-hook, the Claude Code PreToolUse hook that prevents the
+# LLM from invoking `rm` directly (shadowed by rm-safe on PATH, but nix dev
+# shells re-prepend GNU rm, so the hook is the second line of defense).
+
+HOOK="${BLOCK_RM_HOOK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/block-rm-hook}"
+fail=0
+
+run_case() {
+  local label="$1"; local cmd="$2"; local expect="$3"
+  local out rc got
+  out=$(printf '%s' "$cmd" | jq -Rs '{tool_input: {command: .}}' | "$HOOK" 2>&1)
+  rc=$?
+  got=ALLOWED
+  [[ $rc -ne 0 ]] && got=BLOCKED
+  if [[ "$got" == "$expect" ]]; then
+    printf '✓  %-50s → %s\n' "$label" "$got"
+  else
+    printf '✗  %-50s → got %s expected %s | %s\n' "$label" "$got" "$expect" "$out"
+    fail=1
+  fi
+}
+
+# --- Should BLOCK: real rm at first word ---
+run_case "bare rm"                            'rm /tmp/foo'                                                 BLOCKED
+run_case "rm -rf"                             'rm -rf /tmp/foo'                                             BLOCKED
+run_case "rm chained &&"                      'cd /tmp && rm foo'                                           BLOCKED
+run_case "rm chained ;"                       'cd /tmp; rm foo'                                             BLOCKED
+run_case "rm chained ||"                      'true || rm foo'                                              BLOCKED
+run_case "rm after pipe"                      'echo x | rm -i bar'                                          BLOCKED
+run_case "rm with stdin heredoc"              $'rm foo <<EOF\nbody\nEOF'                                    BLOCKED
+run_case "rm in subshell"                     '(rm /tmp/foo)'                                               BLOCKED
+
+# --- Should BLOCK: rm at second word (covers wrapper invocations) ---
+run_case "glob rm '*'"                        "glob rm '*'"                                                 BLOCKED
+run_case "xargs rm"                           'find . -name "*.tmp" | xargs rm'                             BLOCKED
+run_case "nice rm"                            'nice rm /tmp/foo'                                            BLOCKED
+run_case "nohup rm"                           'nohup rm /tmp/foo'                                           BLOCKED
+run_case "time rm"                            'time rm /tmp/foo'                                            BLOCKED
+run_case "env rm"                             'env rm /tmp/foo'                                             BLOCKED
+run_case "command rm"                         'command rm /tmp/foo'                                         BLOCKED
+run_case "second word after &&"               'cd /tmp && nice rm foo'                                      BLOCKED
+run_case "man rm (acceptable false +)"        'man rm'                                                      BLOCKED
+run_case "which rm (acceptable false +)"      'which rm'                                                    BLOCKED
+
+# --- Should ALLOW: git rm (removes tracked files; recoverable from history) ---
+run_case "git rm"                             'git rm foo.txt'                                              ALLOWED
+run_case "git rm --cached"                    'git rm --cached secrets.env'                                 ALLOWED
+run_case "git rm -r after &&"                 'cd repo && git rm -r old_dir'                                ALLOWED
+run_case "absolute-path git rm"               '/usr/bin/git rm foo.txt'                                     ALLOWED
+
+# --- Should BLOCK: forced git rm can discard uncommitted edits ---
+run_case "git rm -f"                          'git rm -f foo.txt'                                           BLOCKED
+run_case "git rm --force"                     'git rm --force foo.txt'                                      BLOCKED
+run_case "git rm --forc (abbreviated)"        'git rm --forc foo.txt'                                       BLOCKED
+run_case "git rm -rf"                         'git rm -rf old_dir'                                          BLOCKED
+run_case "git rm -r -f"                       'git rm -r -f old_dir'                                        BLOCKED
+run_case "git rm --cached -f"                 'git rm --cached -f foo.txt'                                  BLOCKED
+run_case "git rm quoted -f"                   'git rm "-f" foo.txt'                                         BLOCKED
+run_case "git -C dir rm -f"                   'git -C repo rm -f foo.txt'                                   BLOCKED
+run_case "git rm -f after &&"                 'cd repo && git rm -f foo.txt'                                BLOCKED
+run_case "env git rm -f"                      'env git rm -f foo.txt'                                       BLOCKED
+
+# --- Should ALLOW: unforced git rm forms and non-rm git force flags ---
+run_case "git rm -n (dry run)"                'git rm -n foo.txt'                                           ALLOWED
+run_case "git rm -- -f (file named -f)"       'git rm -- -f'                                                ALLOWED
+run_case "git -C dir rm"                      'git -C repo rm foo.txt'                                      ALLOWED
+run_case "git push -f is not git rm"          'git push -f origin yolo'                                     ALLOWED
+
+# --- Should still BLOCK: real rm alongside git ---
+run_case "git then ; rm"                      'git status; rm foo'                                          BLOCKED
+run_case "git add && rm"                      'git add x && rm y'                                           BLOCKED
+run_case "git rm then && rm"                  'git rm a && rm b'                                            BLOCKED
+run_case "word ending in git is not git"      'notgit rm foo'                                               BLOCKED
+
+# --- Should ALLOW: rm-safe wrapper ---
+run_case "rm-safe"                            'rm-safe /tmp/foo'                                            ALLOWED
+run_case "rm-safe -rf"                        'rm-safe -rf /tmp/foo'                                        ALLOWED
+run_case "rm-safe after &&"                   'cd /tmp && rm-safe foo'                                      ALLOWED
+run_case "glob rm-safe"                       "glob rm-safe '*'"                                            ALLOWED
+
+# --- Should ALLOW: rm inside heredoc body ---
+run_case "heredoc body has rm -f"             $'gh issue comment --body "$(cat <<EOF\nrm -f /tmp/foo\nEOF\n)"' ALLOWED
+run_case "heredoc <<-EOF tabs"                $'cat <<-EOF\n\trm dummy\n\tEOF'                              ALLOWED
+run_case "heredoc <<\047EOF\047"              $'cat <<\x27EOF\x27\nrm dummy\nEOF'                           ALLOWED
+run_case "heredoc <<\"EOF\""                  $'cat <<"EOF"\nrm dummy\nEOF'                                 ALLOWED
+run_case "two heredocs in sequence"           $'cat <<A\nrm in A\nA\ncat <<B\nrm in B\nB'                   ALLOWED
+
+# --- Should ALLOW: rm inside comments ---
+run_case "trailing comment with rm"           'echo hi  # rm would be bad'                                  ALLOWED
+run_case "full-line comment"                  '# rm /tmp/foo'                                               ALLOWED
+run_case "indented comment"                   '   # rm something'                                           ALLOWED
+
+# --- Should ALLOW: rm as substring or past second word ---
+run_case "filename containing rm"             'ls /tmp/warm-dir-rm-test'                                    ALLOWED
+run_case "command with rm substring"          'echo perform-action'                                         ALLOWED
+run_case "rmdir is not rm"                    'rmdir /tmp/foo'                                              ALLOWED
+run_case "rm as 3rd word"                     'echo something rm'                                           ALLOWED
+
+if [[ $fail -eq 0 ]]; then
+  echo "ALL PASS"
+  exit 0
+else
+  echo "SOME FAILED"
+  exit 1
+fi

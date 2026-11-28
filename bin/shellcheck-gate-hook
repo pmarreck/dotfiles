@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# PreToolUse gate: lint a Bash command BEFORE it runs, and block the codes that
+# are almost always real bugs.
+#
+# WHY THIS EXISTS (2026-07-28). This command ran:
+#
+#   printf '%s' "$data" | sudo -S tee /path/file < ~/pass
+#
+# The `< ~/pass` redirect REPLACES the pipe, so sudo took the first line as its
+# password and `tee` wrote the remainder — putting a sudo password into a file
+# and into the session transcript. shellcheck flags exactly that as SC2259, at
+# `error` severity, enabled BY DEFAULT. Nothing linted ad-hoc commands, so the
+# class was invisible at the only moment it mattered.
+#
+# Repo lint gates (e.g. sigil's tests/test_lint) cover COMMITTED scripts.
+# Agent-issued one-liners bypass them completely. This closes that gap at the
+# point of execution.
+#
+# Rules live in bin/src/shellcheck-gate-filter.lua's table — add a line per gotcha as they turn up.
+#
+# FAILING OPEN IS DELIBERATE. A CI gate whose tool is missing must fail closed;
+# an interactive hook must not halt all work because a linter vanished. It says
+# so on stderr and gets out of the way.
+set -u
+
+# Resolve symlinks (~/.claude/hooks/shellcheck-gate/shellcheck-gate.sh links here)
+# so the filter is found beside the real script.
+self="${BASH_SOURCE[0]}"
+while [[ -L "$self" ]]; do
+	link="$(readlink "$self")"
+	if [[ "$link" == /* ]]; then self="$link"; else self="$(dirname "$self")/$link"; fi
+done
+FILTER="${SHELLCHECK_GATE_FILTER:-$(cd "$(dirname "$self")" && pwd -P)/src/shellcheck-gate-filter.lua}"
+
+COMMAND=$(jq -r '.tool_input.command // empty' 2>/dev/null)
+[[ -z "$COMMAND" ]] && exit 0
+
+command -v shellcheck >/dev/null 2>&1 || {
+	echo "shellcheck-gate: shellcheck not found; this command was NOT linted." >&2
+	exit 0
+}
+command -v luajit >/dev/null 2>&1 || {
+	echo "shellcheck-gate: luajit not found; this command was NOT linted." >&2
+	exit 0
+}
+
+# `-s bash` because the snippet carries no shebang. shellcheck reads the script
+# from stdin so nothing touches disk. Note the command text reaches the filter
+# via the environment, never argv — it can contain secrets, and argv is world
+# readable via /proc.
+FINDINGS=$(printf '%s\n' "$COMMAND" | shellcheck -s bash -f json1 - 2>/dev/null)
+[[ -z "$FINDINGS" ]] && exit 0
+
+printf '%s' "$FINDINGS" | CMD_TEXT="$COMMAND" luajit "$FILTER"
+exit $?

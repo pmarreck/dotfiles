@@ -7,7 +7,15 @@ set -u
 
 command_text="$(jq -r '.tool_input.command // ""')" || exit 2
 if printf '%s\n' "$command_text" | grep -qiE 'Co-Authored-By:.*Claude'; then
-	printf 'Blocked AI authorship trailer.\n' >&2
+	cat >&2 <<'EOF'
+BLOCKED: command contains a "Co-Authored-By: ...Claude..." line.
+
+Commit messages must not include AI authorship trailers.
+Strip the Co-Authored-By line and re-run.
+
+(To commit prose ABOUT Claude without an authorship trailer, put "Claude" on a
+line that does not also contain "Co-Authored-By:".)
+EOF
 	exit 2
 fi
 

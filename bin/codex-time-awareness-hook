@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Codex adapter for time-awareness-hook.
+#
+# The underlying hook was written for Claude Code, but only needs a session id
+# and hook event name. Normalize common Codex-style field names and keep Codex
+# cadence state separate from Claude's. Also merge in other occasional context
+# reminders that should share this hook entry.
+set -u
+
+input="$(cat 2>/dev/null || true)"
+
+session="$(
+	printf '%s' "$input" | jq -r '
+		.session_id //
+		.sessionId //
+		.thread_id //
+		.threadId //
+		.conversation_id //
+		"default"
+	' 2>/dev/null
+)"
+[ -n "$session" ] || session="default"
+
+event="$(
+	printf '%s' "$input" | jq -r '
+		.hook_event_name //
+		.hookEventName //
+		.event //
+		"UserPromptSubmit"
+	' 2>/dev/null
+)"
+[ -n "$event" ] || event="UserPromptSubmit"
+
+normalized="$(jq -cn --arg session "$session" --arg ev "$event" \
+	'{session_id:$session, hook_event_name:$ev}')"
+
+cwd="$(
+	printf '%s' "$input" | jq -r '
+		.cwd //
+		.current_working_directory //
+		.workspace_dir //
+		.workspaceRoot //
+		empty
+	' 2>/dev/null
+)"
+[ -n "$cwd" ] || cwd="$PWD"
+
+git_normalized="$(jq -cn --arg session "$session" --arg ev "$event" --arg cwd "$cwd" \
+	'{session_id:$session, hook_event_name:$ev, cwd:$cwd}')"
+
+time_out="$(
+	printf '%s\n' "$normalized" | env \
+	TIMESTAMP_HOOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-time-awareness" \
+	"$HOME/bin/time-awareness-hook" 2>/dev/null || true
+)"
+
+git_out="$(
+	printf '%s\n' "$git_normalized" | "$HOME/.codex/hooks/git-status-awareness.sh" 2>/dev/null || true
+)"
+
+time_ctx="$(
+	printf '%s' "$time_out" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
+)"
+git_ctx="$(
+	printf '%s' "$git_out" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
+)"
+
+combined=""
+if [ -n "$time_ctx" ]; then
+	combined="$time_ctx"
+fi
+if [ -n "$git_ctx" ]; then
+	if [ -n "$combined" ]; then
+		combined="$combined"$'\n'"$git_ctx"
+	else
+		combined="$git_ctx"
+	fi
+fi
+
+[ -n "$combined" ] || exit 0
+
+jq -cn --arg event "$event" --arg msg "$combined" \
+	'{hookSpecificOutput:{hookEventName:$event,additionalContext:$msg}}'

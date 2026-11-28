@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Tests for shellcheck-gate-hook: it blocks a Bash command shellcheck flags as a real
+# bug (SC2259), passes a clean one, finds its filter when run through a symlink (as installed under
+# ~/.claude/hooks), and fails open with a notice when shellcheck is missing.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="$root/bin/shellcheck-gate-hook"
+T=$(mktemp -d "${TMPDIR:-/tmp}/shellcheck-gate-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+payload() { jq -cn --arg c "$1" '{tool_input:{command:$c}}'; }
+
+if ! command -v shellcheck >/dev/null 2>&1 || ! command -v luajit >/dev/null 2>&1; then
+	printf 'shellcheck-gate-hook_test: needs shellcheck and luajit\n' >&2
+	exit 1
+fi
+
+bad='printf x | sudo -S tee /tmp/f < ~/pass'
+out=$(payload "$bad" | "$hook" 2>&1); rc=$?
+check test "$rc" -eq 2
+check grep -q 'SC2259' <<<"$out"
+
+out=$(payload 'echo hi' | "$hook" 2>&1); rc=$?
+check test "$rc" -eq 0
+check test -z "$out"
+
+# Installed form: a symlink in another directory, with no filter beside it.
+mkdir -p "$T/hooks/shellcheck-gate"
+ln -s "$hook" "$T/hooks/shellcheck-gate/shellcheck-gate.sh"
+out=$(payload "$bad" | "$T/hooks/shellcheck-gate/shellcheck-gate.sh" 2>&1); rc=$?
+check test "$rc" -eq 2
+check grep -q 'SC2259' <<<"$out"
+
+# No shellcheck on PATH: the command is not linted, it runs, and stderr says so.
+mkdir -p "$T/bin"
+for tool in jq luajit dirname readlink; do ln -s "$(command -v "$tool")" "$T/bin/$tool"; done
+out=$(payload "$bad" | PATH="$T/bin" "$(command -v bash)" "$hook" 2>&1); rc=$?
+check test "$rc" -eq 0
+check grep -q 'shellcheck not found' <<<"$out"
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

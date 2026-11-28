@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# install-agent-hooks: install the shared Claude Code and Codex hooks from the tracked
+# manifest bin/src/agent-hooks.json, so every machine runs the same hooks after a pull.
+#
+#   1. Each canonical hook path under $HOME (~/.claude/hooks/..., ~/.codex/hooks/...)
+#      becomes a symlink to its script in this repository.
+#   2. Each agent's settings file gets the manifest's registrations. A registration is
+#      current when some group for the same event and matcher holds the same hook,
+#      written with $HOME or with this home's absolute path. Registrations of manifest
+#      or retired scripts that differ are replaced; everything else is left alone.
+#      A hook whose script is not installed on this machine is skipped and reported.
+#   3. bin/install-repo-awareness-hooks then installs the repository-awareness hooks.
+#
+# Everything is checked before anything changes; invalid settings JSON or a directory
+# where a link belongs refuses the whole run. A displaced file and each settings file's
+# previous contents are kept under $XDG_STATE_HOME/agent-hooks/backups/, and every
+# action is logged to $XDG_STATE_HOME/agent-hooks/log.jsonl.
+set -u
+
+usage() {
+	printf 'Usage: install-agent-hooks [--check]\n'
+	printf '  --check  report what would change and exit 1 if anything would; change nothing\n'
+}
+mode=apply
+case $# in
+	0) ;;
+	1) case $1 in
+		--check) mode=check ;;
+		-h | --help) usage; exit 0 ;;
+		*) usage >&2; exit 2 ;;
+	esac ;;
+	*) usage >&2; exit 2 ;;
+esac
+
+say() { printf 'install-agent-hooks: %s\n' "$*"; }
+refuse() { printf 'install-agent-hooks: %s; nothing changed.\n' "$*" >&2; exit 1; }
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
+manifest="$root/bin/src/agent-hooks.json"
+command -v jq >/dev/null 2>&1 || refuse 'jq is required'
+jq -e '.links and .harnesses and .retired' "$manifest" >/dev/null 2>&1 || refuse "cannot read $manifest"
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/agent-hooks-install.XXXXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-hooks"
+backup_dir="$state/backups/$(date +%Y%m%dT%H%M%S)-$$"
+
+# ---- Plan the links. -------------------------------------------------------------
+links=() # "action<TAB>relative link<TAB>absolute target"
+link_paths=()
+while IFS=$'\t' read -r rel target; do
+	link="$HOME/$rel" target="$root/$target"
+	link_paths+=("$link")
+	[[ -x $target ]] || refuse "manifest target $target is missing or not executable"
+	parent=$(dirname "$link")
+	[[ ! -e $parent || -d $parent ]] || refuse "$parent is not a directory"
+	if [[ -L $link ]]; then
+		[[ $(readlink -- "$link") == "$target" ]] && continue
+		links+=("relink"$'\t'"$rel"$'\t'"$target")
+	elif [[ -d $link ]]; then
+		refuse "$link is a directory where a hook link belongs"
+	elif [[ -e $link ]]; then
+		links+=("replace"$'\t'"$rel"$'\t'"$target")
+	else
+		links+=("create"$'\t'"$rel"$'\t'"$target")
+	fi
+done < <(jq -r '.links[] | [.link, .target] | @tsv' "$manifest")
+
+# ---- Which hook scripts exist here (a manifest link counts: step 1 creates it). ----
+missing='[]'
+while IFS= read -r key; do
+	path=${key/#\$HOME/$HOME}
+	installed=0
+	[[ -x $path ]] && installed=1
+	for link in "${link_paths[@]}"; do [[ $link == "$path" ]] && installed=1; done
+	((installed)) || missing=$(jq -c --arg k "$key" '. + [$k]' <<<"$missing")
+done < <(jq -r '[.harnesses[].groups[].hooks[].command | gsub("\""; "") | split(" ")[0]] | unique[]' "$manifest")
+
+# ---- Plan each settings file. --------------------------------------------------------
+# shellcheck disable=SC2016 # $HOME below is literal: it is written into the settings.
+plan_program='
+def esc: gsub("(?<c>[.*+?^${}()|\\[\\]\\\\])"; "\\\(.c)");
+def norm: (. // "") | gsub("\""; "") | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "") | gsub($home | esc; "$HOME");
+def key: norm | split(" ")[0];
+def canon: {type: (.type // "command"), command: (.command | norm)}
+	+ (if .timeout != null then {timeout} else {} end)
+	+ (if .statusMessage != null then {statusMessage} else {} end);
+$m.harnesses[$h].groups as $groups |
+([$groups[].hooks[].command | key] + [$m.retired[] | key]) as $owned |
+def owned: (.command | key) as $k | any($owned[]; . == $k);
+[$groups[] | .hooks |= map(select((.command | key) as $k | any($missing[]; . == $k) | not)) | select(.hooks | length > 0)] as $desired |
+([$desired[] | .event as $e | (.matcher // null) as $mt | .hooks[] | {event: $e, matcher: $mt, hook: canon}] | sort) as $want |
+([(.hooks // {}) | to_entries[] | .key as $e | .value[]? | (.matcher // null) as $mt | .hooks[]? | select(owned) | {event: $e, matcher: $mt, hook: canon}] | sort) as $have |
+{
+	changed: ($have != $want),
+	added: [$want[] | select(. as $x | any($have[]; . == $x) | not)] | length,
+	removed: [$have[] | select(. as $x | any($want[]; . == $x) | not)] | length,
+	# Written only when changed: owned registrations removed, then the manifest groups.
+	settings: (.hooks = ((.hooks // {})
+			| with_entries(.value |= (map(if (.hooks | type) == "array" then .hooks |= map(select(owned | not)) else . end)
+				| map(select((.hooks | type) != "array" or (.hooks | length) > 0))))
+			| with_entries(select(.value | length > 0)))
+		| reduce $desired[] as $g (.; .hooks[$g.event] = ((.hooks[$g.event] // [])
+			+ [(if $g.matcher then {matcher: $g.matcher} else {} end) + {hooks: [$g.hooks[] | {type: "command"} + .]}])))
+}'
+harnesses=()
+while IFS= read -r harness; do harnesses+=("$harness"); done < <(jq -r '.harnesses | keys[]' "$manifest")
+for harness in "${harnesses[@]}"; do
+	path="$HOME/$(jq -r --arg h "$harness" '.harnesses[$h].settings' "$manifest")"
+	if [[ -e $path ]]; then cat -- "$path" >"$work/$harness.old" || exit 1; else printf '{}\n' >"$work/$harness.old"; fi
+	jq -e 'type == "object"' "$work/$harness.old" >/dev/null 2>&1 || refuse "$path is not a JSON object"
+	jq --slurpfile m "$manifest" --arg h "$harness" --arg home "$HOME" --argjson missing "$missing" \
+		'$m[0] as $m | '"$plan_program" "$work/$harness.old" >"$work/$harness.plan" || refuse "cannot plan $path"
+done
+
+# ---- Report, and stop here for --check. ----------------------------------------------
+changes=${#links[@]}
+for harness in "${harnesses[@]}"; do
+	[[ $(jq -r .changed "$work/$harness.plan") == true ]] && changes=$((changes + 1))
+done
+skipped=$(jq -r 'join(", ")' <<<"$missing")
+[[ -z $skipped ]] || say "not installed on this machine, so not registered: $skipped"
+verb() { if [[ $mode == check ]]; then printf 'would %s' "$1"; else printf '%s' "$2"; fi; }
+for entry in "${links[@]}"; do
+	IFS=$'\t' read -r action rel target <<<"$entry"
+	case $action in
+		create) say "$(verb link linked) ~/$rel -> $target" ;;
+		relink) say "$(verb relink relinked) ~/$rel -> $target (was -> $(readlink -- "$HOME/$rel"))" ;;
+		replace) say "$(verb replace replaced) ~/$rel with a link to $target (old file kept in $backup_dir)" ;;
+	esac
+done
+for harness in "${harnesses[@]}"; do
+	jq -e .changed "$work/$harness.plan" >/dev/null || continue
+	say "$(verb update updated) $harness hooks: $(jq -r '"\(.added) registration(s) added, \(.removed) replaced or removed"' "$work/$harness.plan")"
+done
+if [[ $mode == check ]]; then
+	((changes == 0)) && say 'agent hooks are current.'
+	exit $((changes > 0))
+fi
+
+# ---- Apply. ------------------------------------------------------------------------
+log_event() { mkdir -p -- "$state" && jq -cn --arg when "$(date +%Y-%m-%dT%H:%M:%S%z)" "$@" '$ARGS.named + {when: $when}' >>"$state/log.jsonl"; }
+keep() { # absolute path, path relative to HOME: copy the old contents into the backup
+	mkdir -p -- "$(dirname "$backup_dir/$2")" && cp -p -- "$1" "$backup_dir/$2"
+}
+for entry in "${links[@]}"; do
+	IFS=$'\t' read -r action rel target <<<"$entry"
+	link="$HOME/$rel"
+	mkdir -p -- "$(dirname "$link")" || exit 1
+	case $action in
+		replace)
+			sum=$( (sha256sum 2>/dev/null || shasum -a 256) <"$link" | cut -d' ' -f1)
+			log_event --arg action backup --arg path "$link" --arg backup "$backup_dir/$rel" --arg sha256 "$sum" || exit 1
+			mkdir -p -- "$(dirname "$backup_dir/$rel")" && mv -- "$link" "$backup_dir/$rel" || exit 1 ;;
+		relink)
+			log_event --arg action relink --arg path "$link" --arg old_target "$(readlink -- "$link")" || exit 1 ;;
+	esac
+	ln -sfn -- "$target" "$link" || exit 1
+	log_event --arg action link --arg path "$link" --arg target "$target" || exit 1
+done
+for harness in "${harnesses[@]}"; do
+	jq -e .changed "$work/$harness.plan" >/dev/null || continue
+	rel=$(jq -r --arg h "$harness" '.harnesses[$h].settings' "$manifest")
+	path="$HOME/$rel"
+	mkdir -p -- "$(dirname "$path")" || exit 1
+	# Write through a symlinked settings file rather than replacing the link.
+	if [[ -L $path ]]; then path=$(realpath -- "$path") || exit 1; fi
+	if [[ -e $path ]]; then
+		keep "$path" "$rel" || exit 1
+		log_event --arg action settings --arg path "$path" --arg backup "$backup_dir/$rel" || exit 1
+	fi
+	temp=$(mktemp "$path.new.XXXXXXXX") || exit 1
+	jq '.settings' "$work/$harness.plan" >"$temp" && mv -- "$temp" "$path" || exit 1
+done
+((changes == 0)) && say 'agent hooks were already current.'
+"$root/bin/install-repo-awareness-hooks"

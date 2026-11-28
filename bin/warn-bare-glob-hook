@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# warn-bare-glob — PreToolUse (Bash) advisory hook.
+#
+# The owner's shell has globbing GLOBALLY DISABLED; a bare unquoted `*` will NOT
+# expand and commands like `ls *.md` fail. Agents forget this constantly. This
+# hook WARNS (it never blocks, by the owner's choice): on exit 0 it emits
+# `hookSpecificOutput.additionalContext`, which the model reads, while the tool
+# proceeds through the normal permission flow.
+#
+# Detection is a classifier tuned against a REAL corpus of past failures
+# (harvested via chatscan, command->tool_result linked). The old hook flagged
+# every `*`, including safe quoted regex/pattern args; the current policy is
+# narrower:
+#   - warn on unquoted shell globs that will fail under `set -f`
+#   - warn on `eval` / `bash -c` style re-parsing with `*`
+#   - do NOT warn on ordinary quoted patterns/regex args (`find -name '*.zig'`,
+#     `rg 'a.*b'`, `sed 's/.*//'`) or parameter expansion (`${f##*.}`)
+#
+# We still exclude contexts where a `*` PROVABLY cannot pathname-glob:
+#   - arithmetic  $(( a * b ))      (multiplication, never a glob)
+#   - comments / heredoc bodies      (not executed / passed as data)
+#   - `case` patterns                (matched against the word, not the FS)
+#   - a segment whose first word is `glob`/`expand` (globbing accounted for —
+#     a quoting bug there is a DIFFERENT failure mode than "forgot globbing off")
+#
+# The long explanation is rate-limited per session; compact reminders still
+# appear for repeated risky commands. Test seams:
+#   WARN_BARE_GLOB_NOW             epoch override
+#   WARN_BARE_GLOB_STATE_DIR       state dir
+#   WARN_BARE_GLOB_SESSION         session fallback
+#   WARN_BARE_GLOB_FULL_INTERVAL   seconds between long warnings (default 3600)
+set -u
+
+FULL_INTERVAL="${WARN_BARE_GLOB_FULL_INTERVAL:-3600}"
+
+INPUT=""
+if [ ! -t 0 ]; then INPUT="$(cat 2>/dev/null || true)"; fi
+
+_json_get() {
+	local json="$1" expr="$2"
+	printf '%s' "$json" | jq -r "$expr // empty" 2>/dev/null
+}
+
+_safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'; }
+
+COMMAND=$(_json_get "$INPUT" '.tool_input.command')
+[ -z "$COMMAND" ] && exit 0
+
+read -r -d '' AWK <<'AWK_EOF'
+BEGIN { in_heredoc=0; marker=""; found=0 }
+{ lines[NR]=$0 }
+END {
+	full=""
+	for (i=1;i<=NR;i++) full = full lines[i] "\n"
+	# case-statement guard: case patterns legitimately use bare `*` and `)`.
+	if (full ~ /;;/) { print "0"; exit }
+	if (full ~ /(^|[ \t;&|(])case[ \t]/ && full ~ /[ \t]esac([ \t;&|)]|$)/) { print "0"; exit }
+
+	for (i=1;i<=NR;i++) {
+		line = lines[i]
+		if (in_heredoc) {
+			l = line; sub(/^\t+/, "", l)
+			if (l == marker) { in_heredoc=0; marker="" }
+			continue
+		}
+		if (match(line, /<<-?[ \t]*['"`]?[A-Za-z_][A-Za-z0-9_]*['"`]?/)) {
+			tag = substr(line, RSTART, RLENGTH)
+			sub(/^<<-?[ \t]*/, "", tag); gsub(/['"`]/, "", tag)
+			marker = tag; in_heredoc = 1
+		}
+		raw = line
+		# strip comments (best-effort) — commented text never executes
+		sub(/[ \t]#.*$/, "", raw); sub(/^[ \t]*#.*$/, "", raw)
+		# strip arithmetic $(( ... )) — `*` there is multiplication, never a glob.
+		# Strip ordinary quotes and ${...}; `*` there is passed literally by the
+		# parent shell and is normally intentional (find/rg/sed patterns, array
+		# expansion, parameter suffix removal, etc.).
+		gsub(/\$\(\([^)]*\)\)/, " ", raw)
+		gsub(/'[^']*'/, " ", raw)
+		gsub(/"[^"]*"/, " ", raw)
+		gsub(/\$\{[^}]*\}/, " ", raw)
+		# split into logical command segments (also breaks $( ) substitution)
+		gsub(/&&|\|\||[;|()]/, "\001", raw)
+		n = split(raw, parts, "\001")
+		for (j=1;j<=n;j++) {
+			cmd = parts[j]
+			sub(/^[ \t]+/, "", cmd); sub(/[ \t]+$/, "", cmd)
+			if (cmd == "") continue
+			if (!match(cmd, /^[^ \t]+/)) continue
+			w1 = substr(cmd, 1, RLENGTH)
+			# glob/expand wrappers re-enable globbing -> not a failure
+			if (w1 == "glob" || w1 == "expand") continue
+			# bare unquoted '*' that survived the strips
+			if (cmd ~ /\*/) { found = 1 }
+		}
+	}
+	print (found ? "1" : "0")
+}
+AWK_EOF
+
+# AWK2: does an UNQUOTED `*` remain after stripping quotes/arith/param-exp?
+# Used to gate the concrete `glob <cmd>` suggestion.
+read -r -d '' AWK2 <<'AWK2_EOF'
+{
+	gsub(/'[^']*'/, " ")
+	gsub(/"[^"]*"/, " ")
+	gsub(/\$\(\([^)]*\)\)/, " ")
+	gsub(/\$\{[^}]*\}/, " ")
+	if ($0 ~ /\*/) s = 1
+}
+END { print s + 0 }
+AWK2_EOF
+
+flagged=$(printf '%s\n' "$COMMAND" | awk "$AWK")
+reparsed=0
+if printf '%s\n' "$COMMAND" | grep -q '\*' \
+	&& printf '%s\n' "$COMMAND" | grep -Eq '(^|[[:space:];|&])(eval|(/[^[:space:]]*/)?(bash|sh|zsh|fish)[[:space:]][^;|&]*-[^[:space:]]*c)([[:space:]]|$)'; then
+	reparsed=1
+fi
+
+if [ "$flagged" = "1" ] || [ "$reparsed" = "1" ]; then
+	session=$(_json_get "$INPUT" '.session_id // .sessionId // .thread_id // .threadId // .conversation_id')
+	event=$(_json_get "$INPUT" '.hook_event_name // .hookEventName // .event')
+	[ -n "$session" ] || session="${WARN_BARE_GLOB_SESSION:-default}"
+	[ -n "$event" ] || event="PreToolUse"
+
+	now="${WARN_BARE_GLOB_NOW:-$(date +%s)}"
+	state_dir="${WARN_BARE_GLOB_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/warn-bare-glob}"
+	mkdir -p "$state_dir" 2>/dev/null || true
+	state_file="$state_dir/state-$(_safe "$session")"
+	last_full=0
+	have_state=0
+	if [ -f "$state_file" ]; then
+		have_state=1
+		read -r last_full < "$state_file" 2>/dev/null || true
+		[ -n "$last_full" ] || last_full=0
+	fi
+
+	mode="short"
+	if [ "$have_state" -eq 0 ] || [ $(( now - last_full )) -ge "$FULL_INTERVAL" ]; then
+		mode="long"
+		tmp="$state_file.tmp.$$"
+		printf '%s\n' "$now" > "$tmp" 2>/dev/null && mv -f "$tmp" "$state_file" 2>/dev/null || true
+	fi
+
+	if [ "$reparsed" = "1" ]; then
+		long_base="⚠️ Possible glob re-expansion detected. This command passes '*' through eval or a child shell (\`bash -c\`/\`sh -c\` style). The parent shell has globbing disabled, but the child shell may re-enable normal glob expansion. Quote intentionally, or use \`glob\` inside the child command when filesystem expansion is intended."
+		short_base="⚠️ Glob reminder: '*' inside eval/bash -c may be re-expanded by the child shell; quote intentionally or use \`glob\` inside the child when needed."
+	else
+		long_base="⚠️ Bare glob detected. This shell has globbing GLOBALLY DISABLED, so an unquoted '*' will NOT expand — the command will likely fail (e.g. \"No such file or directory: *.md\"). The 'glob' wrapper enables expansion for one command, 'expand' handles brace/recursive patterns, and quoting makes '*' literal. See \`glob --help\`."
+		short_base="⚠️ Glob reminder: unquoted '*' will NOT expand in this shell. Use \`glob <cmd>\` for shell-style expansion, \`expand\` for recursive/brace patterns, or quote '*' when literal."
+	fi
+
+	# Build a CONCRETE fix only when it would be correct: a SIMPLE single command
+	# (no pipeline/separator/redirect/substitution; first word a real command,
+	# not a shell keyword) whose '*' is genuinely UNQUOTED. Otherwise -> generic.
+	suggest=""
+	if [ "$(printf '%s' "$COMMAND" | wc -l)" -eq 0 ] \
+		&& ! printf '%s' "$COMMAND" | grep -q '[|;&<>`]' \
+		&& ! printf '%s' "$COMMAND" | grep -q '[$]('; then
+		first=$(printf '%s' "$COMMAND" | awk '{print $1}')
+		case "$first" in
+			for|while|until|if|then|else|elif|fi|do|done|case|esac|select|function|time|glob|expand|"{"|"}"|"!"|"["|"[[") : ;;
+			*)
+				if printf '%s' "$first" | grep -qE '^[A-Za-z0-9_./-]+$'; then
+					[ "$(printf '%s\n' "$COMMAND" | awk "$AWK2")" = "1" ] && suggest="glob $COMMAND"
+				fi
+				;;
+		esac
+	fi
+
+	if [ "$mode" = "long" ]; then
+		base="$long_base"
+	else
+		base="$short_base"
+	fi
+
+	if [ -n "$suggest" ]; then
+		msg="$base"$'\n'"Suggested fix for THIS command: \`$suggest\`"
+	elif [ "$mode" = "long" ] && [ "$reparsed" != "1" ]; then
+		msg="$base"$'\n'"(Quoted '*' in regex/pattern args — e.g. \`find -name '*.x'\`, \`rg 'a.*b'\`, \`sed 's/.*//'\` — is passed literally and no longer triggers this hook. For real shell expansion, prefix the specific command that consumes the glob with \`glob\`.)"
+	else
+		msg="$base"
+	fi
+	jq -n --arg event "$event" --arg msg "$msg" --arg mode "$mode" '{hookSpecificOutput:{hookEventName:$event,additionalContext:$msg},systemMessage:("warn-bare-glob: globbing is off in this shell (" + $mode + ")")}'
+fi
+exit 0

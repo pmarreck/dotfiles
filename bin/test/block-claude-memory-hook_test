@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Tests for block-claude-memory: Claude Code's per-project memory directory must
+# not be written to. Durable lessons belong in the shared, cross-LLM roots
+# ($HOME/MEMORIES or <project>/MEMORIES) managed by the `memories` skill, so
+# other agents (Codex, Gemini, …) can actually see them.
+#
+# Exit code = number of failed assertions.
+
+set -u
+
+HOOK="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/block-claude-memory-hook"
+
+tests=0
+fails=0
+
+# Feed the hook a PreToolUse payload; echo its exit code.
+run_hook() { # $1=tool_name  $2=file_path
+	printf '{"tool_name":"%s","tool_input":{"file_path":"%s"}}' "$1" "$2" \
+		| "$HOOK" >/dev/null 2>&1
+	printf '%s' "$?"
+}
+
+assert_rc() { # $1=desc  $2=expected  $3=actual
+	((tests++))
+	if [ "$2" = "$3" ]; then
+		echo "✓ $1"
+	else
+		echo "✗ $1 (expected rc=$2, got rc=$3)" >&2
+		((fails++)) || :
+	fi
+}
+
+# ── Must BLOCK: Claude's per-project memory dir, any tool that writes ─────────
+assert_rc "blocks Write into .claude/projects/<slug>/memory/" \
+	2 "$(run_hook Write "$HOME/.claude/projects/-home-user-project/memory/foo.md")"
+assert_rc "blocks Edit into .claude/projects/<slug>/memory/" \
+	2 "$(run_hook Edit "$HOME/.claude/projects/-home-user-project/memory/foo.md")"
+assert_rc "blocks the MEMORY.md index in that directory" \
+	2 "$(run_hook Write "$HOME/.claude/projects/-home-user-project/memory/MEMORY.md")"
+assert_rc "blocks a different project slug too" \
+	2 "$(run_hook Write "$HOME/.claude/projects/-home-user-Code-other/memory/bar.md")"
+assert_rc "blocks a nested path under memory/" \
+	2 "$(run_hook Write "$HOME/.claude/projects/-home-user-project/memory/sub/baz.md")"
+
+# ── Must ALLOW: the canonical shared roots and ordinary files ─────────────────
+assert_rc "allows the shared root \$HOME/MEMORIES" \
+	0 "$(run_hook Write "$HOME/MEMORIES/some durable lesson.frontmatter.md")"
+assert_rc "allows a project-scoped MEMORIES/ root" \
+	0 "$(run_hook Write "$HOME/Code/fsearch/MEMORIES/a lesson.frontmatter.md")"
+assert_rc "allows an ordinary source file" \
+	0 "$(run_hook Write "$HOME/dotfiles/bin/glob")"
+assert_rc "allows other files under .claude (settings, hooks, skills)" \
+	0 "$(run_hook Write "$HOME/.claude/settings.json")"
+assert_rc "allows a path merely containing the word memory" \
+	0 "$(run_hook Write "$HOME/Code/proj/src/memory_pool.zig")"
+# A directory named memory that is NOT under .claude/projects must stay writable.
+assert_rc "allows an unrelated memory/ directory outside .claude/projects" \
+	0 "$(run_hook Write "$HOME/Code/proj/memory/notes.md")"
+
+echo
+if [ "$fails" -eq 0 ]; then
+	echo "All $tests block-claude-memory tests passed"
+else
+	echo "$fails of $tests block-claude-memory tests failed" >&2
+fi
+exit "$fails"

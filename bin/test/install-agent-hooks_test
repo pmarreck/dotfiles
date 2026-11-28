@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# install-agent-hooks against a disposable HOME: links replace stale copies (kept in a
+# backup), registrations match the manifest without disturbing unrelated settings,
+# retired and absent scripts are not registered, the run is idempotent (also after the
+# repository-awareness installer reorders groups), --check changes nothing, and bad
+# input refuses the whole run.
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+installer="$root/bin/install-agent-hooks"
+manifest="$root/bin/src/agent-hooks.json"
+work=$(mktemp -d "${TMPDIR:-/tmp}/agent-hooks-test.XXXXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+fresh_home() {
+	export HOME="$work/home$1" XDG_STATE_HOME="$work/home$1/.local/state"
+	mkdir -p "$HOME/.claude/hooks/block-rm" "$HOME/.codex" "$HOME/Code/llmsend/skills/llmsend/scripts"
+	# Hosts keep the repository at ~/dotfiles and link ~/bin to its bin directory.
+	ln -s "$root" "$HOME/dotfiles"
+	ln -s "$root/bin" "$HOME/bin"
+	# llmsend is checked out here; llm_skills is not.
+	printf '#!/bin/sh\nexit 0\n' >"$HOME/Code/llmsend/skills/llmsend/scripts/inbox-awareness-hook"
+	printf '#!/bin/sh\nexit 0\n' >"$HOME/Code/llmsend/skills/llmsend/scripts/block-prompt-injection-hook"
+	chmod +x "$HOME/Code/llmsend/skills/llmsend/scripts/"*
+}
+run() { output=$("$installer" "$@" 2>&1); rc=$?; }
+# Every (event, matcher, command) registered in a settings file, with $HOME literal.
+registered() { jq -c '[.hooks // {} | to_entries[] | .key as $e | .value[] | (.matcher // null) as $m | .hooks[] | [$e, $m, .command]] | sort' "$1"; }
+
+# ---- A host with stale copies and settings that drifted. ----------------------------
+fresh_home 1
+printf '#!/bin/sh\necho old copy\n' >"$HOME/.claude/hooks/block-rm/block-rm.sh"
+mkdir -p "$HOME/.codex/hooks"
+ln -s /nonexistent/old-time-hook "$HOME/.codex/hooks/time-awareness.sh"
+H=$HOME
+cat >"$HOME/.claude/settings.json" <<EOF
+{"permissions":{"allow":["Bash(ls:*)"]},"model":"keep-me",
+ "hooks":{
+  "PreToolUse":[
+   {"matcher":"Bash","hooks":[
+     {"type":"command","command":"$H/.claude/hooks/block-rm/block-rm.sh","timeout":9},
+     {"type":"command","command":"$H/.claude/hooks/block-git/block-git.sh"},
+     {"type":"command","command":"unrelated-guard"}]}],
+  "PreCompact":[{"hooks":[{"type":"command","command":"$H/.claude/hooks/jj-orphan-check/jj-orphan-check.sh"}]}],
+  "SessionStart":[{"hooks":[{"type":"command","command":"bash '$H/.claude/hooks/herdr-agent-state.sh' session"}]}]}}
+EOF
+printf '{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"keep-codex"}]}]}}\n' >"$HOME/.codex/hooks.json"
+
+run --check
+check test "$rc" -eq 1
+check grep -q 'would replace ~/.claude/hooks/block-rm/block-rm.sh' <<<"$output"
+check grep -q 'would update claude hooks' <<<"$output"
+check grep -q 'old copy' "$HOME/.claude/hooks/block-rm/block-rm.sh"
+check test ! -e "$HOME/.claude/hooks/warn-bare-glob"
+check test ! -e "$HOME/.local/state/agent-hooks"
+
+run
+check test "$rc" -eq 0
+check grep -q 'not installed on this machine, so not registered: $HOME/Code/llm_skills/writing-rust/scripts/unsafe-advisory-hook' <<<"$output"
+# Every link points at its tracked script.
+while IFS=$'\t' read -r rel target; do
+	check test "$(readlink "$HOME/$rel")" = "$root/$target"
+done < <(jq -r '.links[] | [.link, .target] | @tsv' "$manifest")
+# The stale copy is kept, and the log names it with its checksum.
+backup=$(jq -r 'select(.action == "backup") | .backup' "$HOME/.local/state/agent-hooks/log.jsonl")
+check grep -q 'old copy' "$backup"
+check jq -e --arg p "$HOME/.claude/hooks/block-rm/block-rm.sh" 'select(.action == "backup") | .path == $p and (.sha256 | length == 64)' "$HOME/.local/state/agent-hooks/log.jsonl"
+check jq -e 'select(.action == "relink") | .old_target == "/nonexistent/old-time-hook"' "$HOME/.local/state/agent-hooks/log.jsonl"
+# The previous settings are kept too.
+check jq -e '.model == "keep-me"' "$(jq -r 'select(.action == "settings" and (.path | endswith(".claude/settings.json"))) | .backup' "$HOME/.local/state/agent-hooks/log.jsonl")"
+# Unrelated settings and hooks survive; retired and stale registrations do not.
+s="$HOME/.claude/settings.json"
+check jq -e '.permissions.allow == ["Bash(ls:*)"] and .model == "keep-me"' "$s"
+check jq -e '[.hooks[][].hooks[].command] | index("unrelated-guard") != null' "$s"
+check jq -e '[.hooks.SessionStart[].hooks[].command] | any(contains("herdr-agent-state.sh"))' "$s"
+check jq -e '[.hooks[][].hooks[].command] | all(contains("block-git") or contains("jj-orphan-check") | not)' "$s"
+check jq -e 'has("hooks") and (.hooks | has("PreCompact") | not)' "$s"
+check jq -e '[.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[] | select(.command == "$HOME/.claude/hooks/block-rm/block-rm.sh") | .timeout] == [2]' "$s"
+check jq -e '[.hooks[][].hooks[].command] | all(contains("unsafe-advisory-hook") | not)' "$s"
+check jq -e '[.hooks.PreToolUse[].hooks[].command] | any(. == "$HOME/Code/llmsend/skills/llmsend/scripts/block-prompt-injection-hook")' "$s"
+check jq -e '[.hooks.PostToolUse[].hooks[].command] | any(contains("repo-awareness"))' "$s"
+# Every manifest registration that can run here is present, exactly as listed.
+want=$(jq -c --arg h claude '[.harnesses[$h].groups[] | .event as $e | (.matcher // null) as $m | .hooks[] | select(.command | contains("llm_skills") | not) | [$e, $m, .command]] | sort' "$manifest")
+check jq -e --argjson w "$want" '[.hooks // {} | to_entries[] | .key as $e | .value[] | (.matcher // null) as $m | .hooks[] | [$e, $m, .command]] as $r | all($w[]; . as $x | any($r[]; . == $x))' "$s"
+c="$HOME/.codex/hooks.json"
+check jq -e '[.hooks.PostToolUse[].hooks[].command] | index("keep-codex") != null' "$c"
+check jq -e '[.hooks.PreToolUse[] | select(.matcher == "^Bash$|^Shell$|^shell$") | .hooks[].command] == ["$HOME/.codex/hooks/bash-safety.sh"]' "$c"
+
+# ---- A second run changes nothing. ------------------------------------------------
+first_claude=$(cat "$s") first_codex=$(cat "$c")
+backups_before=$(find "$HOME/.local/state/agent-hooks/backups" -type f | wc -l)
+run
+check test "$rc" -eq 0
+check grep -q 'agent hooks were already current' <<<"$output"
+check test "$(cat "$s")" = "$first_claude"
+check test "$(cat "$c")" = "$first_codex"
+check test "$(find "$HOME/.local/state/agent-hooks/backups" -type f | wc -l)" -eq "$backups_before"
+run --check
+check test "$rc" -eq 0
+# The repository-awareness installer moves its groups to the end; that is not drift.
+"$root/bin/install-repo-awareness-hooks" >/dev/null
+run --check
+check test "$rc" -eq 0
+
+# ---- Absolute paths and other groupings are the same registrations. --------------------
+fresh_home 2
+"$installer" >/dev/null 2>&1
+jq --arg home "$HOME" '.hooks |= with_entries(.value |= map(.hooks |= map(if .command | contains("repo-awareness") then . else .command |= gsub("\\$HOME"; $home) end))) | .hooks.PreToolUse |= reverse' \
+	"$HOME/.claude/settings.json" >"$work/abs.json" && cp "$work/abs.json" "$HOME/.claude/settings.json"
+before=$(cat "$HOME/.claude/settings.json")
+run --check
+check test "$rc" -eq 0
+run
+check test "$(cat "$HOME/.claude/settings.json")" = "$before"
+
+# ---- Bad input refuses the whole run before anything changes. ------------------------
+fresh_home 3
+printf 'broken' >"$HOME/.codex/hooks.json"
+run
+check test "$rc" -eq 1
+check grep -q 'is not a JSON object; nothing changed' <<<"$output"
+check test ! -e "$HOME/.claude/hooks/block-attribution"
+check test "$(cat "$HOME/.codex/hooks.json")" = broken
+check test ! -e "$HOME/.claude/settings.json"
+fresh_home 4
+mkdir -p "$HOME/.claude/hooks/warn-bare-glob/warn-bare-glob.sh"
+run
+check test "$rc" -eq 1
+check grep -q 'is a directory where a hook link belongs' <<<"$output"
+check test ! -e "$HOME/.claude/hooks/block-rm/block-rm.sh"
+run --bogus
+check test "$rc" -eq 2
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

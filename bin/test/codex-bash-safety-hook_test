@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# codex-bash-safety-hook: turns Codex's hook input into the Claude-style payload, runs
+# each guard installed under $HOME, propagates a block, and skips a guard that is not
+# installed instead of failing every command.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="$root/bin/codex-bash-safety-hook"
+T=$(mktemp -d "${TMPDIR:-/tmp}/codex-bash-safety-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+bash_path=$(command -v bash)
+
+# A fake HOME with recording guards: each logs the payload it got, and the rm guard
+# blocks a command containing "rm ".
+H="$T/home"
+guard() { # relative path, body
+	mkdir -p "$(dirname "$H/$1")"
+	{ printf '#!%s\n' "$bash_path"; printf '%s\n' "$2"; } >"$H/$1"
+	chmod +x "$H/$1"
+}
+guard .claude/hooks/block-rm/block-rm.sh 'p=$(cat); printf "%s\n" "$p" >>"$HOME/rm.log"; case $p in *"rm "*) echo "BLOCKED rm" >&2; exit 2 ;; esac'
+guard .claude/hooks/block-attribution/block-attribution.sh 'cat >>"$HOME/attribution.log"'
+guard .claude/hooks/warn-bare-glob/warn-bare-glob.sh 'cat >/dev/null'
+guard .claude/hooks/shellcheck-gate/shellcheck-gate.sh 'cat >/dev/null'
+# No llmsend checkout: its guard is absent on this host.
+
+run() { out=$(printf '%s' "$1" | HOME="$H" "$hook" 2>&1); rc=$?; }
+
+run '{"hook_event_name":"PreToolUse","tool_input":{"command":"ls -la"}}'
+check test "$rc" -eq 0
+check grep -qF '{"hook_event_name":"PreToolUse","tool_input":{"command":"ls -la"}}' "$H/rm.log"
+check grep -qF '"command":"ls -la"' "$H/attribution.log"
+
+# Codex's other field spellings normalize to the same payload.
+run '{"hookEventName":"PreToolUse","input":{"command":"echo codex"}}'
+check test "$rc" -eq 0
+check grep -qF '"command":"echo codex"' "$H/rm.log"
+
+# A block stops the chain with the guard's status and message.
+run '{"tool_input":{"command":"rm important"}}'
+check test "$rc" -eq 2
+check grep -q 'BLOCKED rm' <<<"$out"
+check test "$(grep -c 'rm important' "$H/attribution.log")" -eq 0
+
+# Input without a command is ignored.
+run '{"tool_input":{}}'
+check test "$rc" -eq 0
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

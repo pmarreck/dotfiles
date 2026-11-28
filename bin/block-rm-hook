@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -u
+
+COMMAND=$(jq -r '.tool_input.command')
+
+# Block if `rm` (but not `rm-safe`) appears as the first OR second word of a
+# command, where "command" means: start of a logical command — start-of-line
+# or after `;`, `&&`, `||`, `|`, or `(`. Heredoc bodies and shell line-comments
+# are stripped first since their contents are data, not commands.
+#
+# This catches the common indirect invocations (`xargs rm`, `glob rm *`,
+# `nice rm`, `nohup rm`, `time rm`, `command rm`, etc.) without trying to be
+# a full bash parser. Edge cases that slip through (rm as 3rd+ arg, rm inside
+# `bash -c '...'` strings, `find -delete`, `unlink`) are acknowledged holes.
+printf '%s\n' "$COMMAND" | awk '
+  BEGIN { in_heredoc = 0; marker = ""; found = 0 }
+
+  # Heredoc body: skip until close marker.
+  {
+    if (in_heredoc) {
+      line = $0
+      sub(/^\t+/, "", line)        # <<-EOF strips leading tabs on close
+      if (line == marker) { in_heredoc = 0; marker = "" }
+      next
+    }
+  }
+
+  # Detect heredoc opener on this line; line itself is still scanned (the
+  # opener may share a line with a real `rm` command, e.g. `rm foo <<EOF`).
+  {
+    if (match($0, /<<-?[[:space:]]*['"'"'"]?[A-Za-z_][A-Za-z0-9_]*['"'"'"]?/)) {
+      tag = substr($0, RSTART, RLENGTH)
+      sub(/^<<-?[[:space:]]*/, "", tag)
+      gsub(/['"'"'"]/, "", tag)
+      marker = tag
+      in_heredoc = 1
+    }
+  }
+
+  # Strip comments (best-effort; not aware of quoted-string contexts):
+  # `# ...` after whitespace, or a line starting with `#`.
+  {
+    raw = $0
+    sub(/[[:space:]]#.*$/, "", raw)
+    sub(/^[[:space:]]*#.*$/, "", raw)
+  }
+
+  # Split into logical commands on shell separators. Replace each separator
+  # with NUL, then split on NUL.
+  {
+    gsub(/&&|\|\||[;|()]/, "\001", raw)
+    n = split(raw, parts, "\001")
+    for (i = 1; i <= n; i++) {
+      cmd = parts[i]
+      sub(/^[[:space:]]+/, "", cmd)
+      sub(/[[:space:]]+$/, "", cmd)
+      if (cmd == "") continue
+
+      # (No apostrophes anywhere in this awk program: it is single-quoted
+      # shell text, and one stray apostrophe breaks the whole hook.)
+      nw = split(cmd, words, /[[:space:]]+/)
+      w1 = words[1]
+      w2 = (nw >= 2) ? words[2] : ""
+      if (w1 == "rm") { found = 1; next }
+
+      # git rm is a git subcommand, not GNU rm. Without force it refuses to
+      # remove files with uncommitted changes, so whatever it removes stays
+      # recoverable from history. Force (-f, --force, a short cluster such as
+      # -rf, or an abbreviation such as --forc) skips that check and can
+      # discard edits that exist nowhere else, so forced git rm is blocked.
+      # Covers git as the first or second word (env git, nice git) and git
+      # global options before rm (git -C dir rm). Words after -- are paths.
+      gi = 0
+      if (w1 ~ /(^|\/)git$/) gi = 1
+      else if (w2 ~ /(^|\/)git$/) gi = 2
+      if (gi) {
+        saw_rm = 0
+        for (k = gi + 1; k <= nw; k++) {
+          w = words[k]
+          gsub(/["'"'"']/, "", w)
+          if (!saw_rm) { if (w == "rm") saw_rm = 1; continue }
+          if (w == "--") break
+          if (w ~ /^-[^-]*f/ || w ~ /^--f(o(r(c(e)?)?)?)?$/) { forced_git_rm = 1; break }
+        }
+        continue
+      }
+
+      if (w2 == "rm") { found = 1; next }
+    }
+  }
+
+  END { exit (found ? 1 : (forced_git_rm ? 3 : 0)) }
+'
+rc=$?
+
+case $rc in
+  0) exit 0 ;;
+  3)
+    echo "BLOCKED: forced git rm (-f/--force) can permanently discard uncommitted edits, including another agent's work. Use plain git rm (it refuses files with local changes), or commit/stash first." >&2
+    exit 2
+    ;;
+  *)
+    echo "BLOCKED: Use rm-safe instead of rm. A Nix dev shell can put GNU rm ahead of the rm-safe shadow on PATH." >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,79 @@
+{
+  "about": "Shared Claude Code and Codex hooks; bin/install-agent-hooks applies this file. links: each $HOME path becomes a symlink to its tracked script. harnesses: the registrations each settings file must hold (commands use $HOME; a hook whose script is not installed on a host is skipped there). retired: scripts whose registrations are removed. Repository-awareness hooks belong to bin/install-repo-awareness-hooks, which install-agent-hooks runs afterward; machine-specific hooks (Herdr, Supacode) are not listed and are left alone.",
+  "links": [
+    { "link": ".claude/hooks/block-rm/block-rm.sh", "target": "bin/block-rm-hook" },
+    { "link": ".claude/hooks/block-attribution/block-attribution.sh", "target": "bin/block-attribution-hook" },
+    { "link": ".claude/hooks/warn-bare-glob/warn-bare-glob.sh", "target": "bin/warn-bare-glob-hook" },
+    { "link": ".claude/hooks/shellcheck-gate/shellcheck-gate.sh", "target": "bin/shellcheck-gate-hook" },
+    { "link": ".claude/hooks/block-claude-memory/block-claude-memory.sh", "target": "bin/block-claude-memory-hook" },
+    { "link": ".claude/hooks/codescan-redirect/redirect.sh", "target": "bin/codescan-redirect-hook" },
+    { "link": ".codex/hooks/bash-safety.sh", "target": "bin/codex-bash-safety-hook" },
+    { "link": ".codex/hooks/time-awareness.sh", "target": "bin/codex-time-awareness-hook" },
+    { "link": ".codex/hooks/git-status-awareness.sh", "target": "bin/codex-git-status-awareness-hook" }
+  ],
+  "harnesses": {
+    "claude": {
+      "settings": ".claude/settings.json",
+      "groups": [
+        { "event": "PostToolUse", "hooks": [
+          { "command": "$HOME/bin/time-awareness-hook" },
+          { "command": "$HOME/Code/llmsend/skills/llmsend/scripts/inbox-awareness-hook", "timeout": 5 }
+        ] },
+        { "event": "UserPromptSubmit", "hooks": [
+          { "command": "$HOME/bin/time-awareness-hook" },
+          { "command": "$HOME/Code/llmsend/skills/llmsend/scripts/inbox-awareness-hook", "timeout": 5 }
+        ] },
+        { "event": "PreToolUse", "matcher": "Grep|Glob|Agent|Read", "hooks": [
+          { "command": "$HOME/.claude/hooks/codescan-redirect/redirect.sh", "timeout": 5, "statusMessage": "Checking codescan availability..." }
+        ] },
+        { "event": "PreToolUse", "matcher": "Bash", "hooks": [
+          { "command": "$HOME/.claude/hooks/block-rm/block-rm.sh", "timeout": 2 },
+          { "command": "$HOME/.claude/hooks/warn-bare-glob/warn-bare-glob.sh", "timeout": 2 },
+          { "command": "$HOME/.claude/hooks/shellcheck-gate/shellcheck-gate.sh", "timeout": 5 },
+          { "command": "$HOME/.claude/hooks/block-attribution/block-attribution.sh", "timeout": 2 },
+          { "command": "$HOME/Code/llmsend/skills/llmsend/scripts/block-prompt-injection-hook", "timeout": 2 },
+          { "command": "$HOME/dotfiles/bin/tmpdir-advisory-hook" }
+        ] },
+        { "event": "PreToolUse", "matcher": "Write|Edit|NotebookEdit", "hooks": [
+          { "command": "$HOME/.claude/hooks/block-claude-memory/block-claude-memory.sh", "timeout": 2 },
+          { "command": "$HOME/dotfiles/bin/tmpdir-advisory-hook" }
+        ] },
+        { "event": "PreToolUse", "matcher": "Write|Edit|MultiEdit", "hooks": [
+          { "command": "$HOME/Code/llm_skills/writing-rust/scripts/unsafe-advisory-hook", "timeout": 5 }
+        ] }
+      ]
+    },
+    "codex": {
+      "settings": ".codex/hooks.json",
+      "groups": [
+        { "event": "PostToolUse", "hooks": [
+          { "command": "$HOME/.codex/hooks/time-awareness.sh", "timeout": 5 },
+          { "command": "$HOME/Code/llmsend/skills/llmsend/scripts/inbox-awareness-hook", "timeout": 5 }
+        ] },
+        { "event": "UserPromptSubmit", "hooks": [
+          { "command": "$HOME/.codex/hooks/time-awareness.sh", "timeout": 5 },
+          { "command": "$HOME/Code/llmsend/skills/llmsend/scripts/inbox-awareness-hook", "timeout": 5 }
+        ] },
+        { "event": "PreToolUse", "matcher": "^Bash$|^Shell$|^shell$", "hooks": [
+          { "command": "$HOME/.codex/hooks/bash-safety.sh", "timeout": 5, "statusMessage": "Checking shell safety hooks" }
+        ] },
+        { "event": "PreToolUse", "matcher": "Grep|Glob|Agent|Read|grep|glob|read_file|ReadFile", "hooks": [
+          { "command": "$HOME/.claude/hooks/codescan-redirect/redirect.sh", "timeout": 5, "statusMessage": "Checking codescan availability..." }
+        ] },
+        { "event": "PreToolUse", "matcher": "Write|Edit|NotebookEdit|write|edit|apply_patch|ApplyPatch", "hooks": [
+          { "command": "$HOME/.claude/hooks/block-claude-memory/block-claude-memory.sh", "timeout": 2 }
+        ] },
+        { "event": "PreToolUse", "matcher": "Write|Edit|MultiEdit|write|edit|apply_patch|ApplyPatch", "hooks": [
+          { "command": "$HOME/Code/llm_skills/writing-rust/scripts/unsafe-advisory-hook", "timeout": 5 }
+        ] },
+        { "event": "PreToolUse", "matcher": "^Bash$|^Shell$|^shell$|^exec_command$|Write|Edit|NotebookEdit|apply_patch|ApplyPatch", "hooks": [
+          { "command": "$HOME/dotfiles/bin/tmpdir-advisory-hook" }
+        ] }
+      ]
+    }
+  },
+  "retired": [
+    "$HOME/.claude/hooks/block-git/block-git.sh",
+    "$HOME/.claude/hooks/jj-orphan-check/jj-orphan-check.sh"
+  ]
+}
