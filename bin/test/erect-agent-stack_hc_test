@@ -142,5 +142,24 @@ ERECT_HERDR="$T/bin/tui-herdr" run "$project"
 check test "$rc" -eq 0
 check grep -q '^do space.new' "$T/calls"
 
+# 10. Antigravity (agy) with a named model, fresh or resumed; a malformed model is refused.
+reset; save_record
+run --fresh --agent agy --model gemini-4-neon-high "$project"
+check test "$rc" -eq 0
+check test "$(sed -n 1p "$T/calls" | sed -E 's/herdr\.space=sp[0-9a-f]{32}/herdr.space=SP/; s/herdr\.tab=tb[0-9a-f]{32}/herdr.tab=TB/')" = "run --json --bg --no-parent --keep --label herdr.space=SP --label herdr.tab=TB --name a-project --cwd $project -- agy --dangerously-skip-permissions --model gemini-4-neon-high"
+check test "$(sed -n 2p "$T/calls")" = 'label t40 project=a project backend=agy'
+reset
+run --agent agy --resume C0FFEE-1 "$project"
+check grep -q -- '-- agy --dangerously-skip-permissions --conversation C0FFEE-1$' "$T/calls"
+reset
+run --fresh --model 'bad model;rm' "$project"
+check test "$rc" -eq 64
+check test ! -s "$T/calls"
+# A live Antigravity agent is reused as backend agy.
+reset
+terminals "$(jq -cn --arg p "$project" '[{address:"t11",state:"live",agent:"antigravity",status:"idle",cwd:$p}]')"
+run --json "$project"
+check test "$(jq -r '.agent + " " + .pane' <<<"$out")" = 'agy t11'
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

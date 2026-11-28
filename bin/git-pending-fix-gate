@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Refuse a commit while a delivered bug fix is pending on this branch and not yet in the
+# code. Hulk (the fleet's bug fixer) records each fix it hands to a busy project as
+#   refs/hulk/pending/<branch>/<N>  ->  its fix commit
+# and drops a bugfix<N>.diff beside it for convenience. The file is not the check:
+# deleting it changes nothing. Git decides whether the fix is in:
+#   - the fix commit is in HEAD's history, or a patch-identical commit is
+#     (git cherry: `git am` and `git cherry-pick` both count), or
+#   - the commit being made contains it (the fix reverse-applies to the index).
+# A fix found in HEAD's history is retired on the spot: its ref is deleted and its
+# bugfix<N>.diff (N is unique per repository) goes to the Trash. Only the target branch
+# is checked, so Hulk's own hulk/* fix branches never see their pending refs.
+# ALLOW_PENDING_BUGFIX='reason' overrides for one commit, for example a fix applied
+# with deliberate changes.
+set -u
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || exit 0 # detached: no target branch
+head=$(git rev-parse --verify --quiet HEAD) || exit 0 # first commit: nothing can be pending
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=''
+retire() { # ref N: the fix is in HEAD's history
+	git update-ref -d "$1" 2>/dev/null || return 0
+	local file="$top/bugfix$2.diff" note=''
+	if [[ -n $top && -f $file ]]; then
+		if command -v rm-safe >/dev/null 2>&1 && rm-safe "$file" >/dev/null 2>&1; then note="; moved bugfix$2.diff to the Trash"
+		else note="; bugfix$2.diff can be deleted"; fi
+	fi
+	printf 'Hulk fix %s is in the code: retired its pending ref%s.\n' "$2" "$note" >&2
+}
+
+pending=()
+while IFS=' ' read -r ref fix; do
+	n=${ref#refs/hulk/pending/"$branch"/}
+	[[ $n =~ ^[0-9]+$ ]] || continue
+	if git merge-base --is-ancestor "$fix" "$head" 2>/dev/null; then retire "$ref" "$n"; continue; fi
+	base=$(git merge-base "$head" "$fix" 2>/dev/null) || base=''
+	if [[ -n $base ]]; then
+		# Every commit of the fix has a patch-identical one in HEAD (lines "- sha"); a failed
+		# or empty listing proves nothing.
+		if cherry=$(git cherry "$head" "$fix" "$base" 2>/dev/null) && [[ -n $cherry && $'\n'$cherry != *$'\n+'* ]]; then
+			retire "$ref" "$n"; continue
+		fi
+		# Not committed yet, but this commit carries it: let it through; the next run retires it.
+		git diff --binary "$base" "$fix" | git apply --cached --reverse --check >/dev/null 2>&1 && continue
+	fi
+	pending+=("${ref#refs/hulk/pending/"$branch"/}:$fix")
+done < <(git for-each-ref --format='%(refname) %(objectname)' "refs/hulk/pending/$branch/")
+
+((${#pending[@]})) || exit 0
+if [[ -n ${ALLOW_PENDING_BUGFIX:-} ]]; then
+	printf 'Pending Hulk fix override (%s): %s\n' "$ALLOW_PENDING_BUGFIX" "${pending[*]}" >&2
+	exit 0
+fi
+{
+	printf 'Commit refused: Hulk delivered bug fixes to %s that are not in the code yet.\n' "$branch"
+	for item in "${pending[@]}"; do
+		n=${item%%:*} fix=${item#*:}
+		printf '  bugfix%s: %s\n' "$n" "$(git log -1 --format=%s "$fix" 2>/dev/null)"
+		printf '    apply: git cherry-pick refs/hulk/pending/%s/%s   (or: git am -3 bugfix%s.diff)\n' "$branch" "$n" "$n"
+	done
+	printf 'Then run the tests, delete the bugfix file and commit. Deleting the file alone does not\n'
+	printf 'unblock this; git checks whether the fix is in. If you applied it with deliberate changes or\n'
+	printf 'reject it, tell Hulk and commit once with ALLOW_PENDING_BUGFIX='"'"'reason'"'"'.\n'
+} >&2
+exit 1

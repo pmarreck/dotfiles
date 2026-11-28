@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# git-pending-fix-gate against real repositories: a delivered fix pending on a branch
+# blocks commits until git shows it in the code; deleting the bugfix file does not.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+gate="$root/bin/git-pending-fix-gate"
+T="$(mktemp -d "${TMPDIR:-/tmp}/pending-fix-gate.XXXXXX")" || exit 1
+orig_path=$PATH
+# The original PATH: the recording rm-safe below must not handle the cleanup.
+trap 'PATH=$orig_path command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+refuses() { ! "$@"; }
+
+# A recording rm-safe, so retirement is observable and nothing reaches the real Trash.
+mkdir -p "$T/bin" "$T/trash"
+printf '#!%s\nmv -- "$1" "%s/"\n' "$(command -v bash)" "$T/trash" >"$T/bin/rm-safe"
+chmod +x "$T/bin/rm-safe"
+PATH="$T/bin:$PATH" # PATH is already exported
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+g() { git -c core.hooksPath=/dev/null "$@"; }
+
+# A repository on yolo with a Hulk fix commit (made on a hulk/ branch, as hulk-worktree
+# does) recorded as pending fix 1, plus its convenience file.
+new_repo() {
+	R="$T/repo$((++n))"; mkdir -p "$R"; cd "$R" || exit 1
+	g init -q -b yolo .
+	printf 'a\nb\nc\n' >code.txt; g add code.txt; g commit -qm base
+	g checkout -q -b hulk/fix-b
+	printf 'a\nB fixed\nc\n' >code.txt; g commit -qam 'Fix b'
+	fix=$(g rev-parse HEAD)
+	g checkout -q yolo; g branch -q -D hulk/fix-b
+	g update-ref refs/hulk/pending/yolo/1 "$fix"
+	g format-patch --stdout HEAD.."$fix" >bugfix1.diff
+}
+unrelated() { printf '%s\n' "$1" >>notes.txt; g add notes.txt; }
+pending_refs() { g for-each-ref --format='%(refname)' refs/hulk/pending | wc -l | tr -d ' '; }
+n=0
+
+# 1. A pending fix blocks an unrelated commit and says how to apply it.
+new_repo; unrelated one
+check refuses "$gate" 2>"$T/err"
+check grep -q 'bugfix1: Fix b' "$T/err"
+check grep -q 'git cherry-pick refs/hulk/pending/yolo/1' "$T/err"
+# 2. Deleting the bugfix file does not unblock.
+mv bugfix1.diff "$T/deleted-bugfix1.diff"; check test ! -e bugfix1.diff
+check refuses "$gate" 2>/dev/null
+# 3. A reasoned override lets one commit through and says so.
+ALLOW_PENDING_BUGFIX='reviewing with Hulk' "$gate" 2>"$T/err"
+check test $? -eq 0
+check grep -q 'override (reviewing with Hulk)' "$T/err"
+
+# 4. A commit that carries the fix passes; once committed, the next run retires it and
+#    trashes the file.
+new_repo
+g diff HEAD refs/hulk/pending/yolo/1 | g apply --index
+check "$gate"
+g commit -qm 'Apply Hulk fix 1'
+check test "$(pending_refs)" = 1
+unrelated two
+"$gate" 2>"$T/err"; check test $? -eq 0
+check test "$(pending_refs)" = 0
+check test -f "$T/trash/bugfix1.diff"
+check test ! -e bugfix1.diff
+check grep -q 'Hulk fix 1 is in the code' "$T/err"
+
+# 5. Applied with git am (a new commit id, the same patch) counts and retires.
+new_repo; mv "$T/trash" "$T/trash.before-am"; mkdir "$T/trash"
+g am -q bugfix1.diff
+unrelated three
+check "$gate" 2>/dev/null
+check test "$(pending_refs)" = 0
+check test -f "$T/trash/bugfix1.diff"
+
+# 6. Merged directly (the fix commit itself is in HEAD) counts and retires.
+new_repo
+g merge -q --ff-only refs/hulk/pending/yolo/1
+unrelated four
+check "$gate" 2>/dev/null
+check test "$(pending_refs)" = 0
+
+# 7. A fix applied with different content is not the fix: still blocked.
+new_repo
+printf 'a\nB fixed differently\nc\n' >code.txt; g commit -qam 'My own take'
+unrelated five
+check refuses "$gate" 2>/dev/null
+
+# 8. Scope: a fix pending on yolo does not block another branch (including Hulk's own
+#    hulk/* fix branches) or a detached HEAD.
+new_repo
+g checkout -q -b feature; unrelated six
+check "$gate"
+g checkout -q -b hulk/another; check "$gate"
+g checkout -q --detach yolo; check "$gate"
+g checkout -q yolo; unrelated seven
+check refuses "$gate" 2>/dev/null
+
+# 9. Wiring: the shared staged gates run it, and a real commit through the global hooks
+#    is refused.
+check grep -q 'git-pending-fix-gate' "$root/bin/git-staged-gates"
+new_repo; unrelated eight
+git -c core.hooksPath="$root/.global-githooks" commit -qm 'should be refused' >/dev/null 2>"$T/err"
+check test $? -ne 0
+check grep -q 'Hulk delivered bug fixes' "$T/err"
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

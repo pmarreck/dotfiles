@@ -14,11 +14,12 @@ New workspaces receive AI and CLI tabs; existing custom tabs are preserved.
 
   --latest-context   Read native stores and print the most recently saved backend.
                      With --json, report session, time, evidence and warnings.
-  --agent, -a KIND    claude, codex, grok or gemini; preserve saved backend,
+  --agent, -a KIND    claude, codex, grok, gemini or agy (Antigravity); preserve saved backend,
                      otherwise default Claude. Subscription login is supported.
   --fresh            Start fresh if no live agent; never replace a live one.
   --resume ID        Resume this exact native conversation.
   --continue         Explicitly resume latest in this directory (weaker identity).
+  --model NAME       Model for a new or resumed launch, passed to the backend's --model.
   --name NAME        Explicit Herdr name; collisions fail rather than rename it.
                      Default: lowercase/sanitized basename, hash only on collision.
   --checker          MFIC_ROLE=checker, only when creating a new workspace.
@@ -103,13 +104,19 @@ _eas_agent_args() {
   gemini) args=(--yolo)
    [ "$mode" = resume ] && args+=(--resume "$resume_id")
    [ "$mode" = continue ] && args+=(--resume latest) ;;
+  # Antigravity CLI (Gemini models).
+  agy) args=(--dangerously-skip-permissions)
+   [ "$mode" = resume ] && args+=(--conversation "$resume_id")
+   [ "$mode" = continue ] && args+=(--continue) ;;
  esac
+ # Every backend takes --model; it is passed only when the operator names a model.
+ [ -z "$model" ] || args+=(--model "$model")
  return 0
 }
 _eas_hc() { "${ERECT_HC:-hc}" "$@"; }
 _eas_app() { "${ERECT_HERDR_APP:-herdr-app}" "$@"; }
 # herdr-core reports an agent by program; map it to this tool's backend names.
-_eas_hc_kind() { case "$1" in claude-code|claude) echo claude ;; codex) echo codex ;; grok) echo grok ;; gemini|gemini-cli) echo gemini ;; esac; }
+_eas_hc_kind() { case "$1" in claude-code|claude) echo claude ;; codex) echo codex ;; grok) echo grok ;; gemini|gemini-cli) echo gemini ;; antigravity|agy) echo agy ;; esac; }
 # One project, one live agent across both servers: a launch on one server while the
 # project's agent runs on the other would resume a second copy of the same conversation
 # (two writers in one repository and one transcript). Each check uses the caller's $dir.
@@ -225,17 +232,18 @@ erect-agent-stack() (
  local agents workspaces panes matches count candidate info response native_id="" backend
  local requested_id="" observed_id="" verified_id="" record_status="" launched=0 start_confirmed=0
  local automatic_name=0 saved_name="" occupied_labels='[]'
- local args=() create_args=() created_tab=""
+ local args=() create_args=() created_tab="" model=""
  [ "${ERECT_DRY_RUN:-0}" = 1 ] && dry=1
  while [ "$#" -gt 0 ]; do
   case "$1" in
    -h|--help) _eas_help; return 0 ;;
    --about) printf 'erect-agent-stack 2.2.0 — persistent Herdr project agents — %s %s\n' "$(uname -s)" "$(uname -m)"; return 0 ;;
    --latest-context) latest_context=1; shift ;;
-   --agent|-a|--resume|--name|--note)
+   --agent|-a|--resume|--name|--note|--model)
     [ "$#" -ge 2 ] && [ -n "$2" ] || { _eas_error "$1 requires a value"; return 64; }
     case "$1" in
      --agent|-a) agent="$2" ;;
+     --model) model="$2" ;;
      --resume) mode=resume; resume_id="$2" ;;
      --name) name="$2" ;;
      --note) note="$2" ;;
@@ -271,7 +279,8 @@ erect-agent-stack() (
   fi
   return $?
  fi
- case "$agent" in ''|claude|codex|grok|gemini) ;; *) _eas_error "unsupported agent: $agent"; return 64 ;; esac
+ case "$agent" in ''|claude|codex|grok|gemini|agy) ;; *) _eas_error "unsupported agent: $agent"; return 64 ;; esac
+ [ -z "$model" ] || [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || { _eas_error 'invalid model name'; return 64; }
  [[ "$timeout" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$timeout" -le 300 ] || { _eas_error 'timeout must be 1..300 seconds'; return 64; }
  if [ "$mode" = resume ]; then
   [[ "$resume_id" =~ ^[a-zA-Z0-9_-]+$ ]] || { _eas_error 'invalid native session ID'; return 64; }
@@ -317,7 +326,7 @@ erect-agent-stack() (
   printf '%s' "$saved" | jq -e --arg cwd "$dir" '
     def valid_id: .==null or (type=="string" and test("^[a-zA-Z0-9_-]+$"));
     . as $record |
-    .cwd==$cwd and (.agent|IN("claude","codex","grok","gemini")) and
+    .cwd==$cwd and (.agent|IN("claude","codex","grok","gemini","agy")) and
     if .schema=="erect-agent-stack/v1" then
       (.session_id|valid_id)
     elif .schema=="erect-agent-stack/v2" then
