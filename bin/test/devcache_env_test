@@ -140,6 +140,27 @@ ln -s "$fixture_root/elsewhere" "$project_foreign/.zig-cache"
 configure_devcache_env "$cache_root" "$project_foreign"
 assert_equal "$fixture_root/elsewhere" "$(link_of "$project_foreign")" "a link this policy did not make is kept"
 
+# Deterministic race test: simulate a concurrent shell creating .zig-cache -> $target
+# between the [ -L ]/[ -e ] checks and ln inside the missing-link branch. With plain
+# `ln -s`, the losing shell dereferences the symlink and creates $target/zig-local -> $target.
+project_race="$fixture_root/project-race"
+mkdir -p "$project_race"
+git -C "$project_race" init -q
+touch "$project_race/build.zig"
+race_target="$cache_root/projects/project-race-test/zig-local"
+(
+	# shellcheck disable=SC2329 # Invoked by devcache_link_zig_cache inside this subshell.
+	mkdir() {
+		command mkdir "$@" || return $?
+		if [ "${3-}" = "$race_target" ] && [ ! -e "$project_race/.zig-cache" ]; then
+			command ln -sn -- "$race_target" "$project_race/.zig-cache"
+		fi
+	}
+	devcache_link_zig_cache "$project_race" "$cache_root" "$race_target"
+)
+assert_equal "$race_target" "$(link_of "$project_race")" "concurrent race leaves .zig-cache pointing at target"
+[ ! -e "$race_target/zig-local" ] && [ ! -L "$race_target/zig-local" ] || fail "concurrent race must not create self-referential zig-local/zig-local symlink"
+
 cd "$project_a" || exit 1
 configure_devcache_env "$cache_root"
 assert_equal "$project_a_cargo" "$CARGO_TARGET_DIR" "prompt refresh follows an interactive cd"

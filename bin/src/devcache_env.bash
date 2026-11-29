@@ -38,7 +38,9 @@ devcache_link_zig_cache() {
 		return 0 # an existing private cache directory stays in use
 	else
 		mkdir -p -- "$target" 2>/dev/null || return 0
-		ln -s -- "$target" "$link" 2>/dev/null || return 0
+		# -n prevents dereferencing $link if a racing shell created it first,
+		# which would otherwise create a self-referential $target/zig-local loop.
+		ln -sn -- "$target" "$link" 2>/dev/null || return 0
 	fi
 	# Projects commonly ignore `.zig-cache/`, which matches only directories.
 	exclude=$(git -C "$project_root" rev-parse --git-path info/exclude 2>/dev/null) || return 0
