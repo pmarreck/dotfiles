@@ -5,13 +5,21 @@ COMMAND=$(jq -r '.tool_input.command')
 
 # Block if `rm` (but not `rm-safe`) appears as the first OR second word of a
 # command, where "command" means: start of a logical command — start-of-line
-# or after `;`, `&&`, `||`, `|`, or `(`. Heredoc bodies and shell line-comments
-# are stripped first since their contents are data, not commands.
+# or after `;`, `&&`, `||`, `|`, or `(`. Heredoc bodies and unquoted shell
+# line-comments are stripped first since their contents are data, not commands.
+#
+# Separators (`&&`, `||`, `;`, `|`, `(`, `)`) are split regardless of quoting
+# so real deletions inside quoted `bash -c "..."` / `ssh "..."` strings stay
+# blocked. Owner decision (2026-11-29): false positives on quoted text (such as
+# `grep 'keep\|rm -r'` or `sed 's|rm|...|'`) are accepted by design rather than
+# loosening this rule or building a full bash parser; agents work around them.
+# Only `#` comment stripping and heredoc openers are quote-aware (strictly
+# tighter: a quoted `#` cannot hide a trailing `; rm`).
 #
 # This catches the common indirect invocations (`xargs rm`, `glob rm *`,
 # `nice rm`, `nohup rm`, `time rm`, `command rm`, etc.) without trying to be
-# a full bash parser. Edge cases that slip through (rm as 3rd+ arg, rm inside
-# `bash -c '...'` strings, `find -delete`, `unlink`) are acknowledged holes.
+# a full bash parser. Edge cases that slip through (rm as 3rd+ arg, `find
+# -delete`, `unlink`) are acknowledged holes.
 printf '%s\n' "$COMMAND" | awk '
   BEGIN {
     in_heredoc = 0; marker = ""; found = 0; forced_git_rm = 0
@@ -30,14 +38,13 @@ printf '%s\n' "$COMMAND" | awk '
     }
   }
 
-  # Scan line quote-awarely: only split on unquoted shell separators, strip
-  # unquoted # comments, detect unquoted heredoc openers, and keep whitespace
-  # inside quoted tokens from splitting words. Inside double quotes, $(...)
-  # still starts a command substitution and is scanned.
+  # Strip only unquoted `#` comments and detect unquoted heredoc openers, while
+  # preserving the rest of the line verbatim for quote-unaware separator split.
+  # Inside double quotes, $(...) starts an unquoted command substitution.
   # (No apostrophes anywhere in this awk program: it is single-quoted shell
   # text, and one stray apostrophe breaks the whole hook.)
   {
-    raw = (in_sq || in_dq) ? "__cont__ " : ""
+    raw = ""
     len = length($0)
     j = 1
     while (j <= len) {
@@ -45,29 +52,25 @@ printf '%s\n' "$COMMAND" | awk '
       nx = (j < len) ? substr($0, j + 1, 1) : ""
 
       if (in_sq) {
-        if (ch == sq) { in_sq = 0; raw = raw ch }
-        else if (ch ~ /[[:space:]]/) { raw = raw "\002" }
-        else { raw = raw ch }
+        if (ch == sq) in_sq = 0
+        raw = raw ch
         j++
         continue
       }
 
       if (in_dq) {
         if (ch == "\\" && nx != "") {
-          raw = raw ((nx ~ /[[:space:]]/) ? "\002" : (ch nx))
+          raw = raw ch nx
           j += 2
         } else if (ch == "$" && nx == "(") {
           sub_depth++
           saved_dq[sub_depth] = 1
           in_dq = 0
-          raw = raw "\001"
+          raw = raw ch nx
           j += 2
         } else if (ch == "\"") {
           in_dq = 0
           raw = raw ch
-          j++
-        } else if (ch ~ /[[:space:]]/) {
-          raw = raw "\002"
           j++
         } else {
           raw = raw ch
@@ -78,7 +81,7 @@ printf '%s\n' "$COMMAND" | awk '
 
       # Unquoted context.
       if (ch == "\\" && nx != "") {
-        raw = raw ((nx ~ /[[:space:]]/) ? "\002" : (ch nx))
+        raw = raw ch nx
         j += 2
       } else if (ch == sq) {
         in_sq = 1
@@ -90,25 +93,19 @@ printf '%s\n' "$COMMAND" | awk '
         j++
       } else if (ch == "#" && (j == 1 || substr($0, j - 1, 1) ~ /[[:space:]]/)) {
         break
-      } else if ((ch == "&" && nx == "&") || (ch == "|" && nx == "|")) {
-        raw = raw "\001"
-        j += 2
-      } else if (ch == ";" || ch == "|") {
-        raw = raw "\001"
-        j++
       } else if (ch == "(") {
         if (sub_depth > 0) {
           sub_depth++
           saved_dq[sub_depth] = 0
         }
-        raw = raw "\001"
+        raw = raw ch
         j++
       } else if (ch == ")") {
-        raw = raw "\001"
         if (sub_depth > 0) {
           if (saved_dq[sub_depth]) in_dq = 1
           sub_depth--
         }
+        raw = raw ch
         j++
       } else {
         if (!in_heredoc && ch == "<" && nx == "<") {
@@ -127,8 +124,9 @@ printf '%s\n' "$COMMAND" | awk '
     }
   }
 
-  # Inspect each logical command produced by the quote-aware scan.
+  # Split into logical commands on shell separators regardless of quoting.
   {
+    gsub(/&&|\|\||[;|()]/, "\001", raw)
     n = split(raw, parts, "\001")
     for (i = 1; i <= n; i++) {
       cmd = parts[i]
