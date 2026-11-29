@@ -28,10 +28,14 @@ cat >> "$work/bin/nix" <<'EOF'
 printf '%s\n' "$@" >> "$EVIDENCE_CALLS"
 case "$1" in
  path-info)
+  if [[ -n ${EVIDENCE_SLEEP:-} ]]; then sleep "$EVIDENCE_SLEEP"; fi
   for a in "$@"; do
    case "$a" in git+file:*)
     [[ $a == *"rev=$EVIDENCE_FIRST"* ]] || exit 1
     [[ $a == *"#$EVIDENCE_CHECK" ]] || exit 1
+    # A flake in a subdirectory must be the one queried; a root flake must not name one.
+    if [[ -n ${EVIDENCE_DIR:-} ]]; then [[ $a == *"&dir=$EVIDENCE_DIR#"* ]] || exit 1
+    else [[ $a != *"dir="* ]] || exit 1; fi
    esac
   done
   printf '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-qualified-test\n';;
@@ -249,6 +253,49 @@ for fixture in tests/fixtures/expected.txt testdata/out.txt examples/output.txt 
 	git -C "$docs" checkout -q --detach "$coded"
 	mkdir -p "$docs/${fixture%/*}" && printf 'expected output\n' > "$docs/$fixture" && docs_commit "$fixture"
 	docs_gate --check HEAD; check test "$fixture:$rc" != "$fixture:0"
+done
+# A flake in a subdirectory: pushEvidence.flakeDir reads DIR/flake.nix and names DIR in the query, while
+# .push-checks stays at the root. Without the setting the gate refuses, and a setting that leaves the tree is refused
+# before Nix is asked anything.
+sub="$work/subflake"
+git init -q "$sub"
+git -C "$sub" config core.hooksPath /dev/null
+git -C "$sub" config user.name Test
+git -C "$sub" config user.email test@example.invalid
+mkdir -p "$sub/nix"
+printf '{ outputs = _: {}; }\n' > "$sub/nix/flake.nix"
+printf '%s\n' "$EVIDENCE_CHECK" > "$sub/.push-checks"
+printf 'code\n' > "$sub/main.lua"
+git -C "$sub" add . && git -C "$sub" commit -qm code > "$work/commit.log" 2>&1 || exit 1
+export EVIDENCE_FIRST=$(git -C "$sub" rev-parse HEAD)
+sub_gate() { output=$(cd "$sub" && "$root/bin/git-push-evidence" "$@" 2>&1); rc=$?; }
+sub_gate --check HEAD; check test "$rc" != 0
+check test "${output#*has no flake.nix}" != "$output"
+git -C "$sub" config pushEvidence.flakeDir ''
+sub_gate --check HEAD; check test "$rc" != 0
+check test "${output#*has no flake.nix}" != "$output"
+git -C "$sub" config pushEvidence.flakeDir nix/
+: > "$EVIDENCE_CALLS"
+EVIDENCE_DIR=nix sub_gate --check HEAD; check test "$rc" = 0
+check rg -qF -- "&dir=nix#$EVIDENCE_CHECK" "$EVIDENCE_CALLS"
+EVIDENCE_DIR=other sub_gate --check HEAD; check test "$rc" != 0
+output=$(printf 'refs/heads/main %s refs/heads/main %s\n' "$EVIDENCE_FIRST" "$zero" | (cd "$sub" && EVIDENCE_DIR=nix "$root/bin/git-push-evidence") 2>&1); rc=$?
+check test "$rc" = 0
+# A query that outlives pushEvidence.timeoutSeconds is reported as a timeout, not as missing evidence.
+git -C "$sub" config pushEvidence.timeoutSeconds 1
+EVIDENCE_DIR=nix EVIDENCE_SLEEP=5 sub_gate --check HEAD; check test "$rc" != 0
+check test "${output#*Nix did not answer within 1s}" != "$output"
+check test "${output#*missing, stale}" = "$output"
+git -C "$sub" config --unset pushEvidence.timeoutSeconds
+git -C "$sub" config pushEvidence.flakeDir other
+sub_gate --check HEAD; check test "$rc" != 0
+check test "${output#*has no other/flake.nix}" != "$output"
+for bad in /etc ../up nix/../nix ./nix .hidden 'a b' nix//sub; do
+	git -C "$sub" config pushEvidence.flakeDir "$bad"
+	: > "$EVIDENCE_CALLS"
+	sub_gate --check HEAD; check test "$bad:$rc" != "$bad:0"
+	check test "${output#*pushEvidence.flakeDir must be a relative directory}" != "$output"
+	check test ! -s "$EVIDENCE_CALLS"
 done
 printf '%s checks, %s failures\n' "$checks" "$failures"
 test "$failures" = 0

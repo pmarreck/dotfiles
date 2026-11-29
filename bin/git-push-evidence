@@ -22,7 +22,9 @@ otherwise committed .push-checks, then checks from .mechatron-prime/targets.
 No declaration or no successful cached outputs means refusal.
 A third-party fork's clone may name its upstream (git config pushEvidence.fork URL),
 and a repository with no code to build may give the reason (git config pushEvidence.noCode REASON):
-a pushed tip with no flake.nix is then exempt, and the exemption is printed.]])
+a pushed tip with no flake.nix is then exempt, and the exemption is printed.
+A repository whose flake lives in a subdirectory names it (git config pushEvidence.flakeDir DIR):
+checks are then read from DIR/flake.nix, while .push-checks stays at the repository root.]])
 	os.exit(0)
 end
 local prepare=arg[1]=='--prepare'
@@ -53,6 +55,24 @@ local nocode,ncrc=git('config --get pushEvidence.noCode'); nocode=trim(nocode)
 if ncrc~=0 and ncrc~=1 then fail('cannot read pushEvidence.noCode') end
 if ncrc~=0 or nocode=='' then nocode=nil end
 local exemption=(fork and ('a fork of '..fork)) or (nocode and ('a repository with no code ('..nocode..')'))
+-- A repository whose flake lives in a subdirectory, such as a machine configuration kept in nix/, names that directory
+-- in pushEvidence.flakeDir (owner 2026-11-29). The rule is unchanged: the flake there must declare the checks, and the
+-- query names it with ?dir=. Declarations (.push-checks, the CI manifest) stay at the repository root. Each component
+-- must be an ordinary name, so the setting cannot point outside the committed tree. Empty means unset.
+local flakedir,fdrc=git('config --get pushEvidence.flakeDir'); flakedir=trim(flakedir)
+if fdrc~=0 and fdrc~=1 then fail('cannot read pushEvidence.flakeDir') end
+if fdrc~=0 or flakedir=='' then flakedir=nil
+else
+	local given=flakedir
+	flakedir=flakedir:gsub('/+$','')
+	local valid=flakedir~=''
+	for part in (flakedir..'/'):gmatch('([^/]*)/') do
+		if not part:match('^[%w_-][%w_.-]*$') then valid=false end
+	end
+	if not valid then fail('pushEvidence.flakeDir must be a relative directory inside the repository, such as nix, not '..given) end
+end
+local flake_path=flakedir and (flakedir..'/flake.nix') or 'flake.nix'
+local flake_query=flakedir and ('&dir='..flakedir) or ''
 local host_os=({Linux='linux',OSX='darwin'})[jit.os]
 local host_arch=({x64='x86_64',arm64='aarch64'})[jit.arch]
 local host_prefix=host_os and host_arch and ('checks.'..host_arch..'-'..host_os..'.')
@@ -131,7 +151,7 @@ for _,revision in ipairs(revisions) do
 	local sha,src=git('rev-parse --verify --end-of-options '..quote(revision..'^{commit}'))
 	if src~=0 then fail('revision does not resolve to a commit: '..revision) end
 	sha=trim(sha)
-	if not seen[sha] and exemption and not blob(sha,'flake.nix') then
+	if not seen[sha] and exemption and not blob(sha,flake_path) then
 		if nocode and not fork then
 			local found=not_notes(sha)
 			if #found>0 then
@@ -150,7 +170,7 @@ for _,revision in ipairs(revisions) do
 				"; verifying that commit's checks. CI still tests the pushed commit.\n")
 			sha=base
 		end
-		if not blob(sha,'flake.nix') then fail(sha..' has no flake.nix; declare reproducible test checks first') end
+		if not blob(sha,flake_path) then fail(sha..' has no '..flake_path..'; declare reproducible test checks first') end
 		local declaration,manifest
 		if status==0 then declaration=configured
 		else
@@ -166,7 +186,7 @@ for _,revision in ipairs(revisions) do
 				end
 				if not attributes[attribute] then
 					attributes[attribute]=true; count=count+1
-					installables[#installables+1]=url..'?allRefs=1&rev='..sha..'#'..attribute
+					installables[#installables+1]=url..'?allRefs=1&rev='..sha..flake_query..'#'..attribute
 				end
 			end
 		end
@@ -189,8 +209,10 @@ local args={}
 for _,i in ipairs(installables) do args[#args+1]=quote(i) end
 local operation=prepare and 'build --no-link --print-out-paths' or 'path-info --offline'
 local command='nix '..operation..' --no-update-lock-file --no-write-lock-file --option allow-import-from-derivation false '..table.concat(args,' ')
+local limit
 if not prepare then
-	local limit,lrc=git('config --get pushEvidence.timeoutSeconds'); limit=trim(limit)
+	local lrc
+	limit,lrc=git('config --get pushEvidence.timeoutSeconds'); limit=trim(limit)
 	if lrc==1 then limit='10' elseif lrc~=0 or not limit:match('^[1-9]%d*$') or tonumber(limit)>120 then fail('pushEvidence.timeoutSeconds must be 1..120') end
 	local timer,trc=capture('command -v timeout || command -v gtimeout')
 	if trc~=0 then fail('GNU timeout is required for bounded verification') end
@@ -202,6 +224,13 @@ local output,result=capture(command)
 if result~=0 then
 	io.stderr:write(output or '')
 	if not prepare then
+		-- timeout exits 124 when its limit passes (137 if the --kill-after KILL was needed). Nothing was judged then:
+		-- the first query for a new commit evaluates the flake from scratch, which can exceed the limit under load.
+		if result==124 or result==137 then
+			fail('Nix did not answer within '..limit..'s (status '..result..'), so the evidence was neither found nor ruled out. '..
+				'Evaluating a commit for the first time can take that long on a busy machine. No tests were run. Retry, or raise '..
+				'git config pushEvidence.timeoutSeconds (at most 120).')
+		end
 		fail('missing, stale or unavailable cached check output (status '..tostring(result)..'). No tests were run. Prepare explicitly with git-push-evidence --prepare REV, then retry. Do not weaken test coverage to obtain green.')
 	end
 	fail('test preparation failed; no successful evidence was granted')
