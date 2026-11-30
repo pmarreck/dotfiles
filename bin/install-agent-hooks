@@ -86,6 +86,15 @@ def canon: {type: (.type // "command"), command: (.command | norm)}
 	+ (if .timeout != null then {timeout} else {} end)
 	+ (if .statusMessage != null then {statusMessage} else {} end);
 $m.harnesses[$h].groups as $groups |
+. as $original |
+($m.harnesses[$h].format // "claude") as $format |
+($m.harnesses[$h].group // "dotfiles") as $native_group |
+if $format == "named-events" then
+	if ((.[$native_group] // {}) | type) != "object" then error("named hook group must be an object") else
+		{hooks: ((.[$native_group] // {}) | with_entries(.value = [{hooks:.value}]))}
+	end
+elif $format == "claude" then .
+else error("unsupported harness hook format") end |
 ([$groups[].hooks[].command | key] + [$m.retired[] | key]) as $owned |
 def owned: (.command | key) as $k | any($owned[]; . == $k);
 [$groups[] | .hooks |= map(select((.command | key) as $k | any($missing[]; . == $k) | not)) | select(.hooks | length > 0)] as $desired |
@@ -102,7 +111,11 @@ def owned: (.command | key) as $k | any($owned[]; . == $k);
 			| with_entries(select(.value | length > 0)))
 		| reduce $desired[] as $g (.; .hooks[$g.event] = ((.hooks[$g.event] // [])
 			+ [(if $g.matcher then {matcher: $g.matcher} else {} end) + {hooks: [$g.hooks[] | {type: "command"} + .]}])))
-}'
+} |
+if $format == "named-events" then
+	.settings as $planned |
+	.settings = ($original | .[$native_group] = ($planned.hooks | with_entries(.value = [.value[] | .hooks[]])))
+else . end'
 harnesses=()
 while IFS= read -r harness; do harnesses+=("$harness"); done < <(jq -r '.harnesses | keys[]' "$manifest")
 for harness in "${harnesses[@]}"; do

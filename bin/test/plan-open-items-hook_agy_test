@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Envelope oracle: Antigravity PreInvocationHookResult, as qualified by the
+# llmsend adapter and its installed harness docs; no model startup is needed.
+set -u
+root=$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd -P) || exit 1
+hook=${PLAN_OPEN_ITEMS_HOOK:-$root/bin/plan-open-items-hook}
+work=$(mktemp -d "${TMPDIR:-/tmp}/plan-agy-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+bash_bin=$(type -P bash) || exit 1
+home_dir="$work/home"
+mkdir -p "$home_dir" || exit 1
+for count in 20 21; do
+	project="$home_dir/repo$count"
+	env HOME="$home_dir" git -c core.hooksPath=/dev/null init -q "$project" || exit 1
+	{ printf '# PLAN\n'; for ((n=1;n<=count;n++)); do printf -- '- [ ] item %s\n' "$n"; done; } >"$project/PLAN.md"
+done
+{ printf '#!%s\n' "$bash_bin"; cat <<'LINT'
+printf '{"open":%s,"done_retirable":0}\n' "$(grep -c '^- \[ \]' "$2")"
+LINT
+} >"$work/plan-lint"
+chmod +x "$work/plan-lint"
+now=10000 tests=0 fails=0
+check() { ((tests++)); "$@" && return; printf 'FAIL line %s: %s\n' "${BASH_LINENO[0]}" "$*" >&2; ((fails++)); }
+run() {
+	local payload
+	payload=$(jq -cn --arg session "$1" --arg event "$2" --arg cwd "$3" --arg workspace "$4" \
+		'{conversationId:$session,hookEventName:$event,cwd:$cwd,workspacePaths:[$workspace]}')
+	out=$(cd "$work" && HOME="$home_dir" XDG_STATE_HOME="$work/state" PLAN_LINT="$work/plan-lint" \
+		PLAN_OPEN_ITEMS_NOW="$now" "$hook" --harness agy <<<"$payload" 2>&1); rc=$?
+}
+# shellcheck disable=SC2329 # Passed to check by name.
+silent() { [[ $rc == 0 && -z "$out" ]]; }
+# shellcheck disable=SC2329 # Passed to check by name.
+fired() { [[ $rc == 0 && $(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$out" 2>/dev/null) == *'has 21 open items'* ]]; }
+run c1 PreInvocation "$home_dir/repo20" ''; check silent
+run c1 PreInvocation "$home_dir/repo21" ''; check fired
+check jq -e 'keys == ["injectSteps"] and (.injectSteps|length)==1 and (.injectSteps[0]|keys)==["systemMessage"] and (.injectSteps[0].systemMessage|keys)==["systemMessage"]' <<<"$out"
+check jq -e '.injectSteps[0].systemMessage.systemMessage | contains("Under no circumstances should this keep you from adding new, valid, pertinent items")' <<<"$out"
+run c1 PreInvocation "$home_dir/repo21" ''; check silent
+now=13599; run c1 PreInvocation "$home_dir/repo21" ''; check silent
+now=13600; run c1 PreInvocation "$home_dir/repo21" ''; check fired
+run c2 PreInvocation "$home_dir/repo21" ''; check fired
+# Empty cwd falls back to workspacePaths; a nonempty cwd wins over it.
+run c3 PreInvocation '' "$home_dir/repo21"; check fired
+run c4 PreInvocation "$home_dir/repo20" "$home_dir/repo21"; check silent
+run c5 PostToolUse "$home_dir/repo21" ''; check silent
+run c5 PreInvocation "$home_dir/repo21" ''; check fired
+mkdir "$home_dir/no-plan"
+run c6 PreInvocation "$home_dir/no-plan" ''; check silent
+printf '%s checks, %s failures\n' "$tests" "$fails"
+exit "$fails"

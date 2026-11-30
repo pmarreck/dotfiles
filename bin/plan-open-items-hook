@@ -8,6 +8,8 @@
 #
 # Claude Code runs it on UserPromptSubmit and PostToolUse; Codex
 # gets the same reminder merged into codex-time-awareness-hook's answer.
+# --harness agy adapts Antigravity PreInvocation conversation/workspace input
+# and returns its nested injectSteps system message envelope.
 #
 # Which plan:
 #   - in a git repository, PLAN.md at the repository root (none there: silence);
@@ -29,6 +31,11 @@
 #
 # Test seams: PLAN_OPEN_ITEMS_NOW (epoch seconds), PLAN_LINT (plan-lint path).
 set -u
+harness=default
+if (( $# > 0 )); then
+	[[ $# == 2 && $1 == --harness && $2 == agy ]] || exit 0
+	harness=agy
+fi
 
 state="${XDG_STATE_HOME:-$HOME/.local/state}/plan-open-items"
 interval=3600
@@ -50,7 +57,15 @@ event=$(field '.hook_event_name // .hookEventName // .event // "UserPromptSubmit
 session=$(field '.session_id // .sessionId // .thread_id // .threadId // .conversation_id // "default"')
 cwd=$(field '.cwd // .current_working_directory // .workspace_dir // .workspaceRoot // empty')
 [ -n "$event" ] || event=UserPromptSubmit
-case "$event" in UserPromptSubmit|PostToolUse) ;; *) exit 0 ;; esac
+if [[ "$harness" == agy ]]; then
+	event=$(field '.hookEventName // empty')
+	[[ "$event" == PreInvocation ]] || exit 0
+	session="agy:$(field '.conversationId // "default"')"
+	cwd=$(field '.cwd | select(type=="string" and length>0)')
+	[[ -n "$cwd" ]] || cwd=$(field '.workspacePaths[0] // empty')
+else
+	case "$event" in UserPromptSubmit|PostToolUse) ;; *) exit 0 ;; esac
+fi
 [ -n "$session" ] || session=default
 [ -n "$cwd" ] || cwd=$PWD
 
@@ -149,6 +164,10 @@ context="$context (This reminder repeats at most hourly.)"
 notice="📋 PLAN.md ($plan) has $open open items (reminder above $limit). Consider working through some backlog; new valid items are always welcome. Raise MAX_OPEN_PLAN_REMINDER_LIMIT if this gets noisy."
 
 mkdir -p "$state/fired" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null
+if [[ "$harness" == agy ]]; then
+	jq -cn --arg context "$context" '{injectSteps:[{systemMessage:{systemMessage:$context}}]}'
+	exit 0
+fi
 jq -cn --arg event "$event" --arg context "$context" --arg notice "$notice" \
 	'{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}, systemMessage: $notice}'
 exit 0

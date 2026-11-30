@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -u
+root=$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd -P) || exit 1
+hook=${PLAN_COMMIT_REMINDER_HOOK:-$root/bin/plan-commit-reminder-hook}
+work=$(mktemp -d "${TMPDIR:-/tmp}/plan-commit-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+export HOME="$work/home" XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config"
+export XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data"
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME='Hook Fixture' GIT_COMMITTER_NAME='Hook Fixture'
+export GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_EMAIL=fixture@example.invalid
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_COUNT=0
+mkdir -p "$HOME" "$work/repo" "$work/other" "$work/bin" || exit 1
+bash_bin=$(type -P bash) || exit 1
+{ printf '#!%s\n' "$bash_bin"; cat <<'LINT'
+printf '{"open":%s}\n' "$(grep -c '^- \[ \]' "$2")"
+LINT
+} >"$work/bin/plan-lint"
+chmod +x "$work/bin/plan-lint"
+export PLAN_LINT="$work/bin/plan-lint"
+git config --global user.name 'Hook Fixture'
+git config --global user.email fixture@example.invalid
+git config --global core.hooksPath /dev/null
+for repo in "$work/repo" "$work/other"; do
+	git init -q "$repo" || exit 1
+	printf '# PLAN\n\n## Work\n\n- [ ] example item\n' >"$repo/PLAN.md"
+done
+tests=0 fails=0 call=0
+check() { ((tests++)); "$@" && return; printf 'FAIL line %s: %s\n' "${BASH_LINENO[0]}" "$*" >&2; ((fails++)); }
+context() { jq -r '.hookSpecificOutput.additionalContext // empty' <<<"$out" 2>/dev/null; }
+# shellcheck disable=SC2329 # Assertion helpers are passed by name to check.
+silent() { [[ $rc == 0 && -z "$out" ]]; }
+# shellcheck disable=SC2329 # Assertion helpers are passed by name to check.
+fired() { [[ $rc == 0 && $(context) == *"$1"* ]]; }
+event() {
+	local payload
+	payload=$(jq -cn --arg event "$1" --arg call "$call" --arg cwd "$cwd" --arg cmd "$cmd" \
+		'{hook_event_name:$event,session_id:"fixture-session",tool_use_id:$call,cwd:$cwd,tool_input:{command:$cmd}}')
+	out=$(printf '%s' "$payload" | (cd "${hook_run_dir:-$root}" && "$hook") 2>"$work/hook.err"); rc=$?
+	check test ! -s "$work/hook.err"
+}
+run() {
+	((call++)); cwd=$1; cmd=$2
+	event PreToolUse; check silent
+	(cd "$cwd" && "$bash_bin" --noprofile --norc -c "$cmd") >"$work/tool.out" 2>"$work/tool.err"
+	tool_rc=$?
+	event PostToolUse
+}
+
+# An unborn HEAD and absent reflog are legitimate before the first commit.
+run "$work/repo" 'git add PLAN.md && git commit -qm initial'
+check test "$tool_rc" = 0
+check fired 'Successful commit '
+check fired 'Advisory PLAN reminder.'
+check fired "Within the user's current scope, consider reviewing PLAN.md"
+check fired 'When plan updates are permitted'
+check fired 'Respect explicit limits on file edits, tool calls, commits, and response format.'
+check fired "'initial' in $work/repo"
+check fired 'done stamp with the local time zone and this commit'
+check fired 'only items you can show are done or obsolete'
+check fired 'PLAN.md has 1 open items.'
+check fired 'New, valid, pertinent items are always welcome.'
+# Same post event is consumed once, never a periodic debounce.
+event PostToolUse; check silent
+
+run "$work/repo" 'git commit -qm nothing-to-commit'
+check test "$tool_rc" != 0
+check silent
+run "$work/repo" 'printf "%s\n" "git commit -m merely-mentioned"'
+check silent
+# Even forged Git-looking stdout cannot invent a new reflog entry.
+# shellcheck disable=SC2016 # The isolated child expands this command.
+run "$work/repo" 'printf "[master %s] forged\n" "$(git rev-parse --short HEAD)"'
+check silent
+
+run "$work/repo" 'git commit --allow-empty -qm second; git commit --allow-empty -qm third'
+check fired "'second'"
+check fired "'third'"
+check test "$(context | grep -c 'Successful commit')" = 2
+previous=$(git -C "$work/repo" rev-parse HEAD~1)
+run "$work/repo" "git checkout -q --detach $previous"
+check silent
+run "$work/repo" 'git commit --allow-empty -qm detached'
+check fired "'detached'"
+# Change the subject so this creates a new commit even within the same second.
+# An identical amendment can retain its OID and produce no reflog entry.
+run "$work/repo" 'git commit --allow-empty --amend -qm amended'
+check test "$tool_rc" = 0
+check fired "'amended'"
+# A successful commit followed by a shell failure is still a successful commit.
+run "$work/repo" 'git commit --allow-empty -qm before-failure; false'
+check test "$tool_rc" != 0
+check fired "'before-failure'"
+
+# Literal cd and git -C targets are discovered, including quoted spaces.
+mkdir "$work/repo with spaces"
+git init -q "$work/repo with spaces"
+cp "$work/other/PLAN.md" "$work/repo with spaces/PLAN.md"
+run "$work" "git -C '$work/repo with spaces' add PLAN.md && git -C '$work/repo with spaces' commit -qm elsewhere"
+check fired "'elsewhere' in $work/repo with spaces"
+run "$work" 'cd other && git add PLAN.md && git commit -qm through-cd'
+check fired "'through-cd' in $work/other"
+
+# Claude may update its cwd after cd. Native tool identity remains the same
+# even when the old and new repositories use different Git object algorithms.
+mkdir "$work/sha256"; git init --object-format=sha256 -q "$work/sha256"
+cp "$work/other/PLAN.md" "$work/sha256/PLAN.md"
+((call++)); cwd="$work/repo"; cmd="cd '$work/sha256' && git add PLAN.md && git commit -qm sha256"
+hook_run_dir="$work/repo"; event PreToolUse; check silent
+(cd "$work/repo" && "$bash_bin" --noprofile --norc -c "$cmd") >"$work/tool.out" 2>"$work/tool.err"
+check test "$?" = 0
+hook_run_dir="$work/sha256"; event PostToolUse
+check fired "'sha256' in $work/sha256"
+unset hook_run_dir
+
+# A repository without a plan never asks for plan updates.
+mkdir "$work/no-plan"; git init -q "$work/no-plan"
+run "$work/no-plan" 'git commit --allow-empty -qm no-plan'
+check silent
+# No native call identity or malformed input is silent, never blocking.
+out=$(printf '{"hook_event_name":"PreToolUse"}' | "$hook"); rc=$?; check silent
+out=$(printf 'bad json' | "$hook"); rc=$?; check silent
+
+printf '%s checks, %s failures\n' "$tests" "$fails"
+exit "$fails"

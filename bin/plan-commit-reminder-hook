@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Pair shell-tool events by native tool_use_id. Git's own newly appended HEAD
+# reflog records prove a commit happened; command text and tool stdout do not.
+# Literal cd/pushd and git -C targets are inspected without executing the input.
+# Nothing blocks the tool, edits PLAN.md, or asks the agent to announce a count.
+set -u
+export LC_ALL=C
+umask 077
+input=$(cat 2>/dev/null) || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+command -v git >/dev/null 2>&1 || exit 0
+command -v perl >/dev/null 2>&1 || exit 0
+field() { jq -r "$1" <<<"$input" 2>/dev/null; }
+event=$(field '.hook_event_name // .hookEventName // .event // empty')
+case "$event" in PreToolUse|PostToolUse|PostToolUseFailure) ;; *) exit 0 ;; esac
+session=$(field '.session_id // .sessionId // .thread_id // .threadId // empty')
+call=$(field '.tool_use_id // .toolUseId // .call_id // .callId // empty')
+[[ -n "$session" && -n "$call" ]] || exit 0
+state="${XDG_STATE_HOME:-$HOME/.local/state}/plan-commit-reminder"
+mkdir -p "$state/pending" "$state/seen" 2>/dev/null || exit 0
+# Native tool identity must not depend on which repository the hook runs in:
+# Git's hash-object switches algorithms between SHA-1 and SHA-256 repositories.
+key_for() { perl -MDigest::SHA=sha256_hex -e 'print sha256_hex(join("\0", @ARGV))' "$@" 2>/dev/null; }
+session_key=$(key_for "$session") || exit 0
+key=$(key_for "$session" "$call") || exit 0
+pending="$state/pending/$key.json"
+log() { printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >>"$state/hook.log" 2>/dev/null; return 0; }
+
+if [[ "$event" == PreToolUse ]]; then
+	cwd=$(field '.cwd // .current_working_directory // .workspace_dir // .workspaceRoot // empty')
+	[[ -n "$cwd" ]] || cwd=$PWD
+	workdir=$(field '.tool_input.workdir // .toolInput.workdir // .arguments.workdir // empty')
+	if [[ -n "$workdir" ]]; then
+		case "$workdir" in /*) cwd=$workdir ;; *) cwd="$cwd/$workdir" ;; esac
+	fi
+	command_text=$(field '(.tool_input.command // .tool_input.cmd // .toolInput.command // .arguments.command // .arguments.cmd // .command // "") | select(type=="string")')
+	entries='[]'
+	roots=()
+	# Text::ParseWords is in the existing Perl runtime. Delimiters outside
+	# quotes are shell separators; no substitution, eval, or source is allowed.
+	while IFS= read -r candidate; do
+		[[ -n "$candidate" ]] || continue
+		root=$(git -C "$candidate" rev-parse --show-toplevel 2>/dev/null) || continue
+		duplicate=false
+		for known in "${roots[@]}"; do [[ "$known" != "$root" ]] || duplicate=true; done
+		$duplicate && continue
+		roots+=("$root")
+		reflog=$(git -C "$root" rev-parse --path-format=absolute --git-path logs/HEAD 2>/dev/null) || continue
+		bytes=0 anchor=''
+		if [[ -f "$reflog" ]]; then
+			bytes=$(wc -c <"$reflog") || continue
+			anchor=$(tail -n 1 "$reflog") || continue
+		fi
+		entries=$(jq -cn --argjson entries "$entries" --arg root "$root" --arg log "$reflog" \
+			--argjson bytes "$bytes" --arg anchor "$anchor" \
+			'$entries + [{root:$root,log:$log,bytes:$bytes,anchor:$anchor}]') || exit 0
+	done < <(perl -MCwd=abs_path -MText::ParseWords=parse_line -e '
+		my ($cwd,$text)=@ARGV; print "$cwd\n";
+		my @words=parse_line(q{\s+|[;&|()]+},0,$text);
+		for(my $i=0;$i<@words;$i++) {
+			next unless $words[$i] eq "cd" || $words[$i] eq "pushd" || $words[$i] eq "-C";
+			my $kind=$words[$i]; my $path=$words[++$i] // next;
+			next if $path =~ /[\$`\n\r]/;
+			$path =~ s{^~/}{$ENV{HOME}/};
+			$path="$cwd/$path" unless $path =~ m{^/};
+			my $absolute=abs_path($path); next unless defined($absolute) && -d $absolute;
+			print "$absolute\n";
+			$cwd=$absolute if $kind ne "-C";
+		}
+	' "$cwd" "$command_text" 2>/dev/null)
+	[[ "$entries" != '[]' ]] || exit 0
+	temporary=$(mktemp "$state/pending/.new.XXXXXXXX") || exit 0
+	printf '%s\n' "$entries" >"$temporary" && mv -f "$temporary" "$pending"
+	exit 0
+fi
+
+[[ -r "$pending" ]] || exit 0
+entries=$(cat "$pending" 2>/dev/null) || exit 0
+# Atomic consumption handles repeated PostToolUse delivery. Retain only the
+# latest consumed snapshot per session for diagnosis instead of deleting it.
+mv -f "$pending" "$state/last-$session_key.json" 2>/dev/null || exit 0
+contexts='[]'
+while IFS= read -r entry; do
+	root=$(jq -r .root <<<"$entry")
+	[[ -f "$root/PLAN.md" ]] || continue
+	reflog=$(jq -r .log <<<"$entry")
+	[[ -r "$reflog" ]] || continue
+	bytes=$(jq -r .bytes <<<"$entry")
+	anchor=$(jq -r .anchor <<<"$entry")
+	current=$(wc -c <"$reflog") || continue
+	((current > bytes)) || continue
+	start=$((bytes + 1))
+	if [[ -n "$anchor" ]]; then start=$((bytes - ${#anchor})); fi
+	((start > 0)) || continue
+	appended=$(tail -c "+$start" "$reflog") || continue
+	if [[ -n "$anchor" ]]; then
+		[[ "${appended%%$'\n'*}" == "$anchor" ]] || { log "HEAD reflog changed before snapshot boundary: $root"; continue; }
+		appended=${appended#*$'\n'}
+	fi
+	position=$bytes
+	while IFS=$'\t' read -r facts action; do
+		position=$((position + ${#facts} + ${#action} + 2))
+		case "$action" in 'commit: '*|'commit ('*'): '*) ;; *) continue ;; esac
+		read -r _old hash rest <<<"$facts"
+		[[ "$hash" =~ ^[0-9a-f]{40,64}$ ]] || continue
+		[[ $(git -C "$root" cat-file -t "$hash" 2>/dev/null) == commit ]] || continue
+		seen=$(key_for "$reflog" "$position" "$hash") || continue
+		mkdir "$state/seen/$session_key-$seen" 2>/dev/null || continue
+		short=$(git -C "$root" rev-parse --short "$hash" 2>/dev/null) || continue
+		subject=$(git -C "$root" show -s --format=%s "$hash" 2>/dev/null) || continue
+		context="Advisory PLAN reminder. Successful commit $short '$subject' in $root. Within the user's current scope, consider reviewing PLAN.md for items this commit finished or advanced. When plan updates are permitted, check off only items you can show are done or obsolete, adding a done stamp with the local time zone and this commit, or update the item with the evidence and remaining work. New, valid, pertinent items are always welcome. Respect explicit limits on file edits, tool calls, commits, and response format."
+		lint=${PLAN_LINT:-}
+		if [[ -z "$lint" ]]; then
+			for candidate in "$HOME/Code/llm_skills/planning-work/scripts/plan-lint" "$HOME/.claude/skills/planning-work/scripts/plan-lint"; do
+				[[ ! -x "$candidate" ]] || { lint=$candidate; break; }
+			done
+		fi
+		if [[ -n "$lint" ]]; then
+			count=$("$lint" --stats "$root/PLAN.md" 2>/dev/null | jq -er '.open | select(type=="number" and .>=0 and floor==.)' 2>/dev/null)
+			[[ -z "$count" ]] || context="$context PLAN.md has $count open items."
+		fi
+		contexts=$(jq -cn --argjson contexts "$contexts" --arg context "$context" '$contexts + [$context]') || exit 0
+	done <<<"$appended"
+done < <(jq -c '.[]' <<<"$entries" 2>/dev/null)
+[[ "$contexts" != '[]' ]] || exit 0
+jq -cn --arg event "$event" --argjson contexts "$contexts" \
+	'{hookSpecificOutput:{hookEventName:$event,additionalContext:($contexts|join("\n"))}}'
+exit 0

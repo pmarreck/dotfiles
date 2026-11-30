@@ -6,7 +6,7 @@
 # input refuses the whole run.
 set -u
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-installer="$root/bin/install-agent-hooks"
+installer="${INSTALL_AGENT_HOOKS:-$root/bin/install-agent-hooks}"
 manifest="$root/bin/src/agent-hooks.json"
 work=$(mktemp -d "${TMPDIR:-/tmp}/agent-hooks-test.XXXXXXXX") || exit 1
 trap 'command rm -rf -- "$work"' EXIT
@@ -29,6 +29,12 @@ registered() { jq -c '[.hooks // {} | to_entries[] | .key as $e | .value[] | (.m
 
 # ---- A host with stale copies and settings that drifted. ----------------------------
 fresh_home 1
+mkdir -p "$HOME/.gemini/config"
+cat >"$HOME/.gemini/config/hooks.json" <<'NATIVE'
+{"herdr":{"PreInvocation":[{"type":"command","command":"keep-herdr"}]},
+ "inbox":{"PreInvocation":[{"type":"command","command":"keep-inbox"}]},
+ "dotfiles":{"PostInvocation":[{"type":"command","command":"keep-native"}]}}
+NATIVE
 printf '#!/bin/sh\necho old copy\n' >"$HOME/.claude/hooks/block-rm/block-rm.sh"
 mkdir -p "$HOME/.codex/hooks"
 ln -s /nonexistent/old-time-hook "$HOME/.codex/hooks/time-awareness.sh"
@@ -86,16 +92,20 @@ want=$(jq -c --arg h claude '[.harnesses[$h].groups[] | .event as $e | (.matcher
 check jq -e --argjson w "$want" '[.hooks // {} | to_entries[] | .key as $e | .value[] | (.matcher // null) as $m | .hooks[] | [$e, $m, .command]] as $r | all($w[]; . as $x | any($r[]; . == $x))' "$s"
 c="$HOME/.codex/hooks.json"
 check jq -e '[.hooks.PostToolUse[].hooks[].command] | index("keep-codex") != null' "$c"
-check jq -e '[.hooks.PreToolUse[] | select(.matcher == "^Bash$|^Shell$|^shell$") | .hooks[].command] == ["$HOME/.codex/hooks/bash-safety.sh"]' "$c"
+check jq -e '[.hooks.PreToolUse[] | select(.matcher == "^Bash$|^Shell$|^shell$") | .hooks[].command] == ["$HOME/.codex/hooks/bash-safety.sh", "$HOME/dotfiles/bin/plan-commit-reminder-hook"]' "$c"
+n="$HOME/.gemini/config/hooks.json"
+check jq -e '.herdr.PreInvocation[0].command == "keep-herdr" and .inbox.PreInvocation[0].command == "keep-inbox" and .dotfiles.PostInvocation[0].command == "keep-native"' "$n"
+check jq -e '.dotfiles.PreInvocation == [{type:"command",command:"\"$HOME/dotfiles/bin/plan-open-items-hook\" --harness agy",timeout:5}] and (has("hooks") | not)' "$n"
 
 # ---- A second run changes nothing. ------------------------------------------------
-first_claude=$(cat "$s") first_codex=$(cat "$c")
+first_claude=$(cat "$s") first_codex=$(cat "$c") first_native=$(cat "$n")
 backups_before=$(find "$HOME/.local/state/agent-hooks/backups" -type f | wc -l)
 run
 check test "$rc" -eq 0
 check grep -q 'agent hooks were already current' <<<"$output"
 check test "$(cat "$s")" = "$first_claude"
 check test "$(cat "$c")" = "$first_codex"
+check test "$(cat "$n")" = "$first_native"
 check test "$(find "$HOME/.local/state/agent-hooks/backups" -type f | wc -l)" -eq "$backups_before"
 run --check
 check test "$rc" -eq 0

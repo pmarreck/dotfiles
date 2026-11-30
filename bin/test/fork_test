@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -u
 
-fork_command="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/fork"
+fork_command="${FORK_COMMAND:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/fork}"
+fork_original_home=$HOME
+fork_original_tmp=${TMPDIR:-/tmp}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fork-test.XXXXXXXX") || exit 1
 export HOME="$scratch/home" TMPDIR="$scratch/tmp" FORK_TEST_ROOT="$scratch"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_RUNTIME_DIR="$HOME/.run"
@@ -16,7 +18,11 @@ cleanup() {
 		tmux -S "$socket" list-panes -aF 'pane=#{pane_id} pid=#{pane_pid} dead=#{pane_dead}' >&2
 		tmux -S "$socket" kill-server 2>/dev/null || :
 	done
-	command rm -rf -- "$scratch"
+	# The test puts HOME and TMPDIR inside scratch. Restore their original
+	# scope for the cleanup helper so it recognizes this owned temp directory
+	# instead of attempting to move it into its own fixture HOME's Trash.
+	HOME="$fork_original_home" TMPDIR="$fork_original_tmp" command rm -rf -- "$scratch" || exit 1
+	[[ ! -e "$scratch" ]] || exit 1
 }
 trap cleanup EXIT
 mkdir -p -- "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$scratch/work space" "$scratch/bin" || exit 1
