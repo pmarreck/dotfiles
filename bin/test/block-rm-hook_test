@@ -38,14 +38,20 @@ chmod +x "$fixture/foreign/rm" "$fixture/shim/rm" "$fixture/headerless/rm" "$fix
   "$fixture/brokenawk/awk"
 ln -s "$fixture/shim/rm" "$fixture/home/bin/rm"
 cp "$fixture/foreign/rm" "$fixture/home/elsewhere/rm"
+# A checkout whose bin/rm is the shim (like rm_safe), and one whose bin/rm is not.
+mkdir -p "$fixture/rmsafe/bin" "$fixture/other/bin"
+cp "$fixture/shim/rm" "$fixture/rmsafe/bin/rm"
+cp "$fixture/foreign/rm" "$fixture/other/bin/rm"
 
 MODE=foreign
 CASE_ENV=()
+CASE_CWD=   # the session cwd the hook input reports; empty leaves it out
 
 run_case() {
   local label="$1"; local cmd="$2"; local expect="$3"; local want_text="${4-}"
   local out rc got
-  out=$(printf '%s' "$cmd" | jq -Rs '{tool_input: {command: .}}' |
+  out=$(printf '%s' "$cmd" |
+    jq -Rs --arg cwd "$CASE_CWD" '{tool_input: {command: .}} + (if $cwd == "" then {} else {cwd: $cwd} end)' |
     env -u OBLITERATE -u RM_SAFE_BIN HOME="$fixture/home" PATH="$fixture/$MODE:$base_path" \
       ${CASE_ENV[@]+"${CASE_ENV[@]}"} "$HOOK" 2>&1)
   rc=$?
@@ -261,13 +267,57 @@ CASE_ENV=(RM_SAFE_BIN=/bin/true)
 run_case "RM_SAFE_BIN in the environment"     'rm x'                                                        BLOCKED
 CASE_ENV=()
 
+# ════ An rm path counts only where a command runs; relative paths use the cwd ════
+MODE=foreign
+# --- Should ALLOW: reading or listing an rm file runs no rm ---
+run_case "cd then cat bin/rm | head"          "cd $fixture/rmsafe && cat bin/rm | head -2"                  ALLOWED
+run_case "cd then head bin/rm"                "cd $fixture/rmsafe && head -2 bin/rm"                        ALLOWED
+run_case "cd then wc bin/rm"                  "cd $fixture/rmsafe && wc -l bin/rm"                          ALLOWED
+run_case "list the system rm"                 'ls -l /bin/rm'                                               ALLOWED
+run_case "inspect a foreign rm"               "file $fixture/other/bin/rm"                                  ALLOWED
+run_case "heredoc that mentions the shim path" $'write-note --inbox x <<\x27EOF\x27\nRepro: cat bin/rm | head -2\nbin/rm ARGS runs the shim\nEOF' ALLOWED
+# --- Should BLOCK: a foreign rm path where a command runs ---
+run_case "nice -n 5 /bin/rm"                  'nice -n 5 /bin/rm x'                                         BLOCKED
+run_case "timeout 5s /bin/rm"                 'timeout 5s /bin/rm x'                                        BLOCKED
+run_case "xargs -0 /bin/rm"                   'find . -print0 | xargs -0 /bin/rm'                           BLOCKED
+run_case "env VAR=1 /bin/rm"                  'env FOO=1 /bin/rm x'                                         BLOCKED
+run_case "VAR=1 /bin/rm"                      'FOO=1 /bin/rm x'                                             BLOCKED
+run_case "then /bin/rm"                       'if true; then /bin/rm x; fi'                                 BLOCKED
+run_case "brace group /bin/rm"                '{ /bin/rm x; }'                                              BLOCKED
+run_case "backquoted /bin/rm"                 'echo `/bin/rm x`'                                            BLOCKED
+run_case "\$() /bin/rm"                       'echo "$(/bin/rm x)"'                                         BLOCKED
+run_case "flagged command reading an rm path (accepted false +)" 'ssh h cat /bin/rm'                        BLOCKED
+
+MODE=shim
+# --- Relative rm paths resolve against the session cwd and earlier cd ---
+CASE_CWD="$fixture/rmsafe"
+run_case "bin/rm from the rm_safe checkout"   'bin/rm x'                                                    ALLOWED
+run_case "./bin/rm from the rm_safe checkout" './bin/rm x'                                                  ALLOWED
+CASE_CWD="$fixture/other"
+run_case "bin/rm where it is not the shim"    'bin/rm x'                                                    BLOCKED
+run_case "cd into the rm_safe checkout first" "cd $fixture/rmsafe && bin/rm x"                              ALLOWED
+run_case "cd relative into the shim's dir"    "cd ../rmsafe/bin && ./rm x"                                  ALLOWED
+run_case "cd -P to the shim's checkout"       "cd -P $fixture/rmsafe && bin/rm x"                           ALLOWED
+run_case "cd to an unknown directory"         'cd "$D" && bin/rm x'                                         BLOCKED
+run_case "cd - is unknown"                    'cd - && bin/rm x'                                            BLOCKED
+run_case "popd is unknown"                    "cd $fixture/rmsafe && popd && bin/rm x"                      BLOCKED
+run_case "cd with two targets is unknown"     "cd extra $fixture/rmsafe && bin/rm x"                        BLOCKED
+CASE_CWD=
+run_case "relative rm path, no cwd"           'bin/rm x'                                                    BLOCKED "directory is unknown"
+CASE_ENV=(OBLITERATE=1)
+run_case "OBLITERATE env, reading the shim"   'cat ~/bin/rm'                                                ALLOWED
+CASE_ENV=()
+
 # ════ Look-alikes are not the shim; a failed parse fails closed ════
 MODE=headerless
 run_case "header without #! line"             'rm x'                                                        BLOCKED
 MODE=binary
 run_case "binary rm containing the header"    'rm x'                                                        BLOCKED
 MODE=brokenawk
-run_case "awk pass printed nothing"           'ls /tmp'                                                     BLOCKED "could not analyze"
+run_case "awk failed, command mentions rm"    'rm x'                                                        BLOCKED "could not analyze"
+run_case "awk failed, command names an rm path" 'cat bin/rm'                                                BLOCKED "could not analyze"
+run_case "awk failed, rm only inside a word"  'ls warm-rm-safe /tmp'                                        ALLOWED
+run_case "awk failed, no rm at all"           'ls /tmp'                                                     ALLOWED
 
 if [[ $fail -eq 0 ]]; then
   echo "ALL PASS"

@@ -4,7 +4,7 @@
 # installed instead of failing every command.
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-hook="$root/bin/codex-bash-safety-hook"
+hook="${CODEX_BASH_SAFETY_HOOK:-$root/bin/codex-bash-safety-hook}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/codex-bash-safety-test.XXXXXX") || exit 1
 trap 'command rm -rf -- "$T"' EXIT
 tests=0 failures=0
@@ -36,6 +36,17 @@ check grep -qF '"command":"ls -la"' "$H/attribution.log"
 run '{"hookEventName":"PreToolUse","input":{"command":"echo codex"}}'
 check test "$rc" -eq 0
 check grep -qF '"command":"echo codex"' "$H/rm.log"
+
+# The working directory passes through, so block-rm can resolve relative rm paths:
+# the session cwd, the tool's absolute workdir, or a workdir relative to the cwd.
+run '{"cwd":"/s","tool_input":{"command":"pwd one"}}'
+check grep -qF '{"hook_event_name":"PreToolUse","tool_input":{"command":"pwd one"},"cwd":"/s"}' "$H/rm.log"
+run '{"cwd":"/s","tool_input":{"command":"pwd two","workdir":"/w"}}'
+check grep -qF '"command":"pwd two"},"cwd":"/w"}' "$H/rm.log"
+run '{"cwd":"/s","tool_input":{"command":"pwd three","workdir":"sub"}}'
+check grep -qF '"command":"pwd three"},"cwd":"/s/sub"}' "$H/rm.log"
+run '{"tool_input":{"command":"pwd four","workdir":"sub"}}'
+check grep -qF '{"hook_event_name":"PreToolUse","tool_input":{"command":"pwd four"}}' "$H/rm.log"
 
 # A block stops the chain with the guard's status and message.
 run '{"tool_input":{"command":"rm important"}}'

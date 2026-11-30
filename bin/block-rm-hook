@@ -14,7 +14,13 @@ set -u
 #      rm function or alias, a PATH= assignment, env -i, command -p, another
 #      shell, OBLITERATE or RM_SAFE_BIN); then any rm word anywhere in the
 #      command, heredoc bodies included, is blocked;
-#   3. rm is named by path (/bin/rm, a coreutils store path) that is not the shim;
+#   3. rm is run by a path (/bin/rm, a coreutils store path) that is not the
+#      shim. A path counts where a command runs: the first word, a word after
+#      a wrapper (nice, xargs, timeout, env, then, ...) or a backquote. Reading
+#      the file (cat bin/rm) is fine; in a flagged command any position counts.
+#      Relative paths resolve against the session cwd from the hook input,
+#      following cd/pushd words earlier in the command (subshell scope ignored);
+#      an unknown directory blocks;
 #   4. OBLITERATE or RM_SAFE_BIN is set in this environment, so the shim itself
 #      would delete permanently or hand off to another program.
 # Forced git rm is blocked separately (below).
@@ -45,15 +51,19 @@ set -u
 # time (`"$(type -aP rm | tail -1)" x`), `find -delete`, `unlink`, and, when rm
 # is not the shim, rm as the third or later word outside a flagged command.
 
-COMMAND=$(jq -r '.tool_input.command')
+INPUT=$(cat)
+COMMAND=$(jq -r '.tool_input.command' <<<"$INPUT")
+SESSION_CWD=$(jq -r '.cwd // empty' <<<"$INPUT" 2>/dev/null)
 
-# The awk pass prints one fact per line (KIND<TAB>value) and DONE last:
-#   BARE12        rm as the first or second word of a command
-#   BARE          rm as a later word
-#   HEREDOC_RM    an rm word inside a heredoc body
-#   RMPATH p      a word naming an rm by path
-#   TAINT reason  something that changes where rm resolves or what it does
-#   GITRMF        forced git rm
+# The awk pass prints one fact per line (KIND<TAB>value), in command order, and
+# DONE last:
+#   BARE12            rm as the first or second word of a command
+#   BARE              rm as a later word
+#   HEREDOC_RM        an rm word inside a heredoc body
+#   RMPATH cmd|arg p  a word naming an rm by path, where a command runs or not
+#   CD dir            a cd or pushd to dir (empty: home; -: unknown)
+#   TAINT reason      something that changes where rm resolves or what it does
+#   GITRMF            forced git rm
 analysis=$(printf '%s\n' "$COMMAND" | awk '
   BEGIN {
     in_heredoc = 0; marker = ""
@@ -64,11 +74,14 @@ analysis=$(printf '%s\n' "$COMMAND" | awk '
     elsewhere = "^(sudo|doas|run0|pkexec|su|ssh|mosh|docker|podman|kubectl|nsenter|chroot|systemd-run|machinectl|distrobox|toolbox|wsl|wsl[.]exe)$"
     devshells = "^(nix-shell|devenv|devbox|flox|direnv|busybox|toybox)$"
     builtins = "^(eval|source|[.]|hash|alias|function|enable)$"
+    # Words after which the next non-option word runs as a command.
+    wrappers = "^(nice|nohup|time|command|builtin|exec|env|xargs|timeout|gtimeout|stdbuf|ionice|chrt|taskset|setsid|caffeinate|watch|glob|then|do|else|elif|if|while|until|!|[{])$"
   }
 
-  # Quote and backslash characters removed, so \rm, "rm" and r"m" read as rm.
+  # Quote, backquote and backslash characters removed, so \rm, "rm" and r"m"
+  # read as rm.
   function norm(w) {
-    gsub(sq, "", w); gsub("\"", "", w); gsub(/\\/, "", w)
+    gsub(sq, "", w); gsub("\"", "", w); gsub("`", "", w); gsub(/\\/, "", w)
     return w
   }
 
@@ -190,7 +203,33 @@ analysis=$(printf '%s\n' "$COMMAND" | awk '
       if (cmd == "") continue
 
       nw = split(cmd, words, /[[:space:]]+/)
-      for (k = 1; k <= nw; k++) words[k] = norm(words[k])
+      for (k = 1; k <= nw; k++) {
+        cmdpos[k] = (substr(words[k], 1, 1) == "`")   # a backquote starts a command
+        words[k] = norm(words[k])
+      }
+
+      # Command positions: the first word after any VAR=value prefixes, and
+      # after a wrapper the next word that is not an option or a number.
+      k = 1
+      while (k <= nw) {
+        w = words[k]
+        if (w ~ /^[A-Za-z_][A-Za-z0-9_]*[+]?=/) { k++; continue }
+        cmdpos[k] = 1
+        base = w; sub(/.*\//, "", base)
+        if (base !~ wrappers) break
+        k++
+        while (k <= nw && (words[k] ~ /^-/ || words[k] ~ /^[0-9][0-9.]*[smhd]?$/)) k++
+      }
+
+      # cd and pushd move the directory relative rm paths resolve against.
+      if (words[1] == "cd" || words[1] == "pushd") {
+        d = ""; nd = 0
+        for (k = 2; k <= nw; k++) {
+          if (words[k] ~ /^-[LPe@]+$/) continue
+          nd++; d = words[k]
+        }
+        print "CD\t" (nd > 1 ? "-" : d)
+      } else if (words[1] == "popd") print "CD\t-"
 
       # git rm is a git subcommand, not GNU rm. Without force it refuses to
       # remove files with uncommitted changes, so whatever it removes stays
@@ -217,7 +256,7 @@ analysis=$(printf '%s\n' "$COMMAND" | awk '
         base = w; sub(/.*\//, "", base)
         if (k != git_rm_at) {
           if (w == "rm") print (k <= 2 ? "BARE12" : "BARE")
-          else if (w ~ /\/rm$/) print "RMPATH\t" w
+          else if (w ~ /\/rm$/) print "RMPATH\t" (cmdpos[k] ? "cmd" : "arg") "\t" w
         }
         if (base ~ elsewhere || base ~ devshells || base ~ shells) print "TAINT\t" base
         if (base == "nix") nix_at = k
@@ -241,23 +280,38 @@ is_rm_safe_shim() {
   [[ $head == '#!'* && $head == *'# rm override shim:'* ]]
 }
 
-# A word naming rm by path passes only when that path is the shim.
+# A word naming rm by path passes only when that path is the shim. A relative
+# path resolves against the directory in effect (empty when unknown).
 rm_path_is_shim() {
-  local word="$1" path
+  local word="$1" dir="$2" path
   # shellcheck disable=SC2016,SC2088 # The patterns match a command word's literal text.
   case $word in
     '~/'*) path="$HOME/${word#'~/'}" ;;
     '$HOME/'*) path="$HOME/${word#'$HOME/'}" ;;
     '${HOME}/'*) path="$HOME/${word#'${HOME}/'}" ;;
     /*) path=$word ;;
-    *) return 1 ;;
+    *) [ -n "$dir" ] || return 1; path="$dir/$word" ;;
   esac
   case $path in *'$'* | *'`'*) return 1 ;; esac
   is_rm_safe_shim "$path"
 }
 
+# Follow a cd/pushd target; an expansion, `cd -` or popd makes it unknown.
+dir=$SESSION_CWD
+change_dir() {
+  # shellcheck disable=SC2088 # The patterns match a command word's literal text.
+  case $1 in
+    '') dir=$HOME ;;
+    - | *'$'* | *'`'*) dir= ;;
+    '~') dir=$HOME ;;
+    '~/'*) dir="$HOME/${1#'~/'}" ;;
+    /*) dir=$1 ;;
+    *) [ -n "$dir" ] && dir="$dir/$1" ;;
+  esac
+}
+
 bare12=0 bare=0 heredoc_rm=0 forced_git_rm=0 parsed=0
-taints="" rm_paths=()
+taints="" path_kinds=() path_words=() path_dirs=()
 while IFS=$'\t' read -r kind value; do
   case $kind in
     BARE12) bare12=1 bare=1 ;;
@@ -265,30 +319,48 @@ while IFS=$'\t' read -r kind value; do
     HEREDOC_RM) heredoc_rm=1 ;;
     GITRMF) forced_git_rm=1 ;;
     TAINT) case ", $taints, " in *", $value, "*) ;; *) taints="${taints:+$taints, }$value" ;; esac ;;
-    RMPATH) rm_paths+=("$value") ;;
+    CD) change_dir "$value" ;;
+    RMPATH)
+      path_kinds+=("${value%%$'\t'*}")
+      path_words+=("${value#*$'\t'}")
+      path_dirs+=("$dir")
+      ;;
     DONE) parsed=1 ;;
   esac
 done <<<"$analysis"
 
+# A failed awk pass cannot judge rm, so a command with any rm word is refused;
+# one without cannot run rm by name and is let through, so a broken parser does
+# not stop every command.
 if (( ! parsed )); then
-  echo "BLOCKED: block-rm-hook could not analyze this command (its awk pass failed), so it refuses rather than guess. Fix the hook; meanwhile use rm-safe." >&2
-  exit 2
+  if [[ $'\n'$COMMAND$'\n' =~ [^[:alnum:]_.-]rm[^[:alnum:]_-] ]]; then
+    echo "BLOCKED: block-rm-hook could not analyze this command (its awk pass failed) and it mentions rm, so it refuses rather than guess. Use rm-safe, and report the hook failure." >&2
+    exit 2
+  fi
+  echo "block-rm-hook: its awk pass failed; allowing this command because it never mentions rm." >&2
+  exit 0
 fi
 
 reasons=()
 if (( forced_git_rm )); then
   reasons+=("forced git rm (-f/--force) can permanently discard uncommitted edits, including another agent's work. Use plain git rm (it refuses files with local changes), or commit/stash first.")
 fi
-for word in ${rm_paths[@]+"${rm_paths[@]}"}; do
-  rm_path_is_shim "$word" ||
-    reasons+=("$word names an rm that is not the rm_safe shim, so it may delete permanently. Use rm-safe.")
+# A path where a command runs must be the shim. (In a flagged command every rm
+# path is refused below, wherever it stands.)
+named=${#path_words[@]} named_cmd=0 i=0
+while (( i < named )); do
+  if [ "${path_kinds[$i]}" = cmd ]; then
+    named_cmd=$((named_cmd + 1))
+    rm_path_is_shim "${path_words[$i]}" "${path_dirs[$i]}" ||
+      reasons+=("${path_words[$i]} names an rm that is not the rm_safe shim (or its directory is unknown), so it may delete permanently. Use rm-safe.")
+  fi
+  i=$((i + 1))
 done
 # Even the shim's own path is refused in a flagged command (it may run on
 # another host or as another user) or when the environment overrides the shim.
-named=${#rm_paths[@]}
 if [ -n "$taints" ] && (( bare || heredoc_rm || named )); then
   reasons+=("this command uses $taints, which can run a different rm than the rm_safe shim (another host or user, a dev shell, a changed PATH or a redefined rm). Use rm-safe, or run the rm as its own command.")
-elif (( bare || named )) && { [ -n "${OBLITERATE:-}" ] || [ -n "${RM_SAFE_BIN:-}" ]; }; then
+elif (( bare || named_cmd )) && { [ -n "${OBLITERATE:-}" ] || [ -n "${RM_SAFE_BIN:-}" ]; }; then
   reasons+=("OBLITERATE or RM_SAFE_BIN is set in the agent's environment, so rm would not move files to the Trash. Use rm-safe.")
 elif (( bare12 )); then
   resolved=$(type -P rm 2>/dev/null)
