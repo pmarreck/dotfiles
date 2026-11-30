@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# block-nix-store-search-hook: PreToolUse guard for Claude Code's Bash, Grep and
+# Glob tools, and for Codex shell commands through codex-bash-safety-hook.
+#
+# It blocks a call that would search the whole Nix store: find, rg, fd, du, tree,
+# recursive grep or ls -R over /, /nix or /nix/store, a glob read of the store
+# directory, or a plain listing of it, including inside ssh, sudo and bash -c.
+# Such a walk saturates the disk for minutes to hours and finds nothing a
+# targeted query cannot. Searching inside one resolved store path is allowed.
+# bin/src/nix_store_search.lua holds the rules and explains why bin/rg's PATH
+# wrapper is not enough on its own.
+#
+# There is no override for agents (owner decision 2026-11-29: such searches are
+# never useful). The owner can still run one in his own terminal.
+#
+# If jq or luajit is missing, or the analysis fails, the call proceeds with a
+# notice: a broken guard must not stop every agent's tools.
+set -u
+
+lib="${BASH_SOURCE[0]%/*}/src/nix_store_search.lua"
+command -v jq >/dev/null 2>&1 || exit 0
+if ! command -v luajit >/dev/null 2>&1; then
+	echo "block-nix-store-search-hook: luajit not found; not checking this call." >&2
+	exit 1
+fi
+
+input=$(cat)
+tool=$(jq -r '.tool_name // empty' <<<"$input" 2>/dev/null)
+cwd=$(jq -r 'if (.cwd | type) == "string" then .cwd else empty end' <<<"$input" 2>/dev/null)
+
+case $tool in
+	Grep)
+		path=$(jq -r '.tool_input.path // empty' <<<"$input" 2>/dev/null)
+		reason=$(luajit "$lib" grep "$path" "$cwd")
+		rc=$?
+		;;
+	Glob)
+		path=$(jq -r '.tool_input.path // empty' <<<"$input" 2>/dev/null)
+		pattern=$(jq -r '.tool_input.pattern // empty' <<<"$input" 2>/dev/null)
+		reason=$(luajit "$lib" glob "$path" "$pattern" "$cwd")
+		rc=$?
+		;;
+	'' | Bash | Shell | shell)
+		command_text=$(jq -r '.tool_input.command // empty' <<<"$input" 2>/dev/null)
+		[ -n "$command_text" ] || exit 0
+		reason=$(printf '%s' "$command_text" | luajit "$lib" command "$cwd")
+		rc=$?
+		;;
+	*) exit 0 ;;
+esac
+
+case $rc in
+	0) exit 0 ;;
+	1)
+		echo "BLOCKED: this would search the whole Nix store ($reason). Walking /nix/store saturates the disk for minutes to hours and finds nothing a targeted query cannot. Resolve the exact store path instead (nix path-info, nix eval --raw INSTALLABLE.outPath, nix-store --query --references or --referrers, readlink -f \"\$(command -v TOOL)\", or nix-store --print-fixed-path for a predicted source copy) and search inside that one directory. If a whole-store search is ever truly needed, ask Peter to run it himself." >&2
+		exit 2
+		;;
+	*)
+		echo "block-nix-store-search-hook: analysis failed (status $rc); not checking this call." >&2
+		exit 1
+		;;
+esac

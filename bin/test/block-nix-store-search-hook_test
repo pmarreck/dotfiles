@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # Case commands are literal text for the hook, never expanded here.
+# Tests for block-nix-store-search-hook: tool calls that would walk the whole Nix
+# store are blocked; searches inside one resolved store path, and everything else,
+# pass. The hook only parses requests; no case here runs a search.
+
+HOOK="${BLOCK_NIX_STORE_SEARCH_HOOK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/block-nix-store-search-hook}"
+fail=0
+
+check() {
+	local label="$1" json="$2" expect="$3" want_text="${4-}" out rc got
+	out=$(printf '%s' "$json" | "$HOOK" 2>&1)
+	rc=$?
+	case $rc in 0 | 1) got=ALLOWED ;; 2) got=BLOCKED ;; *) got="STATUS$rc" ;; esac
+	if [[ $got == "$expect" && ( -z $want_text || $out == *"$want_text"* ) ]]; then
+		printf '✓  %-55s → %s\n' "$label" "$got"
+	else
+		printf '✗  %-55s → got %s expected %s%s | %s\n' "$label" "$got" "$expect" \
+			"${want_text:+ mentioning $want_text}" "$out"
+		fail=1
+	fi
+}
+
+# bash_case LABEL COMMAND EXPECT [TEXT] [CWD]: a Claude Code Bash tool call.
+bash_case() {
+	local json
+	json=$(jq -cn --arg cmd "$2" --arg cwd "${5-}" \
+		'{tool_name: "Bash", tool_input: {command: $cmd}} + (if $cwd == "" then {} else {cwd: $cwd} end)')
+	check "$1" "$json" "$3" "${4-}"
+}
+
+# tool_case LABEL TOOL PATH PATTERN EXPECT [CWD]: a Grep or Glob tool call.
+tool_case() {
+	local json
+	json=$(jq -cn --arg tool "$2" --arg path "$3" --arg pattern "$4" --arg cwd "${6-}" \
+		'{tool_name: $tool, tool_input: ({pattern: $pattern} + (if $path == "" then {} else {path: $path} end))}
+		 + (if $cwd == "" then {} else {cwd: $cwd} end)')
+	check "$1" "$json" "$5"
+}
+
+# --- Should BLOCK: walkers over the store or a directory that contains it ---
+bash_case "find /nix/store"                       'find /nix/store -name libz.so'                     BLOCKED "find over /nix/store"
+bash_case "find /nix/store -maxdepth 2"           'find /nix/store -maxdepth 2 -name x'               BLOCKED
+bash_case "find /nix/store/ -maxdepth 1"          'find /nix/store/ -maxdepth 1 -name "*zlib*"'       BLOCKED
+bash_case "find /"                                'find / -name foo'                                  BLOCKED
+bash_case "find /nix"                             'find /nix -name x'                                 BLOCKED
+bash_case "find quoted store"                     'find "/nix/store" -name x'                         BLOCKED
+bash_case "find doubled slash"                    'find /nix//store -name x'                          BLOCKED
+bash_case "find via .."                           'find /nix/store/abc-pkg/.. -name x'                BLOCKED
+bash_case "find -L before the root"               'find -L /nix/store -name x'                        BLOCKED
+bash_case "find the store .links"                 'find /nix/store/.links -samefile f'                BLOCKED
+bash_case "sudo find"                             'sudo find /nix/store -name x'                      BLOCKED
+bash_case "ssh quoted find"                       "ssh h 'find /nix/store -maxdepth 2 -name x'"       BLOCKED
+bash_case "ssh cd into the store, then find"      'ssh h "cd /nix/store && find . -name x"'           BLOCKED
+bash_case "rg over the store"                     'rg -l foo /nix/store'                              BLOCKED
+bash_case "rg over a store glob"                  'rg foo /nix/store/*-source'                        BLOCKED
+bash_case "grep -r over the store"                'grep -r foo /nix/store'                            BLOCKED
+bash_case "grep -Rl over the store"               'grep -Rl foo /nix/store'                           BLOCKED
+bash_case "grep --recursive over /nix"            'grep --recursive foo /nix'                         BLOCKED
+bash_case "fd over the store"                     'fd -H libz /nix/store'                             BLOCKED
+bash_case "du over the store"                     'du -sh /nix/store'                                 BLOCKED
+bash_case "du over /*"                            'du -sh /*'                                         BLOCKED
+bash_case "tree over the store"                   'tree -L 2 /nix/store'                              BLOCKED
+bash_case "ls -R /nix"                            'ls -R /nix'                                        BLOCKED
+bash_case "cd into the store, then find"          'cd /nix/store && find . -name x'                   BLOCKED "contains the store"
+bash_case "cd into the store, then rg"            'cd /nix/store; rg foo'                             BLOCKED
+bash_case "session cwd is /"                      'find . -name x'                                    BLOCKED "" /
+bash_case "heredoc script to ssh"                 $'ssh h bash <<EOF\nfind /nix/store -name x\nEOF'   BLOCKED
+bash_case "nix develop -c find"                   'nix develop -c find /nix/store -name x'            BLOCKED
+
+# --- Should BLOCK: reading the whole store directory ---
+bash_case "ls the store"                          'ls /nix/store | grep coreutils'                    BLOCKED "listing of the whole store"
+bash_case "ls a store glob"                       'ls -d /nix/store/*coreutils*'                      BLOCKED "glob over the store"
+bash_case "echo a store glob"                     'echo /nix/store/*'                                 BLOCKED
+bash_case "cat through a store glob"              'cat /nix/store/*/bin/foo'                          BLOCKED
+bash_case "glob in .links"                        'ls /nix/store/.links/abc*'                         BLOCKED
+bash_case "mention in a commit message (accepted false +)" 'git commit -m "stop find /nix/store"'    BLOCKED
+
+# --- Should ALLOW: one resolved store path, or nothing store-wide ---
+bash_case "find in one store path"                'find /nix/store/abc123-coreutils-9.5 -name ls'     ALLOWED
+bash_case "rg in one store path"                  'rg foo /nix/store/abc123-source'                   ALLOWED
+bash_case "grep -r in one store path"             'grep -r foo /nix/store/abc-pkg/share'              ALLOWED
+bash_case "glob inside one store path"            'ls /nix/store/abc-pkg/lib/*.so'                    ALLOWED
+bash_case "ls one store path"                     'ls /nix/store/abc-pkg/bin'                         ALLOWED
+bash_case "ls -ld the store itself"               'ls -ld /nix/store'                                 ALLOWED
+bash_case "stat the store"                        'stat /nix/store'                                   ALLOWED
+bash_case "cd into one store path, then find"     'cd /nix/store/abc-pkg && find . -name x'           ALLOWED
+bash_case "nix path-info"                         'nix path-info nixpkgs#hello'                       ALLOWED
+bash_case "nix-store --query"                     'nix-store -q --references /nix/store/abc-pkg'      ALLOWED
+bash_case "print a fixed path"                    'nix-store --print-fixed-path --recursive sha256 h source' ALLOWED
+bash_case "readlink a tool"                       'readlink -f "$(command -v ls)"'                    ALLOWED
+bash_case "find in the project"                   "find . -name '*.nix'"                              ALLOWED
+bash_case "find elsewhere"                        "find /home/x -name '*.so'"                         ALLOWED
+bash_case "find in a profile"                     'find /nix/var/nix/profiles -maxdepth 1'            ALLOWED
+bash_case "tree of the system profile"            'tree /run/current-system/sw'                       ALLOWED
+bash_case "rg for the text nix/store"             "rg 'nix/store' src/"                               ALLOWED
+bash_case "grep without recursion"                'grep nix/store notes.txt'                          ALLOWED
+bash_case "grep without recursion names the store" 'grep -i zlib /nix/store'                          ALLOWED
+bash_case "grep -r here"                          'grep -r foo .'                                     ALLOWED
+bash_case "du of a home directory"                'du -sh ~/Code'                                     ALLOWED
+bash_case "ls /"                                  'ls /'                                              ALLOWED
+bash_case "heredoc data to cat"                   $'cat <<EOF\nfind /nix/store -name x\nEOF'          ALLOWED
+bash_case "comment"                               'echo done  # find /nix/store'                      ALLOWED
+bash_case "session cwd is a project"              'find . -name x'                                    ALLOWED "" /home/x/proj
+
+# --- Claude Code's Grep and Glob tools ---
+tool_case "Grep over the store"                   Grep /nix/store         'zlib'                    BLOCKED
+tool_case "Grep over /nix"                        Grep /nix               'zlib'                    BLOCKED
+tool_case "Grep over /"                           Grep /                  'zlib'                    BLOCKED
+tool_case "Grep in one store path"                Grep /nix/store/abc-pkg 'zlib'                    ALLOWED
+tool_case "Grep with the store as cwd"            Grep ''                 'zlib'                    BLOCKED /nix/store
+tool_case "Grep in a project cwd"                 Grep ''                 'zlib'                    ALLOWED /home/x/proj
+tool_case "Glob over the store"                   Glob /nix/store         '**/*.h'                  BLOCKED
+tool_case "Glob walks its path for a plain name"  Glob /nix/store         'zlib.h'                  BLOCKED
+tool_case "Glob with an absolute store pattern"   Glob ''                 '/nix/store/*/include/zlib.h' BLOCKED /home/x
+tool_case "Glob inside one store path"            Glob ''                 '/nix/store/abc-zlib/include/*.h' ALLOWED /home/x
+tool_case "Glob from /nix into the store"         Glob /nix               'store/*/lib'             BLOCKED
+tool_case "Glob in a project"                     Glob /home/x/proj       '**/*.lua'                ALLOWED
+tool_case "Read is not checked"                   Read /nix/store         ''                        ALLOWED
+
+# --- Codex input through codex-bash-safety-hook has no tool_name ---
+check "Codex-shaped store search" '{"hook_event_name":"PreToolUse","tool_input":{"command":"find /nix/store -name x"}}' BLOCKED
+check "Codex-shaped ordinary command" '{"hook_event_name":"PreToolUse","tool_input":{"command":"ls -la"}}' ALLOWED
+
+# --- A broken analysis lets the call through with a notice ---
+fake=$(mktemp -d "${TMPDIR:-/tmp}/nix-store-search-test.XXXXXX") || exit 1
+printf '#!/bin/sh\nexit 3\n' >"$fake/luajit"
+chmod +x "$fake/luajit"
+out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"find /nix/store"}}' | PATH="$fake:$PATH" "$HOOK" 2>&1)
+rc=$?
+if [[ $rc -eq 1 && $out == *"analysis failed (status 3)"* ]]; then
+	printf '✓  %-55s → %s\n' "failed analysis proceeds with a notice" "ALLOWED"
+else
+	printf '✗  %-55s → status %s | %s\n' "failed analysis proceeds with a notice" "$rc" "$out"
+	fail=1
+fi
+command rm -r -- "$fake"
+
+if [[ $fail -eq 0 ]]; then
+	echo "ALL PASS"
+	exit 0
+fi
+echo "SOME FAILED"
+exit 1

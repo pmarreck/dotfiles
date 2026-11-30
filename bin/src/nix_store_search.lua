@@ -1,0 +1,242 @@
+-- nix_store_search.lua: decide whether an agent tool call would search the whole
+-- Nix store, for bin/block-nix-store-search-hook.
+--
+-- A recursive walk of /nix/store (hundreds of thousands of entries) saturates the
+-- disk for minutes to hours and never finds anything a targeted query cannot:
+-- nix path-info, nix eval --raw ...outPath, nix-store --query, or reading inside
+-- one resolved store path. bin/rg guards rg, find, fd and bfs on PATH, but agent
+-- runtimes bypass PATH: Claude Code's Bash tool defines its own find and grep
+-- functions that run a bundled bfs and grep, and its Grep and Glob tools use a
+-- bundled ripgrep. This check reads the request itself, so it covers all of them.
+--
+-- Usage (exit 1 and one reason line when the call would search the store, exit 0
+-- silently when it would not, exit 2 on a usage error):
+--   luajit nix_store_search.lua command [CWD] < COMMAND_TEXT
+--   luajit nix_store_search.lua grep PATH [CWD]
+--   luajit nix_store_search.lua glob PATH PATTERN [CWD]
+--
+-- Parsing is shallow on purpose, like block-rm-hook: separators split commands
+-- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
+-- seen; a mention in quoted prose (a commit message) can be a false positive.
+
+local M = {}
+
+local function set(list)
+	local s = {}
+	for _, v in ipairs(list) do s[v] = true end
+	return s
+end
+
+-- Commands that walk the directories they are given.
+local WALKERS = set {
+	"find", "gfind", "bfs", "fd", "fdfind", "rg", "ag", "ack", "rgrep",
+	"du", "gdu", "dust", "ncdu", "tree", "updatedb",
+}
+-- These walk only with a recursion flag.
+local GREPS = set { "grep", "egrep", "fgrep", "ggrep", "ugrep" }
+-- A heredoc fed to one of these is a script, not data.
+local SHELLISH = set {
+	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
+	"env", "xargs", "nix", "nix-shell",
+}
+
+-- Lexically normalize an absolute path: collapse //, drop ., resolve .., and
+-- strip a trailing slash. Relative paths are returned unchanged.
+function M.normalize(p)
+	if p:sub(1, 1) ~= "/" then return p end
+	local parts = {}
+	for part in p:gmatch("[^/]+") do
+		if part == ".." then
+			if #parts > 0 then parts[#parts] = nil end
+		elseif part ~= "." then
+			parts[#parts + 1] = part
+		end
+	end
+	return "/" .. table.concat(parts, "/")
+end
+
+local function is_store_or_parent(dir)
+	return dir == "/" or dir == "/nix" or dir == "/nix/store"
+end
+
+-- The directory a glob reads first: everything before the globbed component.
+local function glob_parent(p)
+	local first = p:find("[%*%?%[]")
+	if not first then return nil end
+	local dir = p:sub(1, first - 1):match("^(.*)/[^/]*$")
+	if dir == nil or dir == "" then return "/" end
+	return dir
+end
+
+-- Walking this absolute path would cover the whole store: /, /nix, /nix/store,
+-- the store's .links directory, or a glob whose first globbed component sits
+-- directly in one of those (/*, /nix/*, /nix/store/*-foo/lib).
+function M.covers_store(p)
+	if p:sub(1, 1) ~= "/" then return false end
+	p = M.normalize(p)
+	if is_store_or_parent(p) then return true end
+	if p == "/nix/store/.links" or p:sub(1, 18) == "/nix/store/.links/" then return true end
+	local parent = glob_parent(p)
+	return parent ~= nil and is_store_or_parent(parent)
+end
+
+-- Expanding this word reads the whole store directory: a glob in the component
+-- right under /nix/store (/nix/store/*coreutils*/bin), or anything in .links.
+function M.store_glob(p)
+	if p:sub(1, 11) ~= "/nix/store/" then return false end
+	p = M.normalize(p)
+	if p:sub(1, 18) == "/nix/store/.links/" then return true end
+	return glob_parent(p) == "/nix/store"
+end
+
+local function words_of(segment)
+	local out = {}
+	for w in segment:gmatch("%S+") do
+		w = w:gsub("[\"'`\\]", "")
+		if w ~= "" then out[#out + 1] = w end
+	end
+	return out
+end
+
+local function base(w) return w:match("([^/]+)$") or w end
+
+-- Remove an unquoted # comment.
+local function strip_comment(line)
+	local sq, dq = false, false
+	for i = 1, #line do
+		local c = line:sub(i, i)
+		if c == "'" and not dq then sq = not sq
+		elseif c == '"' and not sq then dq = not dq
+		elseif c == "#" and not sq and not dq and (i == 1 or line:sub(i - 1, i - 1):match("%s")) then
+			return line:sub(1, i - 1)
+		end
+	end
+	return line
+end
+
+local function recursive_grep(words, k)
+	for j = k + 1, #words do
+		local a = words[j]
+		if a:match("^%-[^%-]*[rR]") or a == "--recursive" or a == "--dereference-recursive"
+			or a == "--directories=recurse" or (a == "-d" and words[j + 1] == "recurse") then
+			return true
+		end
+	end
+	return false
+end
+
+-- One command's words. state.root_cwd is true once a cd moved into a directory
+-- that contains the store.
+local function check_words(words, state)
+	for k, w in ipairs(words) do
+		if (w == "cd" or w == "pushd") and words[k + 1] and words[k + 1]:sub(1, 1) == "/" then
+			state.root_cwd = M.covers_store(words[k + 1])
+		end
+	end
+	for _, w in ipairs(words) do
+		if M.store_glob(w) then return "a glob over the store directory (" .. w .. ")" end
+	end
+	for k, w in ipairs(words) do
+		local b = base(w)
+		local walker = WALKERS[b] or (GREPS[b] and recursive_grep(words, k))
+		if not walker and b == "ls" then
+			local recursive, dir_only = false, false
+			for j = k + 1, #words do
+				local a = words[j]
+				if a:match("^%-[^%-]*R") or a == "--recursive" then recursive = true end
+				if a:match("^%-[^%-]*d") or a == "--directory" then dir_only = true end
+			end
+			if recursive then
+				walker = true
+			elseif not dir_only then
+				for j = k + 1, #words do
+					local n = M.normalize(words[j])
+					if n == "/nix/store" or n == "/nix/store/.links" then
+						return "a listing of the whole store directory (ls " .. words[j] .. ")"
+					end
+				end
+			end
+		end
+		if walker then
+			for j = k + 1, #words do
+				if M.covers_store(words[j]) then return b .. " over " .. words[j] end
+			end
+			if state.root_cwd then return b .. " run from a directory that contains the store" end
+		end
+	end
+	return nil
+end
+
+function M.check_command(text, cwd)
+	local state = { root_cwd = cwd ~= nil and cwd ~= "" and M.covers_store(cwd) }
+	local lines = {}
+	for line in (text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+	local scripts = {}
+	local i = 1
+	while i <= #lines do
+		local line = strip_comment(lines[i])
+		scripts[#scripts + 1] = line
+		local marker = line:match("<<%-?%s*['\"]?([%w_]+)['\"]?")
+		if marker then
+			local feeds_shell = false
+			for _, w in ipairs(words_of(line)) do
+				if SHELLISH[base(w)] then feeds_shell = true end
+			end
+			i = i + 1
+			while i <= #lines and (lines[i]:gsub("^\t+", "")) ~= marker do
+				if feeds_shell then scripts[#scripts + 1] = strip_comment(lines[i]) end
+				i = i + 1
+			end
+		end
+		i = i + 1
+	end
+	for _, line in ipairs(scripts) do
+		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
+			local reason = check_words(words_of(segment), state)
+			if reason then return reason end
+		end
+	end
+	return nil
+end
+
+-- Claude Code's Grep tool searches PATH (default: the session cwd).
+function M.check_grep(path, cwd)
+	local p = (path ~= nil and path ~= "") and path or cwd
+	if p and M.covers_store(p) then return "the Grep tool over " .. p end
+	return nil
+end
+
+-- Claude Code's Glob tool matches PATTERN under PATH (default: the session cwd).
+-- It walks PATH whatever the pattern, and an absolute pattern from its literal
+-- prefix, so both are checked.
+function M.check_glob(path, pattern, cwd)
+	local p = (path ~= nil and path ~= "") and path or cwd
+	if p and M.covers_store(p) then return "the Glob tool over " .. p end
+	pattern = pattern or ""
+	local target = pattern:sub(1, 1) == "/" and pattern or (p and (p .. "/" .. pattern)) or nil
+	if target and M.covers_store(target) then return "the Glob tool matching " .. target end
+	return nil
+end
+
+local function main(argv)
+	local mode = argv[1]
+	local reason
+	if mode == "command" then
+		reason = M.check_command(io.read("*a"), argv[2])
+	elseif mode == "grep" then
+		reason = M.check_grep(argv[2], argv[3])
+	elseif mode == "glob" then
+		reason = M.check_glob(argv[2], argv[3], argv[4])
+	else
+		io.stderr:write("usage: nix_store_search.lua command [CWD] | grep PATH [CWD] | glob PATH PATTERN [CWD]\n")
+		os.exit(2)
+	end
+	if reason then
+		print(reason)
+		os.exit(1)
+	end
+	os.exit(0)
+end
+
+if arg and arg[0] and arg[0]:match("nix_store_search%.lua$") then main(arg) end
+return M

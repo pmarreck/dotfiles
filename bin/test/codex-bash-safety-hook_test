@@ -20,6 +20,7 @@ guard() { # relative path, body
 	chmod +x "$H/$1"
 }
 guard .claude/hooks/block-rm/block-rm.sh 'p=$(cat); printf "%s\n" "$p" >>"$HOME/rm.log"; case $p in *"rm "*) echo "BLOCKED rm" >&2; exit 2 ;; esac'
+guard dotfiles/bin/block-nix-store-search-hook 'p=$(cat); case $p in *"/nix/store"*) echo "BLOCKED store" >&2; exit 2 ;; esac'
 guard .claude/hooks/block-attribution/block-attribution.sh 'cat >>"$HOME/attribution.log"'
 guard .claude/hooks/warn-bare-glob/warn-bare-glob.sh 'cat >/dev/null'
 guard .claude/hooks/shellcheck-gate/shellcheck-gate.sh 'cat >/dev/null'
@@ -53,6 +54,11 @@ run '{"tool_input":{"command":"rm important"}}'
 check test "$rc" -eq 2
 check grep -q 'BLOCKED rm' <<<"$out"
 check test "$(grep -c 'rm important' "$H/attribution.log")" -eq 0
+
+# The Nix store search guard runs too, and its block stops the chain.
+run '{"tool_input":{"command":"find /nix/store -name x"}}'
+check test "$rc" -eq 2
+check grep -q 'BLOCKED store' <<<"$out"
 
 # Input without a command is ignored.
 run '{"tool_input":{}}'
