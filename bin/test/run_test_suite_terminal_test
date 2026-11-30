@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Kernel oracle: a worker must not inherit its caller's controlling terminal.
+# Otherwise interactive Bash sends SIGTTIN to the worker's process group before
+# startup and can stop both itself and the test supervising it. A PTY makes
+# this reproducible even when the outer suite has no terminal (including Nix).
+set -u
+root=$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd -P) || exit 1
+runner=${RUN_TEST_SUITE_UNDER_TEST:-$root/bin/run_test_suite}
+bash_bin=$(type -P bash) || exit 1
+work=$(mktemp -d "${TMPDIR:-/tmp}/runner-terminal.XXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+mkdir -p "$work/home" "$work/tests" || exit 1
+
+{ printf '#!%s\n' "$bash_bin"; cat <<'FIXTURE'
+# Fail before starting Bash if isolation is absent, instead of waiting for a
+# timeout to decide the verdict. /dev/tty is the kernel's controlling terminal.
+perl -e 'if (open my $tty, "+<", "/dev/tty") { die "inherited controlling terminal\n" }' || exit 1
+bash --noprofile --norc -ic 'printf "interactive probe completed\n"' </dev/null
+FIXTURE
+} > "$work/tests/interactive_test"
+chmod +x "$work/tests/interactive_test" || exit 1
+cp "$work/tests/interactive_test" "$work/tests/second_test" || exit 1
+
+# Expect owns a private controlling PTY; the launcher proves it exists before
+# starting the real runner. HOME and XDG paths stay private even on failure.
+cat > "$work/launch" <<'LAUNCH'
+#!/usr/bin/env bash
+perl -e 'open my $tty, "+<", "/dev/tty" or die "PTY positive control failed: $!\n"' || exit 1
+"$1" --jobs "$2" --test-dir "$3" </dev/null
+rc=$?
+printf 'RUNNER-STATUS=%s\n' "$rc"
+exit "$rc"
+LAUNCH
+
+cat > "$work/drive.exp" <<'EXPECT'
+set timeout 60
+log_user 0
+spawn -noecho $env(TEST_BASH) --noprofile --norc $env(TEST_LAUNCH) $env(TEST_RUNNER) $env(TEST_JOBS) $env(TEST_CASES)
+expect {
+    eof { puts -nonewline $expect_out(buffer) }
+    timeout { puts stderr "runner hung under controlling PTY"; exit 1 }
+}
+set outcome [wait]
+exit [lindex $outcome 3]
+EXPECT
+
+fails=0
+for jobs in 1 2; do
+	out=$(env -i HOME="$work/home" PATH="$PATH" TERM=xterm \
+		XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" \
+		XDG_CACHE_HOME="$work/home/cache" XDG_DATA_HOME="$work/home/data" \
+		TEST_BASH="$bash_bin" TEST_LAUNCH="$work/launch" TEST_RUNNER="$runner" \
+		TEST_JOBS="$jobs" TEST_CASES="$work/tests" expect "$work/drive.exp" 2>&1)
+	rc=$?
+	if ((rc == 0)) && [[ "$out" == *'All 2 test files passed.'* && "$out" == *'RUNNER-STATUS=0'* ]] && \
+		[[ $(printf '%s\n' "$out" | grep -c '^interactive probe completed') == 2 ]]; then
+		printf 'PASS: %s worker(s) detach from the caller PTY and complete interactive Bash\n' "$jobs"
+	else
+		printf 'FAIL: %s worker(s), status %s: %s\n' "$jobs" "$rc" "$out" >&2
+		((fails++))
+	fi
+done
+exit "$fails"

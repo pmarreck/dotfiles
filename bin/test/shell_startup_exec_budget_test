@@ -183,13 +183,18 @@ timeout --foreground --kill-after=5 20 env -i \
 	HOME="$HOME" USER="$me" LOGNAME="$me" TERM=xterm SHELL="$bash_bin" XDG_CACHE_HOME="$work/cache" \
 	PATH="$stub_dir:$base_path" ORIG_PATH="$base_path" \
 	__NIXOS_SET_ENVIRONMENT_DONE=1 __NIX_DARWIN_SET_ENVIRONMENT_DONE=1 SHELL_STARTUP_BENCHMARK=1 \
-	BUDGET_LOG="$log" "$bash_bin" -i -c : >/dev/null 2>&1
+	BUDGET_LOG="$log" "$bash_bin" -i -c : >/dev/null 2>"$work/first-startup.err"
+first_rc=$?
 if ((${#hook_tools[@]} > 0)); then
 	((tests++))
 	if grep -q -E "^(${hook_tools[0]}) (hook|init) " "$log"; then
 		pass "the first startup ran ${hook_tools[0]} to fill the cache (the counting below is not blind)"
 	else
-		fail "the first startup never ran ${hook_tools[0]} for its init script; the hook counts below prove nothing"
+		# Say why (2026-11-30: this once failed and the cause was lost).
+		why="exit $first_rc"
+		((first_rc == 124 || first_rc == 137)) && why="$why: hit the 20s deadline"
+		why="$why; last stderr: $(tail -n 1 "$work/first-startup.err" | tr -d '\n' | cut -c1-200)"
+		fail "the first startup never ran ${hook_tools[0]} for its init script ($why); the hook counts below prove nothing"
 	fi
 fi
 

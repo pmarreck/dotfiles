@@ -252,7 +252,18 @@ run_test_suite() {
 				: >"$work_dir/$slot.out"
 			else
 				local_start=$SECONDS
-				(cd "$repo_root" && "$timeout_bin" -k 10 "$limit" "$local_file") >"$work_dir/$slot.out" 2>&1
+				# timeout creates a process group, but does not detach the caller's
+				# controlling terminal. Interactive Bash opens /dev/tty even with
+				# stdin redirected, then sends SIGTTIN to that background group:
+				# the test and its supervising shells can all stop before startup.
+				# A new session removes that shared terminal by construction. Perl's
+				# POSIX is already required and supplies setsid on Linux and macOS.
+				# Keep timeout inside the new session so its whole-group deadline
+				# still covers the test and its children.
+				(cd "$repo_root" && perl -MPOSIX -e '
+					POSIX::setsid() >= 0 or die "run_test_suite: setsid: $!\n";
+					exec @ARGV; die "run_test_suite: exec: $!\n";
+				' "$timeout_bin" -k 10 "$limit" "$local_file") >"$work_dir/$slot.out" 2>&1
 				local_status=$?
 				# 124 and 137 are timeout's own statuses, but a test may exit 124
 				# itself; only the elapsed time says the deadline was reached.

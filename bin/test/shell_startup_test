@@ -57,11 +57,23 @@ clean_run() {
 	# which stops `bash -i` under a concurrent test runner. The kill-after
 	# deadline also prevents a TERM-resistant regression from hanging the gate.
 	# Twenty seconds remains generous for the full interactive .bashrc startup.
+	# A failed startup says why (2026-11-30: a quadrant once printed nothing and the
+	# cause was lost): its exit status, whether the deadline fired, and its last
+	# stderr line. A successful startup's output is judged exactly as before.
+	local err rc
+	err=$(mktemp "${TMPDIR:-/tmp}/shell_startup_test.err.XXXXXX") || return 1
 	timeout --foreground --kill-after=5 20 env -i \
 		HOME="$HOME" USER="$ME" LOGNAME="$ME" TERM=xterm \
 		SHELL="$BASH_BIN" PATH="$BASE_PATH" \
 		"${envextra[@]}" \
-		"$BASH_BIN" "$@" -c "$PROBE" 2>/dev/null
+		"$BASH_BIN" "$@" -c "$PROBE" 2>"$err"
+	rc=$?
+	if (( rc != 0 )); then
+		printf ' [startup exit %s%s; last stderr: %s]' "$rc" \
+			"$( ((rc == 124 || rc == 137)) && printf ': hit the 20s deadline')" \
+			"$(tail -n 1 "$err" | tr -d '\n' | cut -c1-200)"
+	fi
+	command rm -f -- "$err"
 }
 
 # VISUAL must make Zed wait: tools such as crontab -e read the file back as
