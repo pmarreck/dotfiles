@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# All service, mount, signature, and network adapters are confined to a fixture.
+set -u
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+# shellcheck source=/dev/null
+source "$repo/bin/omlx-update"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/omlx-update-test.XXXXXXXX") || exit 1
+scratch=$(cd "$scratch" && pwd -P) || exit 1
+cleanup_rm=''
+while IFS= read -r candidate; do
+	case $candidate in *rm_safe*) ;; *) cleanup_rm=$candidate; break ;; esac
+done < <(type -aP rm)
+[[ -n $cleanup_rm ]] || exit 1
+trap '"$cleanup_rm" -rf "$scratch"' EXIT
+# shellcheck source=/dev/null
+source "$repo/bin/src/capture.bash"
+fails=0 tests=0 out='' err='' rc=0
+assert_eq() {
+	((tests++))
+	[[ $2 == "$3" ]] && return 0
+	printf 'FAIL %s: expected %q, got %q\n' "$1" "$2" "$3" >&2
+	((fails++))
+}
+assert_has() {
+	((tests++))
+	[[ $3 == *"$2"* ]] && return 0
+	printf 'FAIL %s: missing %q in %q\n' "$1" "$2" "$3" >&2
+	((fails++))
+}
+omlx_today() { printf '%s\n' "$test_today"; }
+omlx_app_path() { printf '%s/Applications/oMLX.app\n' "$fixture"; }
+omlx_cache_path() { printf '%s/cache\n' "$fixture"; }
+
+omlx_tool() {
+	local executable=$1 arg output='' dest='' previous=''
+	shift
+	printf '%s %s\n' "$executable" "$*" >> "$fixture/calls"
+	case $executable in
+		uname) printf '%s\n' "$test_platform" ;;
+		/usr/bin/sw_vers) printf '%s\n' "$os_version" ;;
+		/usr/libexec/PlistBuddy)
+			if [[ $* == *'/mount/'* || $* == *'/.omlx-update-'* ]]; then
+				printf '%s\n' "$payload_version"
+			else cat "$fixture/version"; fi ;;
+		curl)
+			for arg in "$@"; do
+				[[ $previous == --output ]] && output=$arg
+				previous=$arg
+			done
+			if [[ -n $output ]]; then
+				printf 'fixture image\n' > "$output"
+				[[ $scenario != download-fail ]]
+			else
+				[[ $scenario == metadata-fail ]] && return 1
+				cat "$fixture/release.json"
+			fi ;;
+		jq) command jq "$@" ;;
+		/usr/bin/shasum) command shasum "$@" ;;
+		/usr/sbin/diskutil)
+			if [[ $1 == eject ]]; then [[ $scenario != eject-fail ]]; return; fi
+			[[ $* == *'--readOnly --mountOptions nobrowse --mountPoint'* ]] || return 99
+			for arg in "$@"; do
+				[[ $previous == --mountPoint ]] && dest=$arg
+				previous=$arg
+			done
+			[[ $dest == "$fixture"/* ]] || return 99
+			[[ $scenario == mount-fail ]] && return 1
+			mkdir -p "$dest/oMLX.app/Contents/MacOS"
+			printf 'vendor cli\n' > "$dest/oMLX.app/Contents/MacOS/omlx-cli"
+			command chmod +x "$dest/oMLX.app/Contents/MacOS/omlx-cli"
+			printf 'new\n' > "$dest/oMLX.app/payload" ;;
+		/usr/bin/codesign)
+			[[ $scenario == bad-signature ]] && return 1
+			[[ $scenario == bad-team && $* == *' -R '* ]] && return 1
+			[[ $scenario == bad-stage && $* == *'/.omlx-update-'* ]] && return 1
+			if [[ $* == *' -R '* && $* != *'PSK5Q5T46L'* ]]; then return 99; fi
+			return 0 ;;
+		/usr/sbin/spctl) [[ $scenario != unnotarized ]] ;;
+		/usr/bin/ditto)
+			[[ $scenario == copy-fail ]] && return 1
+			[[ $1 == "$fixture"/* && $2 == "$fixture"/* ]] || return 99
+			command cp -R "$1" "$2" ;;
+		/usr/bin/pgrep)
+			[[ $scenario == pgrep-fail ]] && return 2
+			[[ $scenario == running ]] && printf '1234\n'; return 0 ;;
+		/bin/ps)
+			if [[ $* == *comm= && $* != *lstart* ]]; then omlx_app_path | command sed 's|$|/Contents/MacOS/oMLX|'
+			else printf '1234 Mon Nov 30 10:00:00 2026 501 %s/Contents/MacOS/oMLX\n' "$(omlx_app_path)"; fi ;;
+		/bin/kill)
+			[[ $1 == -TERM ]] && return 0
+			return 1 ;;
+		/bin/sleep) return 99 ;;
+		/usr/bin/stat) printf 'fixture metadata\n' ;;
+		/usr/bin/open) [[ $scenario != open-fail ]] ;;
+		/bin/mv)
+			[[ $1 == "$fixture"/* && $2 == "$fixture"/* ]] || return 99
+			[[ $scenario == swap-fail && $1 == *'/.omlx-update-'* ]] && return 1
+			command mv "$@" ;;
+		/bin/mkdir|/bin/rmdir|mktemp)
+			for arg in "$@"; do
+				[[ $arg == -* || $arg == "$fixture"/* ]] || return 99
+			done
+			command "${executable##*/}" "$@" ;;
+		"$fixture/Applications/oMLX.app/Contents/MacOS/omlx-cli") [[ $scenario != stop-fail ]] ;;
+		*) printf 'UNCONFINED adapter: %q\n' "$executable" >&2; return 99 ;;
+	esac
+}
+
+new_fixture() {
+	fixture=$(mktemp -d "$scratch/case.XXXXXXXX") || exit 1
+	mkdir -p "$fixture/Applications/oMLX.app/Contents/MacOS"
+	printf old > "$fixture/Applications/oMLX.app/payload"
+	printf '0.8.3\n' > "$fixture/version"
+	: > "$fixture/calls"
+	digest=$(printf 'fixture image\n' | command shasum -a 256)
+	digest=${digest%% *}
+	command jq -n --arg digest "sha256:$digest" '{draft:false,prerelease:false,tag_name:"v0.8.4",assets:[{
+		name:"oMLX-0.8.4-macos26-27.dmg", digest:$digest,
+		browser_download_url:"https://github.com/jundot/omlx/releases/download/v0.8.4/oMLX-0.8.4-macos26-27.dmg"}]}' > "$fixture/release.json"
+	test_today=2026-11-30 scenario=ok os_version=27.2.1 payload_version=0.8.4 test_platform='Darwin arm64'
+	unset OVERRIDE_OMLX_BYPASS
+}
+
+new_fixture
+capture omlx_main --help
+assert_eq help 0 "$rc"
+assert_has 'help expiration' 2026-12-30 "$out"
+assert_eq 'help performs no adapter I/O' '' "$(cat "$fixture/calls")"
+capture omlx_main --about
+assert_eq about 0 "$rc"
+capture omlx_main --wat
+assert_eq 'unknown option' 1 "$rc"
+
+for test_today in 2026-12-29 2026-12-30 2026-12-31 2027-01-01; do
+	capture omlx_expiration
+	if [[ $test_today == 2026-12-29 ]]; then
+		assert_eq 'day before cutoff' 0 "$rc"
+		assert_eq 'no early warning' '' "$err"
+	else
+		assert_eq "cutoff $test_today" 2 "$rc"
+		assert_has "warning $test_today" WARNING "$err"
+	fi
+done
+test_today=2026-12-30
+capture omlx_main
+assert_eq 'expired command exits 2' 2 "$rc"
+assert_eq 'expiry precedes all adapter calls' '' "$(cat "$fixture/calls")"
+export OVERRIDE_OMLX_BYPASS=''
+capture omlx_expiration
+assert_eq 'set empty override accepted' 0 "$rc"
+assert_has 'override remains loud' 'continuing with the expired workaround' "$err"
+export OVERRIDE_OMLX_BYPASS=1
+capture omlx_main --check
+assert_eq 'override permits normal check' 0 "$rc"
+assert_has 'override command warning' WARNING "$err"
+
+new_fixture
+capture omlx_main --check
+assert_eq 'check succeeds' 0 "$rc"
+assert_has 'reports update' '0.8.3 -> 0.8.4' "$out"
+assert_eq 'check preserves app' old "$(cat "$fixture/Applications/oMLX.app/payload")"
+assert_eq 'check creates no cache' no "$(test -d "$fixture/cache" && echo yes || echo no)"
+printf '0.8.4\n' > "$fixture/version"
+capture omlx_main
+assert_has 'current install no-op' 'already current' "$out"
+printf '0.9.0\n' > "$fixture/version"
+capture omlx_main
+assert_has 'never downgrade' 'already current' "$out"
+
+for scenario_name in bad-digest wrong-url duplicate-asset missing-digest bad-signature bad-team bad-stage unnotarized metadata-fail download-fail mount-fail eject-fail copy-fail wrong-version stop-fail pgrep-fail swap-fail; do
+	new_fixture
+	scenario=$scenario_name
+	case $scenario in
+		bad-digest) command jq '.assets[0].digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$fixture/release.json" > "$fixture/change" ;;
+		wrong-url) command jq '.assets[0].browser_download_url="https://example.org/evil.dmg"' "$fixture/release.json" > "$fixture/change" ;;
+		duplicate-asset) command jq '.assets += .assets' "$fixture/release.json" > "$fixture/change" ;;
+		missing-digest) command jq 'del(.assets[0].digest)' "$fixture/release.json" > "$fixture/change" ;;
+		wrong-version) payload_version=0.9.9 ;;
+	esac
+	[[ -f $fixture/change ]] && command mv "$fixture/change" "$fixture/release.json"
+	capture omlx_main
+	assert_eq "$scenario rejected" 1 "$rc"
+	assert_eq "$scenario preserves original" old "$(cat "$fixture/Applications/oMLX.app/payload")"
+	assert_eq "$scenario never opens" '' "$(command grep '/usr/bin/open' "$fixture/calls" || :)"
+done
+
+new_fixture
+test_platform='Linux x86_64'
+capture omlx_main
+assert_eq 'unsupported platform' 1 "$rc"
+assert_eq 'unsupported platform does not fetch' '' "$(command grep curl "$fixture/calls" || :)"
+new_fixture
+os_version=15.7
+capture omlx_main
+assert_eq 'unqualified macOS version' 1 "$rc"
+assert_eq 'unqualified macOS does not fetch' '' "$(command grep curl "$fixture/calls" || :)"
+new_fixture
+mkdir -p "$fixture/cache/omlx-update.lock"
+capture omlx_main
+assert_eq 'existing update lock' 1 "$rc"
+assert_eq 'preserves someone elses lock' yes "$(test -d "$fixture/cache/omlx-update.lock" && echo yes || echo no)"
+assert_eq 'lock prevents download' '' "$(command grep -- '--output' "$fixture/calls" || :)"
+
+new_fixture
+scenario=open-fail
+capture omlx_main
+assert_eq 'failed relaunch reported' 1 "$rc"
+assert_has 'failed relaunch names rollback' 'Rollback copy:' "$err"
+backups=("$fixture"/cache/omlx-update.*/oMLX-0.8.3.app/payload)
+assert_eq 'failed relaunch retains original backup' old "$(cat "${backups[0]}")"
+
+new_fixture
+scenario=running
+capture omlx_main
+assert_eq 'successful installation' 0 "$rc"
+assert_eq 'installed verified payload' new "$(cat "$fixture/Applications/oMLX.app/payload")"
+backups=("$fixture"/cache/omlx-update.*/oMLX-0.8.3.app/payload)
+assert_eq 'retains rollback copy' old "$(cat "${backups[0]}")"
+assert_has 'uses modern attach' 'image attach --readOnly --mountOptions nobrowse' "$(cat "$fixture/calls")"
+assert_has 'logs process identity' 'Before SIGTERM: 1234' "$(cat "$fixture"/cache/omlx-update.*/actions.log)"
+assert_has 'launches after swap' '/usr/bin/open' "$(cat "$fixture/calls")"
+assert_eq 'releases lock' no "$(test -d "$fixture/cache/omlx-update.lock" && echo yes || echo no)"
+
+for pair in '0.8.4 0.8.3' '0.9.0 0.8.99' '1.0.0 0.99.99' '0.10.0 0.9.9'; do
+	read -r newer older <<< "$pair"
+	omlx_newer "$newer" "$older"; assert_eq "newer $pair" 0 "$?"
+	omlx_newer "$older" "$newer"; assert_eq "older $pair" 1 "$?"
+done
+printf 'omlx-update: %s assertions, %s failures\n' "$tests" "$fails"
+(( fails == 0 ))

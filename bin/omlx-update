@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Temporary installer for signed upstream releases while the in-app mount fails.
+# Sourceable for isolated adapter tests; importing this file performs no I/O.
+
+omlx_tool() { command "$@"; }
+omlx_today() { command /bin/date -u +%F; }
+omlx_app_path() { printf '/Applications/oMLX.app\n'; }
+omlx_cache_path() { printf '%s/Library/Caches\n' "$HOME"; }
+omlx_error() { printf 'omlx-update: %s\n' "$*" >&2; }
+
+omlx_expiration() {
+	local today
+	today=$(omlx_today) || return 1
+	[[ $today =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+	if [[ $today == 2026-12-30 || $today > 2026-12-30 ]]; then
+		omlx_error 'WARNING: this temporary workaround expired on 2026-12-30 (UTC). Check the upstream updater fix before continuing.'
+		if [[ ! ${OVERRIDE_OMLX_BYPASS+x} ]]; then
+			omlx_error 'To continue deliberately: OVERRIDE_OMLX_BYPASS=1 omlx-update'
+			return 2
+		fi
+		omlx_error 'WARNING: OVERRIDE_OMLX_BYPASS is set; continuing with the expired workaround.'
+	fi
+}
+
+omlx_version() {
+	[[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+omlx_newer() {
+	local a b c x y z
+	IFS=. read -r a b c <<< "$1"
+	IFS=. read -r x y z <<< "$2"
+	(( 10#$a > 10#$x || (10#$a == 10#$x && 10#$b > 10#$y) ||
+		(10#$a == 10#$x && 10#$b == 10#$y && 10#$c > 10#$z) ))
+}
+
+omlx_verify_app() {
+	local candidate=$1 version
+	omlx_tool /usr/bin/codesign --verify --deep --strict "$candidate" || return 1
+	# Check the vendor's pinned team and bundle identity, not merely any valid signature.
+	omlx_tool /usr/bin/codesign --verify --strict -R \
+		'=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "PSK5Q5T46L"' \
+		"$candidate" || return 1
+	omlx_tool /usr/sbin/spctl --assess --type execute "$candidate" || return 1
+	version=$(omlx_tool /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$candidate/Contents/Info.plist") || return 1
+	[[ $version == "$omlx_release" ]] || { omlx_error 'Downloaded app version does not match its release.'; return 1; }
+	[[ -x $candidate/Contents/MacOS/omlx-cli ]] || return 1
+}
+
+omlx_cleanup() {
+	local status=$?
+	trap - EXIT INT TERM HUP
+	if [[ -n $omlx_backup && ! -e $omlx_app && -d $omlx_backup ]]; then
+		printf 'Restoring original app from %s to %s\n' "$omlx_backup" "$omlx_app" >> "$omlx_work/actions.log"
+		omlx_tool /bin/mv "$omlx_backup" "$omlx_app" || status=1
+	fi
+	if [[ $omlx_mounted == 1 ]]; then
+		omlx_tool /usr/sbin/diskutil eject "$omlx_work/mount" >> "$omlx_work/actions.log" 2>&1 || {
+			omlx_error "Could not eject $omlx_work/mount; installation artifacts are retained."
+			status=1
+		}
+	fi
+	if [[ $omlx_locked == 1 ]]; then
+		omlx_tool /bin/rmdir "$omlx_lock" || status=1
+	fi
+	omlx_error "Recovery files and private logs: $omlx_work"
+	exit "$status"
+}
+
+omlx_stop() {
+	local pids pid identity after n status
+	pids=$(omlx_tool /usr/bin/pgrep -x oMLX)
+	status=$?
+	(( status <= 1 )) || return 1
+	for pid in $pids; do
+		[[ $pid =~ ^[0-9]+$ ]] || return 1
+		after=$(omlx_tool /bin/ps -p "$pid" -o comm=) || return 1
+		[[ $after == "$omlx_app/Contents/MacOS/oMLX" ]] || {
+			omlx_error 'Another oMLX installation is running; quit it before updating.'; return 1;
+		}
+	done
+	# Keep full process identities before stopping either the managed server or GUI.
+	printf 'Before stop: %s\n' "$omlx_app" >> "$omlx_work/actions.log"
+	omlx_tool /bin/ps -axo pid=,lstart=,uid=,comm= >> "$omlx_work/processes-before.log" || return 1
+	omlx_tool "$omlx_app/Contents/MacOS/omlx-cli" stop --timeout 30 >> "$omlx_work/actions.log" 2>&1 || return 1
+	for pid in $pids; do
+		identity=$(omlx_tool /bin/ps -p "$pid" -o pid=,lstart=,uid=,comm=) || continue
+		printf 'Before SIGTERM: %s\n' "$identity" >> "$omlx_work/actions.log"
+		after=$(omlx_tool /bin/ps -p "$pid" -o pid=,lstart=,uid=,comm=) || continue
+		[[ $identity == "$after" && $after == *"$omlx_app/Contents/MacOS/oMLX" ]] || return 1
+		omlx_tool /bin/kill -TERM "$pid" || return 1
+		for ((n=0; n<30; n++)); do
+			omlx_tool /bin/kill -0 "$pid" 2>/dev/null || break
+			omlx_tool /bin/sleep 1
+		done
+		if omlx_tool /bin/kill -0 "$pid" 2>/dev/null; then
+			omlx_error 'App did not quit; leaving the installation untouched.'; return 1
+		fi
+	done
+}
+
+omlx_install() (
+	# Preserve all downloaded/staged data, including failures, for recovery.
+	umask 077
+	local omlx_work omlx_backup='' omlx_mounted=0 omlx_locked=0
+	local cache omlx_lock stage digest
+	cache=$(omlx_cache_path) || return 1
+	omlx_lock="$cache/omlx-update.lock"
+	omlx_tool /bin/mkdir -p "$cache" || return 1
+	omlx_work=$(omlx_tool mktemp -d "$cache/omlx-update.XXXXXXXX") || return 1
+	trap omlx_cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM HUP
+	printf 'App: %s\nLock: %s\nRelease: %s\n' "$omlx_app" "$omlx_lock" "$omlx_release" > "$omlx_work/actions.log"
+	omlx_tool /bin/mkdir "$omlx_lock" || { omlx_error "Update lock exists: $omlx_lock"; return 1; }
+	omlx_locked=1
+	printf '%s\n' "$omlx_metadata" > "$omlx_work/release.json"
+	omlx_error "Downloading official release $omlx_release."
+	omlx_tool curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+		--connect-timeout 30 --max-time 1800 --output "$omlx_work/release.dmg" "$omlx_url" || return 1
+	digest=$(omlx_tool /usr/bin/shasum -a 256 "$omlx_work/release.dmg") || return 1
+	[[ ${digest%% *} == "$omlx_digest" ]] || { omlx_error 'DMG SHA-256 mismatch; refusing installation.'; return 1; }
+	# Mark before attach so cleanup also runs after a partial attach failure.
+	omlx_mounted=1
+	omlx_tool /usr/sbin/diskutil image attach --readOnly --mountOptions nobrowse \
+		--mountPoint "$omlx_work/mount" --plist "$omlx_work/release.dmg" \
+		> "$omlx_work/attach.plist" 2> "$omlx_work/attach.stderr" || return 1
+	omlx_verify_app "$omlx_work/mount/oMLX.app" >> "$omlx_work/verification.log" 2>&1 || {
+		omlx_error 'Downloaded app failed vendor signature, notarization, or version checks.'; return 1;
+	}
+	stage="${omlx_app%/*}/.omlx-update-${omlx_work##*.}.app"
+	[[ ! -e $stage && ! -L $stage ]] || return 1
+	printf 'New staging path: %s (previously absent)\n' "$stage" >> "$omlx_work/actions.log"
+	omlx_tool /usr/bin/ditto "$omlx_work/mount/oMLX.app" "$stage" >> "$omlx_work/actions.log" 2>&1 || return 1
+	omlx_verify_app "$stage" >> "$omlx_work/verification.log" 2>&1 || return 1
+	omlx_tool /usr/sbin/diskutil eject "$omlx_work/mount" >> "$omlx_work/actions.log" 2>&1 || return 1
+	omlx_mounted=0
+	omlx_stop || return 1
+	omlx_backup="$omlx_work/oMLX-$omlx_installed.app"
+	printf 'Before moves: app=%s stage=%s backup=%s (backup previously absent)\n' \
+		"$omlx_app" "$stage" "$omlx_backup" >> "$omlx_work/actions.log"
+	omlx_tool /usr/bin/stat -f '%N mode=%Sp uid=%u gid=%g inode=%i' "$omlx_app" "$stage" >> "$omlx_work/actions.log" || return 1
+	omlx_tool /bin/mv "$omlx_app" "$omlx_backup" || return 1
+	omlx_tool /bin/mv "$stage" "$omlx_app" || return 1
+	omlx_tool /usr/bin/open "$omlx_app" || { omlx_error "Installed; relaunch failed. Rollback copy: $omlx_backup"; return 1; }
+	omlx_error "Installed oMLX $omlx_release. Rollback copy: $omlx_backup"
+)
+
+omlx_main() {
+	local check=0 platform macos asset tag row
+	local omlx_app omlx_metadata omlx_release omlx_installed omlx_url omlx_digest
+	case ${1-} in
+		-h|--help)
+			cat <<'EOF'
+Usage: omlx-update [--check]
+
+Install the latest official stable oMLX release using diskutil, retaining the
+previous app and private recovery logs. No sudo, signature bypass, or model edits.
+The app/server will stop and restart only when an update is ready to install.
+Requires Apple Silicon, macOS 27, curl, and jq. Installs /Applications/oMLX.app.
+
+  --check       Report availability without downloading, mounting, or stopping.
+  --help        Show this help.
+  --about       Describe the command.
+
+This temporary workaround expires on 2026-12-30 (UTC). After that date it warns
+and exits 2 before doing work unless OVERRIDE_OMLX_BYPASS is set (even empty).
+Example: OVERRIDE_OMLX_BYPASS=1 omlx-update
+Review the upstream mount fix before overriding. Artifacts are retained under
+~/Library/Caches/omlx-update.*; a failed run never silently deletes them.
+EOF
+			return 0 ;;
+		-a|--about) printf 'Update signed oMLX releases through diskutil while the in-app updater is broken.\n'; return 0 ;;
+		--check) check=1 ;;
+		'') ;;
+		*) omlx_error "Unknown argument: $1"; return 1 ;;
+	esac
+	(( $# <= 1 )) || { omlx_error 'Expected at most one option.'; return 1; }
+	omlx_expiration || return $?
+	omlx_app=$(omlx_app_path) || return 1
+	platform=$(omlx_tool uname -sm) || return 1
+	[[ $platform == 'Darwin arm64' ]] || { omlx_error 'Requires an Apple Silicon Mac.'; return 1; }
+	macos=$(omlx_tool /usr/bin/sw_vers -productVersion) || return 1
+	case $macos in
+		27.*) asset=macos26-27 ;;
+		*) omlx_error "No qualified release asset for macOS $macos."; return 1 ;;
+	esac
+	[[ -d $omlx_app && ! -L $omlx_app ]] || { omlx_error "Expected an installed app at $omlx_app."; return 1; }
+	omlx_installed=$(omlx_tool /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$omlx_app/Contents/Info.plist") || return 1
+	omlx_version "$omlx_installed" || { omlx_error 'Unrecognized installed version.'; return 1; }
+	omlx_metadata=$(omlx_tool curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+		--connect-timeout 15 --max-time 60 https://api.github.com/repos/jundot/omlx/releases/latest) || return 1
+	tag=$(printf '%s' "$omlx_metadata" | omlx_tool jq -er 'select(.draft == false and .prerelease == false) | .tag_name') || return 1
+	omlx_release=${tag#v}
+	omlx_version "$omlx_release" || { omlx_error 'Unrecognized release version.'; return 1; }
+	if ! omlx_newer "$omlx_release" "$omlx_installed"; then
+		printf 'oMLX %s is already current (latest stable: %s).\n' "$omlx_installed" "$omlx_release"
+		return 0
+	fi
+	# $name below is a jq variable supplied through --arg.
+	# shellcheck disable=SC2016
+	row=$(printf '%s' "$omlx_metadata" | omlx_tool jq -er --arg name "oMLX-$omlx_release-$asset.dmg" \
+		'[.assets[] | select(.name == $name)] | select(length == 1) | .[0] | [.browser_download_url, .digest] | @tsv') || return 1
+	IFS=$'\t' read -r omlx_url omlx_digest <<< "$row"
+	[[ $omlx_url == "https://github.com/jundot/omlx/releases/download/v$omlx_release/oMLX-$omlx_release-$asset.dmg" &&
+		$omlx_digest =~ ^sha256:[0-9a-f]{64}$ ]] || { omlx_error 'Untrusted release URL or missing SHA-256 digest.'; return 1; }
+	omlx_digest=${omlx_digest#sha256:}
+	printf 'oMLX update available: %s -> %s\n' "$omlx_installed" "$omlx_release"
+	(( check )) && return 0
+	[[ -w ${omlx_app%/*} && -w $omlx_app ]] || { omlx_error 'Application directory is not writable.'; return 1; }
+	omlx_install
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	omlx_main "$@"
+fi
