@@ -68,5 +68,39 @@ run '{"session_id":"p2","hook_event_name":"PostToolUse","cwd":"/work/plan"}'
 check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" = "PLAN CONTEXT"
 check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = PostToolUse
 
+# A helper may return without reading stdin. Hold the producer until the
+# helper explicitly closes its read end, so the old printf pipeline reliably
+# hits EPIPE rather than depending on scheduling. The FIFO is opened here in
+# both directions: the fixed here-string path needs no producer and never waits.
+mkfifo "$T/closed-ready"
+exec 8<>"$T/closed-ready"
+export CLOSED_READY="$T/closed-ready" CLOSED_MARKER="$T/closed-marker"
+for helper in "$H/bin/time-awareness-hook" "$H/.codex/hooks/git-status-awareness.sh" "$H/dotfiles/bin/plan-open-items-hook"; do
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+exec 0<&-
+printf '%s\n' "${0##*/}" >>"$CLOSED_MARKER"
+printf 'closed\n' >"$CLOSED_READY"
+SH
+} >"$helper"
+done
+# shellcheck disable=SC2329 # Exported into the hook and helper subprocesses.
+printf() {
+	if [[ ${1-} == '%s\n' && ${2-} == *'"session_id":"closed"'* ]]; then
+		local ready
+		IFS= read -r ready <"$CLOSED_READY"
+		[[ "$ready" == closed ]] || return 1
+	fi
+	# shellcheck disable=SC2059 # Delegate printf's original format and arguments.
+	builtin printf "$@"
+}
+export -f printf
+# Ignored SIGPIPE makes Bash report EPIPE, matching the original Nix failure.
+out=$(trap '' PIPE; run '{"session_id":"closed","hook_event_name":"UserPromptSubmit"}'; builtin printf '%s' "$rc" >"$T/closed-status"; builtin printf '%s' "$out")
+check test "$(cat "$T/closed-status")" = 0
+check test "$(wc -l <"$CLOSED_MARKER" | tr -d ' ')" = 3
+check test -z "$out"
+unset -f printf
+exec 8>&-
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

@@ -48,14 +48,17 @@ cwd="$(
 git_normalized="$(jq -cn --arg session "$session" --arg ev "$event" --arg cwd "$cwd" \
 	'{session_id:$session, hook_event_name:$ev, cwd:$cwd}')"
 
+# A helper can close stdin without reading it. Here-strings supply the bytes
+# before execution, avoiding a producer pipe that can emit EPIPE diagnostics
+# when SIGPIPE is ignored (including under the Nix test runner).
 time_out="$(
-	printf '%s\n' "$normalized" | env \
+	env \
 	TIMESTAMP_HOOK_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-time-awareness" \
-	"$HOME/bin/time-awareness-hook" 2>/dev/null || true
+	"$HOME/bin/time-awareness-hook" <<<"$normalized" 2>/dev/null || true
 )"
 
 git_out="$(
-	printf '%s\n' "$git_normalized" | "$HOME/.codex/hooks/git-status-awareness.sh" 2>/dev/null || true
+	"$HOME/.codex/hooks/git-status-awareness.sh" <<<"$git_normalized" 2>/dev/null || true
 )"
 
 # The hourly PLAN.md open-item reminder (dotfiles bin/plan-open-items-hook);
@@ -63,7 +66,7 @@ git_out="$(
 plan_out=""
 if [ -x "$HOME/dotfiles/bin/plan-open-items-hook" ]; then
 	plan_out="$(
-		printf '%s\n' "$git_normalized" | "$HOME/dotfiles/bin/plan-open-items-hook" 2>/dev/null || true
+		"$HOME/dotfiles/bin/plan-open-items-hook" <<<"$git_normalized" 2>/dev/null || true
 	)"
 fi
 
