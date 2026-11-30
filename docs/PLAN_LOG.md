@@ -392,3 +392,4 @@ Three items the orchestrator's PLAN held for dotfiles were handed over on 2026-1
 
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Make VISUAL wait too (owner approved recommendation 6): VISUAL is choose_editor --wait outside SSH and unset over SSH, so crontab -e, sudoedit and Bash's Ctrl-X Ctrl-E read the file after Zed closes it (done 2026-11-28 09:23 EST; commit 58eceeb).
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Write the general-improvement recommendations the owner asked for: docs/dotfiles-recommendations.md, 15 entries with intent, better method and gain (done 2026-11-28 02:05 EST; commit ef86777).
+- [x] [Dotfiles cleanup (owner request 2026-11-28)] Detect assistant shells by the parent process name alone, codex included: matching "claude" in $0 and $_ (paths) skipped the prompt hooks whenever a home or temporary directory path contained the word (owner request; done 2026-11-28 09:34 EST; commit 2902192).

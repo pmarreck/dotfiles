@@ -50,6 +50,11 @@ second run reports that the hooks are current and changes nothing.
 
 Codex asks you to trust hook entries it has not seen before; expect that prompt
 the first time Codex starts on a machine after the installer added entries.
+Registration alone does not establish execution: headless sessions can skip
+untrusted entries and still return a successful answer. Review the exact
+requested commands through Codex's native hook review, then verify their
+injected context in a real session transcript. Preserve explicitly disabled
+entries and unrelated trust decisions.
 
 ## Adding or changing a hook
 
