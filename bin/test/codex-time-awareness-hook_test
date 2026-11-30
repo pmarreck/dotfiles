@@ -4,7 +4,7 @@
 # context into one hook answer. Missing or silent helpers produce no output.
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-hook="$root/bin/codex-time-awareness-hook"
+hook="${CODEX_TIME_AWARENESS_HOOK:-$root/bin/codex-time-awareness-hook}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/codex-time-awareness-test.XXXXXX") || exit 1
 trap 'command rm -rf -- "$T"' EXIT
 tests=0 failures=0
@@ -40,10 +40,33 @@ check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" = $'TIME
 check grep -qF '{"session_id":"t9","hook_event_name":"PostToolUse"}|'"$T/state/codex-time-awareness" "$H/time.log"
 check grep -qF '{"session_id":"t9","hook_event_name":"PostToolUse","cwd":"/work/project"}' "$H/git.log"
 
+check test "$(jq -r 'has("systemMessage")' <<<"$out")" = false
+
 # Defaults when Codex sends neither a session nor an event.
 run '{}'
 check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = UserPromptSubmit
 check grep -qF '{"session_id":"default","hook_event_name":"UserPromptSubmit"}' "$H/time.log"
+
+# The PLAN open-item reminder joins the merged context, and its user notice
+# passes through as systemMessage.
+mkdir -p "$H/dotfiles/bin"
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+p=$(cat); printf '%s\n' "$p" >>"$HOME/plan.log"
+jq -cn '{hookSpecificOutput:{hookEventName:"x",additionalContext:"PLAN CONTEXT"},systemMessage:"PLAN NOTICE"}'
+SH
+} >"$H/dotfiles/bin/plan-open-items-hook"
+chmod +x "$H/dotfiles/bin/plan-open-items-hook"
+run '{"session_id":"p1","hook_event_name":"UserPromptSubmit","cwd":"/work/plan"}'
+check test "$rc" -eq 0
+check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" = $'TIME CONTEXT\nGIT CONTEXT\nPLAN CONTEXT'
+check test "$(jq -r '.systemMessage' <<<"$out")" = "PLAN NOTICE"
+check grep -qF '{"session_id":"p1","hook_event_name":"UserPromptSubmit","cwd":"/work/plan"}' "$H/plan.log"
+# Only the plan reminder has something to say: it alone is the answer.
+printf '#!%s\ncat >/dev/null\n' "$bash_path" >"$H/bin/time-awareness-hook"
+printf '#!%s\ncat >/dev/null\n' "$bash_path" >"$H/.codex/hooks/git-status-awareness.sh"
+run '{"session_id":"p2","hook_event_name":"PostToolUse","cwd":"/work/plan"}'
+check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" = "PLAN CONTEXT"
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = PostToolUse
 
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

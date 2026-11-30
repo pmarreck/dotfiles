@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# plan-open-items-hook: an agent hook that reminds the agent, and the user, when
+# the PLAN.md it works under has many open items, suggesting closing or retiring
+# some before adding more. It never blocks and never fails a prompt or command.
+#
+# Claude Code runs it on SessionStart, UserPromptSubmit and PostToolUse; Codex
+# gets the same reminder merged into codex-time-awareness-hook's answer.
+#
+# Which plan:
+#   - in a git repository, PLAN.md at the repository root (none there: silence);
+#   - elsewhere, the nearest PLAN.md walking up from the cwd, stopping at $HOME
+#     (so a non-repository workspace such as ~/Code is covered).
+# When: open items (plan-lint --stats "open": top-level open checkboxes, nested
+# steps excluded) above MAX_OPEN_PLAN_REMINDER_LIMIT (default 20), at most once
+# an hour per agent session and plan.
+#
+# MAX_OPEN_PLAN_REMINDER_LIMIT is read from the agent's process environment,
+# usually set by a project's direnv .envrc. Hooks see the environment the agent
+# was launched with, so a changed .envrc takes effect when the agent is next
+# relaunched from that project. An invalid value falls back to 20 and is logged.
+#
+# Counting is plan-lint's (planning-work skill), so "open" has one definition.
+# A missing jq or plan-lint, a failing count, or an unreadable plan is silent
+# toward the agent and logged to $state/hook.log, where
+# state=${XDG_STATE_HOME:-$HOME/.local/state}/plan-open-items.
+#
+# Test seams: PLAN_OPEN_ITEMS_NOW (epoch seconds), PLAN_LINT (plan-lint path).
+set -u
+
+state="${XDG_STATE_HOME:-$HOME/.local/state}/plan-open-items"
+interval=3600
+default_limit=20
+
+log() {
+	mkdir -p "$state" 2>/dev/null &&
+		printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >>"$state/hook.log" 2>/dev/null
+	return 0
+}
+
+input=$(cat 2>/dev/null || true)
+if ! command -v jq >/dev/null 2>&1; then
+	log "jq not found; no reminder"
+	exit 0
+fi
+field() { jq -r "$1" <<<"$input" 2>/dev/null; }
+event=$(field '.hook_event_name // .hookEventName // .event // "UserPromptSubmit"')
+session=$(field '.session_id // .sessionId // .thread_id // .threadId // .conversation_id // "default"')
+cwd=$(field '.cwd // .current_working_directory // .workspace_dir // .workspaceRoot // empty')
+[ -n "$event" ] || event=UserPromptSubmit
+[ -n "$session" ] || session=default
+[ -n "$cwd" ] || cwd=$PWD
+
+# The plan: the repository root's PLAN.md, or the nearest one up to $HOME.
+plan=
+if root=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ]; then
+	[ -f "$root/PLAN.md" ] && plan="$root/PLAN.md"
+else
+	dir=$(cd "$cwd" 2>/dev/null && pwd -P) || dir=
+	home=$(cd "$HOME" 2>/dev/null && pwd -P) || home=$HOME
+	while [ -n "$dir" ]; do
+		if [ -f "$dir/PLAN.md" ]; then plan="$dir/PLAN.md"; break; fi
+		if [ "$dir" = "$home" ] || [ "$dir" = / ]; then break; fi
+		dir=${dir%/*}
+		[ -n "$dir" ] || dir=/
+	done
+fi
+[ -n "$plan" ] || exit 0
+
+# Debounce: at most once an hour per session and plan.
+now=${PLAN_OPEN_ITEMS_NOW:-$(date +%s)}
+key=$(printf '%s|%s' "$session" "$plan" | cksum | cut -d' ' -f1)
+stamp="$state/fired/$key"
+if [ -f "$stamp" ]; then
+	last=$(cat "$stamp" 2>/dev/null)
+	if [[ $last =~ ^[0-9]+$ ]] && (( now - last < interval )); then exit 0; fi
+fi
+
+limit=$default_limit
+raw=${MAX_OPEN_PLAN_REMINDER_LIMIT:-}
+if [ -n "$raw" ]; then
+	if [[ $raw =~ ^[0-9]{1,9}$ ]]; then
+		limit=$((10#$raw))
+	else
+		log "invalid MAX_OPEN_PLAN_REMINDER_LIMIT='$raw'; using $default_limit"
+	fi
+fi
+
+if [ ! -r "$plan" ]; then
+	log "cannot read $plan; no reminder"
+	exit 0
+fi
+
+# Counts, cached per plan until its size or modification time changes.
+plan_lint=${PLAN_LINT:-}
+if [ -z "$plan_lint" ]; then
+	for candidate in "$HOME/Code/llm_skills/planning-work/scripts/plan-lint" \
+		"$HOME/.claude/skills/planning-work/scripts/plan-lint"; do
+		if [ -x "$candidate" ]; then plan_lint=$candidate; break; fi
+	done
+fi
+cache="$state/stats/$(printf '%s' "$plan" | cksum | cut -d' ' -f1)"
+size=$(wc -c <"$plan" 2>/dev/null | tr -d ' ')
+stats=
+if [ -f "$cache" ] && [ "$cache" -nt "$plan" ]; then
+	IFS=$'\t' read -r cached_size cached_stats <"$cache" 2>/dev/null
+	[ "${cached_size:-}" = "$size" ] && stats=${cached_stats:-}
+fi
+if [ -z "$stats" ]; then
+	if [ -z "$plan_lint" ]; then
+		log "plan-lint not found (planning-work skill); no reminder for $plan"
+		exit 0
+	fi
+	if ! stats=$("$plan_lint" --stats "$plan" 2>&1); then
+		log "plan-lint --stats failed for $plan: $(printf '%s' "$stats" | head -c 300)"
+		exit 0
+	fi
+	if ! jq -e '(.open | type) == "number"' >/dev/null 2>&1 <<<"$stats"; then
+		log "plan-lint --stats gave no open count for $plan: $(printf '%s' "$stats" | head -c 300)"
+		exit 0
+	fi
+	mkdir -p "$state/stats" 2>/dev/null && printf '%s\t%s\n' "$size" "$stats" >"$cache" 2>/dev/null
+fi
+
+open=$(jq -r '.open' <<<"$stats" 2>/dev/null)
+retirable=$(jq -r '.done_retirable // 0' <<<"$stats" 2>/dev/null)
+[[ $open =~ ^[0-9]+$ ]] || exit 0
+[[ $retirable =~ ^[0-9]+$ ]] || retirable=0
+(( open > limit )) || exit 0
+
+context="PLAN.md ($plan) has $open open items (reminder above $limit). Close or retire some before adding more, and tell the user the count."
+if (( retirable > 10 )); then
+	context="$context It also holds $retirable completed items that plan-retire can move to docs/PLAN_LOG.md."
+fi
+context="$context (This reminder repeats at most hourly.)"
+notice="📋 PLAN.md ($plan) has $open open items (reminder above $limit); consider closing some before adding more."
+
+mkdir -p "$state/fired" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null
+jq -cn --arg event "$event" --arg context "$context" --arg notice "$notice" \
+	'{hookSpecificOutput: {hookEventName: $event, additionalContext: $context}, systemMessage: $notice}'
+exit 0

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Tests for plan-open-items-hook: a reminder, at most hourly per session and plan,
+# when PLAN.md has more open items than MAX_OPEN_PLAN_REMINDER_LIMIT (default 20).
+# A plan-lint stand-in reports counts the way plan-lint --stats defines them
+# (top-level open items; nested steps separately); the host test
+# plan-open-items-hook_plan_lint_test runs the real plan-lint.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="${PLAN_OPEN_ITEMS_HOOK:-$root/bin/plan-open-items-hook}"
+T=$(mktemp -d "${TMPDIR:-/tmp}/plan-open-items-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+bash_path=$(command -v bash)
+
+H="$T/home"
+mkdir -p "$H" "$T/bin"
+# plan-lint --stats stand-in: open = top-level "- [ ]", open_nested = indented ones,
+# done_retirable = top-level "- [x]".
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+[ "$1" = --stats ] || exit 2
+printf '%s\n' "${2}" >>"$HOME/plan-lint.calls"
+o=$(grep -c '^- \[ \]' "$2"); n=$(grep -c '^[[:space:]][[:space:]]*- \[ \]' "$2"); d=$(grep -c '^- \[x\]' "$2")
+printf '{"open":%d,"open_nested":%d,"done_retirable":%d,"bytes":1}\n' "$o" "$n" "$d"
+SH
+} >"$T/bin/plan-lint"
+chmod +x "$T/bin/plan-lint"
+
+# make_plan FILE OPEN [NESTED] [DONE]
+make_plan() {
+	local file="$1" open="$2" nested="${3:-0}" done_items="${4:-0}" i
+	mkdir -p "$(dirname "$file")"
+	{
+		printf '# PLAN\n\n## Work\n\n'
+		for ((i = 1; i <= open; i++)); do printf -- '- [ ] item %d\n' "$i"; done
+		for ((i = 1; i <= nested; i++)); do printf -- '\t- [ ] step %d\n' "$i"; done
+		for ((i = 1; i <= done_items; i++)); do printf -- '- [x] done %d (done 2026-11-01 10:00 EST)\n' "$i"; done
+	} >"$file"
+}
+
+NOW=1000000
+# run SESSION CWD [EVENT]: one hook event; sets out and rc.
+run() {
+	local json
+	json=$(jq -cn --arg s "$1" --arg cwd "$2" --arg ev "${3:-UserPromptSubmit}" \
+		'{session_id: $s, cwd: $cwd, hook_event_name: $ev}')
+	# env takes -u only before the first assignment, so LIMIT_ENV comes first.
+	out=$(printf '%s' "$json" | env ${LIMIT_ENV[@]+"${LIMIT_ENV[@]}"} HOME="$H" XDG_STATE_HOME="$T/state" \
+		PLAN_LINT="$T/bin/plan-lint" PLAN_OPEN_ITEMS_NOW="$NOW" "$hook" 2>&1)
+	rc=$?
+}
+LIMIT_ENV=(-u MAX_OPEN_PLAN_REMINDER_LIMIT)
+fired() { [[ $rc -eq 0 && $(jq -r '.hookSpecificOutput.additionalContext // empty' <<<"$out" 2>/dev/null) == *"$1"* ]]; }
+silent() { [[ $rc -eq 0 && -z $out ]]; }
+
+# --- Threshold: 20 open items are fine, 21 fire ---
+P="$H/proj20"; git init -q "$P"; make_plan "$P/PLAN.md" 20
+run s1 "$P"; check silent
+P="$H/proj21"; git init -q "$P"; make_plan "$P/PLAN.md" 21
+run s1 "$P"; check fired "has 21 open items (reminder above 20)"
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = UserPromptSubmit
+check test "$(jq -r '.systemMessage' <<<"$out")" = "📋 PLAN.md ($P/PLAN.md) has 21 open items (reminder above 20); consider closing some before adding more."
+
+# --- Debounce: once an hour per session and plan ---
+NOW=$((1000000 + 600)); run s1 "$P" PostToolUse; check silent
+NOW=$((1000000 + 3599)); run s1 "$P"; check silent
+NOW=$((1000000 + 3600)); run s1 "$P" PostToolUse; check fired "has 21 open items"
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = PostToolUse
+NOW=$((1000000 + 3700)); run s2 "$P" SessionStart; check fired "has 21 open items"
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = SessionStart
+NOW=1000000
+
+# --- Nested steps are not counted ---
+P="$H/nested"; git init -q "$P"; make_plan "$P/PLAN.md" 20 5
+run s1 "$P"; check silent
+
+# --- Which plan ---
+# In a repository, the root's PLAN.md, also from a subdirectory.
+P="$H/repo"; git init -q "$P"; make_plan "$P/PLAN.md" 25; mkdir -p "$P/src/deep"
+run s1 "$P/src/deep"; check fired "PLAN.md ($P/PLAN.md) has 25 open items"
+# A repository without PLAN.md stays silent, even under a workspace that has one.
+make_plan "$H/space/PLAN.md" 30; git init -q "$H/space/inner"
+run s1 "$H/space/inner"; check silent
+# Outside a repository, the nearest PLAN.md walking up from the cwd.
+mkdir -p "$H/space/notes/deeper"
+run s3 "$H/space/notes/deeper"; check fired "PLAN.md ($H/space/PLAN.md) has 30 open items"
+# The walk stops at HOME: a plan above it is never used.
+make_plan "$T/PLAN.md" 40; mkdir -p "$H/plain"
+run s1 "$H/plain"; check silent
+# No plan anywhere: silent.
+run s1 "$H"; check silent
+
+# --- Limit from MAX_OPEN_PLAN_REMINDER_LIMIT ---
+P="$H/big"; git init -q "$P"; make_plan "$P/PLAN.md" 524 0 732
+LIMIT_ENV=(MAX_OPEN_PLAN_REMINDER_LIMIT=600)
+run l1 "$P"; check silent
+LIMIT_ENV=(-u MAX_OPEN_PLAN_REMINDER_LIMIT)
+run l2 "$P"; check fired "has 524 open items (reminder above 20)"
+check fired "It also holds 732 completed items that plan-retire can move"
+LIMIT_ENV=(MAX_OPEN_PLAN_REMINDER_LIMIT=lots)
+run l3 "$H/proj21"; check fired "has 21 open items (reminder above 20)"
+check grep -qF "invalid MAX_OPEN_PLAN_REMINDER_LIMIT='lots'; using 20" "$T/state/plan-open-items/hook.log"
+LIMIT_ENV=(MAX_OPEN_PLAN_REMINDER_LIMIT=)
+run l4 "$H/proj21"; check fired "(reminder above 20)"
+LIMIT_ENV=(MAX_OPEN_PLAN_REMINDER_LIMIT=21)
+run l5 "$H/proj21"; check silent
+LIMIT_ENV=(-u MAX_OPEN_PLAN_REMINDER_LIMIT)
+# Few completed items: no plan-retire suggestion.
+P="$H/fewdone"; git init -q "$P"; make_plan "$P/PLAN.md" 22 0 10
+run s1 "$P"; check fired "has 22 open items"
+check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out" | grep -c plan-retire)" -eq 0
+
+# --- Counts are cached until the plan changes ---
+P="$H/grow"; git init -q "$P"; make_plan "$P/PLAN.md" 20
+# An old timestamp keeps the cache strictly newer even where file times are whole
+# seconds (bash 3.2 compares them that way, so a same-second cache reads as stale).
+touch -t 202001010000 "$P/PLAN.md"
+: >"$H/plan-lint.calls"
+run g1 "$P"; check silent
+run g1 "$P"; check silent
+check test "$(grep -c "$P/PLAN.md" "$H/plan-lint.calls")" -eq 1
+printf -- '- [ ] one more\n' >>"$P/PLAN.md"
+run g1 "$P"; check fired "has 21 open items"
+
+# --- Failures are silent toward the agent and logged ---
+P="$H/proj21"
+# No plan-lint anywhere (and no cached counts in this state directory).
+out=$(printf '%s' "{\"session_id\":\"f1\",\"cwd\":\"$P\"}" | env -u PLAN_LINT HOME="$H" XDG_STATE_HOME="$T/state3" \
+	PLAN_OPEN_ITEMS_NOW="$NOW" "$hook" 2>&1)
+rc=$?
+check silent
+check grep -qF "plan-lint not found (planning-work skill); no reminder for $P/PLAN.md" "$T/state3/plan-open-items/hook.log"
+printf '#!%s\necho boom >&2; exit 3\n' "$bash_path" >"$T/bin/broken"; chmod +x "$T/bin/broken"
+out=$(printf '%s' "{\"session_id\":\"f2\",\"cwd\":\"$P\"}" | env HOME="$H" XDG_STATE_HOME="$T/state2" \
+	PLAN_LINT="$T/bin/broken" PLAN_OPEN_ITEMS_NOW="$NOW" "$hook" 2>&1)
+rc=$?
+check silent
+check grep -qF "plan-lint --stats failed for $P/PLAN.md: boom" "$T/state2/plan-open-items/hook.log"
+P="$H/locked"; git init -q "$P"; make_plan "$P/PLAN.md" 30; chmod 000 "$P/PLAN.md"
+if [ ! -r "$P/PLAN.md" ]; then
+	run f3 "$P"; check silent
+	check grep -qF "cannot read $P/PLAN.md" "$T/state/plan-open-items/hook.log"
+fi
+chmod 644 "$P/PLAN.md"
+out=$(printf 'not json' | env HOME="$H" XDG_STATE_HOME="$T/state" PLAN_LINT="$T/bin/plan-lint" "$hook" 2>&1)
+rc=$?
+check test "$rc" -eq 0
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

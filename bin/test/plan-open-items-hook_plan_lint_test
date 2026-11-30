@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run plan-open-items-hook with the real plan-lint from the sibling llm_skills
+# checkout (planning-work skill), so the hook and plan-lint --stats agree on what
+# an open item is: top-level open checkboxes count, nested steps do not. Fails
+# when plan-lint is missing or predates --stats; the fix is to update llm_skills.
+# Needs the sibling checkout, so it is not hermetic.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="$root/bin/plan-open-items-hook"
+plan_lint="${PLAN_LINT:-$HOME/Code/llm_skills/planning-work/scripts/plan-lint}"
+if [[ ! -x $plan_lint ]]; then
+	printf 'FAIL: plan-lint not found at %s (update or clone llm_skills)\n' "$plan_lint" >&2
+	exit 1
+fi
+T=$(mktemp -d "${TMPDIR:-/tmp}/plan-open-items-plan-lint-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+probe="$T/probe.md"
+printf '# PLAN\n\n## Work\n\n- [ ] one\n' >"$probe"
+if ! "$plan_lint" --stats "$probe" >/dev/null 2>&1; then
+	printf 'FAIL: %s does not support --stats (update llm_skills to 49d450a or later)\n' "$plan_lint" >&2
+	exit 1
+fi
+
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+make_plan() { # FILE OPEN NESTED
+	local i
+	mkdir -p "$(dirname "$1")"
+	{
+		printf '# PLAN\n\n## Work\n\n'
+		for ((i = 1; i <= $2; i++)); do printf -- '- [ ] item %d\n' "$i"; done
+		for ((i = 1; i <= $3; i++)); do printf -- '\t- [ ] step %d\n' "$i"; done
+	} >"$1"
+}
+run() { # SESSION CWD
+	out=$(jq -cn --arg s "$1" --arg cwd "$2" '{session_id: $s, cwd: $cwd, hook_event_name: "UserPromptSubmit"}' |
+		env -u MAX_OPEN_PLAN_REMINDER_LIMIT HOME="$T/home" XDG_STATE_HOME="$T/state" PLAN_LINT="$plan_lint" "$hook" 2>&1)
+}
+
+make_plan "$T/home/a/PLAN.md" 20 6
+run s "$T/home/a"
+check test -z "$out"
+make_plan "$T/home/b/PLAN.md" 21 3
+run s "$T/home/b"
+check grep -qF "has 21 open items (reminder above 20)" <<<"$out"
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

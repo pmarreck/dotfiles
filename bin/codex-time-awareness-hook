@@ -58,26 +58,40 @@ git_out="$(
 	printf '%s\n' "$git_normalized" | "$HOME/.codex/hooks/git-status-awareness.sh" 2>/dev/null || true
 )"
 
+# The hourly PLAN.md open-item reminder (dotfiles bin/plan-open-items-hook);
+# its systemMessage is passed through so the user sees it too.
+plan_out=""
+if [ -x "$HOME/dotfiles/bin/plan-open-items-hook" ]; then
+	plan_out="$(
+		printf '%s\n' "$git_normalized" | "$HOME/dotfiles/bin/plan-open-items-hook" 2>/dev/null || true
+	)"
+fi
+
 time_ctx="$(
 	printf '%s' "$time_out" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
 )"
 git_ctx="$(
 	printf '%s' "$git_out" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
 )"
+plan_ctx="$(
+	printf '%s' "$plan_out" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null
+)"
+plan_notice="$(
+	printf '%s' "$plan_out" | jq -r '.systemMessage // empty' 2>/dev/null
+)"
 
 combined=""
-if [ -n "$time_ctx" ]; then
-	combined="$time_ctx"
-fi
-if [ -n "$git_ctx" ]; then
+for ctx in "$time_ctx" "$git_ctx" "$plan_ctx"; do
+	[ -n "$ctx" ] || continue
 	if [ -n "$combined" ]; then
-		combined="$combined"$'\n'"$git_ctx"
+		combined="$combined"$'\n'"$ctx"
 	else
-		combined="$git_ctx"
+		combined="$ctx"
 	fi
-fi
+done
 
 [ -n "$combined" ] || exit 0
 
-jq -cn --arg event "$event" --arg msg "$combined" \
-	'{hookSpecificOutput:{hookEventName:$event,additionalContext:$msg}}'
+jq -cn --arg event "$event" --arg msg "$combined" --arg notice "$plan_notice" \
+	'{hookSpecificOutput:{hookEventName:$event,additionalContext:$msg}}
+	 + (if $notice == "" then {} else {systemMessage:$notice} end)'
