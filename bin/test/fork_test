@@ -55,8 +55,11 @@ fork_fixture_exit() {
 alias fork_fixture_first='fork_fixture_exit 2'
 alias fork_fixture_second='fork_fixture_exit 3'
 EOF
-check_status 254 fork_fixture_first fork_fixture_second
+check_status 5 fork_fixture_first fork_fixture_second
 check_status 5 --shell fork_fixture_first fork_fixture_second
+check_status 254 --noshell fork_fixture_first fork_fixture_second
+check_status 5 --noshell --shell fork_fixture_first fork_fixture_second
+check_status 254 --shell --noshell fork_fixture_first fork_fixture_second
 
 check_status 12 'exit 7;' "$(cat <<'EOF'
 printf '%s\n' 'héllo; "world"' > result
@@ -64,7 +67,9 @@ exit 5
 EOF
 )"
 [[ $(cat result) == 'héllo; "world"' ]] || fail "command quoting or working directory changed"
-check_status 143 'builtin kill -TERM "$$"'
+# Interactive Bash ignores TERM by default. Exercise an actual TERM death in
+# the explicitly non-interactive mode; KILL below covers the default mode.
+check_status 143 --noshell 'builtin kill -TERM "$$"'
 check_status 137 'builtin kill -KILL "$$"'
 check_status 255 'exit 200' 'exit 56'
 [[ $(cat "$scratch/stderr") == *256* ]] || fail "overflow diagnostic lost the exact sum"
