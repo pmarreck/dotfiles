@@ -373,3 +373,7 @@ Completed PLAN.md items retired by plan-retire, oldest retirement first.
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Delete every LM Studio and Homebrew remnant from the startup files, commented-out ones included, plus install hints in scripts and two Homebrew helper scripts (done 2026-11-28 02:05 EST; commit ef86777).
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Sanity-check .envconfig: NODE_PATH removed, truthy sourced only when missing, the duplicate LANG removed from .bashrc, certificate fallback order documented; macOS TMPDIR left for the owner as recommendation 9 (context: docs/plan_context/dotfiles-cleanup.md; done 2026-11-28 02:05 EST; commit ef86777).
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Preserve .pathconfig's lost rationale: docs/shell-startup-path.md, linked from path_plan.lua and .pathconfig, with a staged proposal to retire .pathconfig later; nothing removed (done 2026-11-28 02:05 EST; commit ef86777).
+
+## Retired 2026-11-30
+
+- [x] [Dotfiles cleanup (owner request 2026-11-28)] Make `edit` open Zed (zeditor or zed) with its file arguments wherever a GUI is reachable, else micro: choose_editor applies that policy, a new edit executable serves non-interactive callers, and git's core.editor is choose_editor --wait; VISUAL is unchanged, see recommendation 6 (done 2026-11-28 02:05 EST; commit 2f8fa3e).
