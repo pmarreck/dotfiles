@@ -2,6 +2,10 @@
 
 Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md`; background for migrated legacy items is in `docs/plan_context/legacy-open-work.md`.
 
+## Test reliability (five-alarm, 2026-11-30)
+
+- [x] Reproduce and fix interactive startup tests stopping before initialization: timeout retained the caller's controlling terminal and Bash sent SIGTTIN to the background test group; workers now enter a new session before timeout, with unchanged assertions and deadlines; the kernel-oracle regression fails before and passes after, the real startup pair passed three PTY rounds, and all 274 test files passed (the first incident lost its signal and exit status, so its exact signal cannot be confirmed retroactively; private evidence retained; done 2026-11-30 15:47 EST; commit e387006).
+
 ## NAS mount failure reporting (2026-10-26)
 
 
@@ -25,8 +29,11 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 - [x] Block agents' whole-Nix-store searches even where Claude Code bypasses bin/rg (its own find and grep functions, its Grep and Glob tools): block-nix-store-search-hook reads each Bash, Grep and Glob request and Codex shell command, with no agent override; installed and verified live on Thelio (owner request 2026-11-29; done 2026-11-29 22:32 EST; commit f40cd85).
 - [ ] Install shellcheck on the Mac and the WSL host; without it shellcheck-gate-hook does not lint there (it fails open with a notice). Owner approved 2026-11-29; both config changes are pushed and pulled (nix_machine_configs 4f2c806 for the WSL host, dotconfig bb75308 and 8fa315e for the Mac) and await the owner's nixos-rebuild switch and darwin-rebuild switch. Then verify the gate blocks SC2259 on both hosts.
 - [ ] Owner decision: rotate the cache credential in dotconfig's ignored nix/netrc. dotconfig's tests copied it world-readable into the local Nix store on 2026-11-29; both copies were deleted and logged privately, and dotconfig 8fa315e stops the copying.
-- [ ] Owner decision: update ~/Code/llm_skills on the Mac (1 untracked directory), the WSL host (clean) and the Framework (5 staged in-progress changes), 63 to 94 commits behind, and clone llmsend on the WSL host, then rerun install-agent-hooks so the skipped hooks register; plan-open-items-hook stays silent on those hosts until their plan-lint has --stats (llm_skills 49d450a).
+- [ ] Owner decision: clone llmsend on the WSL host, then rerun install-agent-hooks so its skipped hooks register; the previously approved llm_skills updates on all three remote hosts were completed with backups and plan-lint --stats is present.
 - [x] Remind agents and the user hourly when PLAN.md has more open items than MAX_OPEN_PLAN_REMINDER_LIMIT (default 20): plan-open-items-hook for Claude Code (SessionStart, UserPromptSubmit, PostToolUse) and Codex (through codex-time-awareness-hook), proven from real claude -p and codex exec transcripts with 20-item controls (owner request 2026-11-30; done 2026-11-30 13:40 EST; commit 3216039).
+- [x] Correct the PLAN reminder: turn events only, gentle wording that preserves recording new work and requires evidence for closure, no instruction to announce the count in scripted output, and an atomic hourly debounce across concurrent tools; eight simultaneous events previously emitted eight reminders, and a synchronized regression now proves one; live Claude and Codex 21-item sessions inject the new wording and reply exactly ok, with silent 20-item controls (done 2026-11-30 15:47 EST; commit 1a06011).
+- [ ] Push and verify CI for the corrected PLAN reminder, roll it out on the other three hosts preserving their work, and report registration and transcript evidence plus the named Antigravity gap to the orchestrator.
+- [ ] After successful agent commits, remind the agent to review PLAN.md and check off or update only evidence-backed completions, with done stamps and commit IDs; cover Claude and Codex on all hosts and prove injection from live commit transcripts (owner request 2026-11-30; isolated prototype compares Git reflog changes across matching native tool events).
 - [ ] Wire plan-open-items-hook into Antigravity: agy 1.5.19 reads ~/.gemini/config/hooks.json (named groups of PreInvocation, PostInvocation, PreTool, PostTool and Stop commands) and can inject context through a PreInvocation result's injectSteps; needs that step JSON format and an install-agent-hooks harness for the file's shape.
 
 
@@ -34,9 +41,7 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 
 - [x] Merge the dotfiles-cleanup branch into master, push, and fast-forward every host: all 256 test files passed on Linux, macOS and WSL, and fresh shells on the Framework, Mac and WSL host set VISUAL to choose_editor --wait locally and leave it unset over SSH (owner approved; done 2026-11-28 09:35 EST; pushed 00e24b7).
 - [ ] Delete .gitconfig.old-possibly-useful once the owner confirms, porting whatever they want kept.
-- [x] Make VISUAL wait too (owner approved recommendation 6): VISUAL is choose_editor --wait outside SSH and unset over SSH, so crontab -e, sudoedit and Bash's Ctrl-X Ctrl-E read the file after Zed closes it (done 2026-11-28 09:23 EST; commit 58eceeb).
 - [x] Detect assistant shells by the parent process name alone, codex included: matching "claude" in $0 and $_ (paths) skipped the prompt hooks whenever a home or temporary directory path contained the word (owner request; done 2026-11-28 09:34 EST; commit 2902192).
-- [x] Write the general-improvement recommendations the owner asked for: docs/dotfiles-recommendations.md, 15 entries with intent, better method and gain (done 2026-11-28 02:05 EST; commit ef86777).
 - [ ] Owner decision: which entries in docs/dotfiles-recommendations.md to adopt; 6 was adopted 2026-11-28, and no other entry is started until chosen.
 
 ## Current

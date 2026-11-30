@@ -377,3 +377,18 @@ Completed PLAN.md items retired by plan-retire, oldest retirement first.
 ## Retired 2026-11-30
 
 - [x] [Dotfiles cleanup (owner request 2026-11-28)] Make `edit` open Zed (zeditor or zed) with its file arguments wherever a GUI is reachable, else micro: choose_editor applies that policy, a new edit executable serves non-interactive callers, and git's core.editor is choose_editor --wait; VISUAL is unchanged, see recommendation 6 (done 2026-11-28 02:05 EST; commit 2f8fa3e).
+
+## Orchestrator backlog handoff, reviewed 2026-11-30
+
+Three items the orchestrator's PLAN held for dotfiles were handed over on 2026-11-30. Each was already done, so none was added to PLAN.md:
+
+- [x] [Orchestrator backlog handoff] Finish dotfiles rollout qualification for the staged-path dependency gate (2026-10-23): already done; bin/git-dependency-portability-gate runs from the global pre-commit dispatcher through bin/git-staged-gates, and its test passes 105 checks (verified 2026-11-30 14:45 EST).
+- [x] [Orchestrator backlog handoff] Finish the full-suite verification and commit the conflict-marker gate paths: already done; bin/git-conflict-marker-gate is committed (3a04e75 requires complete conflict blocks), runs through bin/git-staged-gates, and its test passes 72 checks (verified 2026-11-30 14:45 EST).
+- [x] [Orchestrator backlog handoff] Pre-push gate plus flake.nix and Mechatron targets (2026-07-25): already done; bin/git-push-evidence gates pushes on Nix and host evidence, flake.nix has a hermetic check, and .mechatron-prime/targets (663c177) has Mechatron Prime passing checks.x86_64-linux.test on pushed commits such as 879b856 (verified 2026-11-30 14:45 EST).
+
+- [x] [Cross-project routing] Forward the empty-trash logging, hard-link selection, original-path filtering, dry-run progress and structured-output suggestions to the command's owning project through a durable inbox note; no deletion was requested (done 2026-11-30 15:37 EST).
+
+## Retired 2026-11-30
+
+- [x] [Dotfiles cleanup (owner request 2026-11-28)] Make VISUAL wait too (owner approved recommendation 6): VISUAL is choose_editor --wait outside SSH and unset over SSH, so crontab -e, sudoedit and Bash's Ctrl-X Ctrl-E read the file after Zed closes it (done 2026-11-28 09:23 EST; commit 58eceeb).
+- [x] [Dotfiles cleanup (owner request 2026-11-28)] Write the general-improvement recommendations the owner asked for: docs/dotfiles-recommendations.md, 15 entries with intent, better method and gain (done 2026-11-28 02:05 EST; commit ef86777).
