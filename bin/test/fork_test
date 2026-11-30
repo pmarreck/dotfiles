@@ -28,6 +28,34 @@ trap cleanup EXIT
 mkdir -p -- "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$scratch/work space" "$scratch/bin" || exit 1
 cd -- "$scratch/work space" || exit 1
 
+# Observe completed tmux operations, rather than guessing how quickly a child
+# will publish a socket or how quickly the collector will remove a pane.
+export FORK_TEST_REAL_TMUX
+FORK_TEST_REAL_TMUX=$(type -P tmux) || exit 1
+printf '#!%s\n' "$BASH" > "$scratch/bin/tmux"
+cat >> "$scratch/bin/tmux" <<'EOF'
+socket='' target='' previous='' layout=0 closed=0
+for argument in "$@"; do
+	[[ $previous == -S ]] && socket=$argument
+	[[ $previous == -t ]] && target=$argument
+	[[ $argument == select-layout ]] && layout=1
+	[[ $argument == kill-pane ]] && closed=1
+	previous=$argument
+done
+"$FORK_TEST_REAL_TMUX" "$@"
+status=$?
+if (( status == 0 )); then
+	if (( layout )) && [[ -n ${FORK_TEST_LAYOUT_READY:-} ]]; then
+		printf '%s\n' "$socket" > "$FORK_TEST_LAYOUT_READY" || exit 1
+	fi
+	if (( closed )) && [[ $target == %0 && -n ${FORK_TEST_PANE_CLOSED:-} ]]; then
+		printf '%s\n' "$target" > "$FORK_TEST_PANE_CLOSED" || exit 1
+	fi
+fi
+exit "$status"
+EOF
+chmod u+x "$scratch/bin/tmux" || exit 1
+
 fail() {
 	printf 'fork_test: %s\n' "$*" >&2
 	exit 1
@@ -54,6 +82,9 @@ check_status 0 --stack=horizontally :
 check_status 5 'exit 2' 'exit 3'
 
 cat >"$HOME/.bashrc" <<'EOF'
+# System-wide interactive startup may rebuild PATH before this file runs.
+# Keep every pane on the fixture's monitors and observation adapter.
+PATH="$FORK_TEST_ROOT/bin:$PATH"
 fork_fixture_exit() {
 	[[ "$-" == *i* && "$PWD" == "$FORK_TEST_ROOT/work space" ]] || exit 90
 	exit "$1"
@@ -83,20 +114,18 @@ check_status 255 'exit 200' 'exit 56'
 # Hold both children open until an independent tmux client inspects their layout.
 # Completing the first child must close its pane while the second stays live.
 check_layout() {
-	local pattern="$1" title="$2" runner socket layout='' panes='' status=0 attempt
+	local pattern="$1" title="$2" runner socket layout panes status=0 closed
+	local ready_fifo="$scratch/layout-ready" closed_fifo="$scratch/pane-closed"
 	shift 2
-	: >"$scratch/socket"
-	timeout 8 "$@" </dev/null >"$scratch/stdout" 2>"$scratch/stderr" &
+	# Each read is event-driven. The existing outer eight-second bound only
+	# guards a broken child or missing operation; it does not decide readiness.
+	mkfifo "$ready_fifo" "$closed_fifo" || fail 'could not create event channels'
+	PATH="$scratch/bin:$PATH" FORK_TEST_LAYOUT_READY="$ready_fifo" FORK_TEST_PANE_CLOSED="$closed_fifo" \
+		timeout 8 "$@" </dev/null >"$scratch/stdout" 2>"$scratch/stderr" &
 	runner=$!
 
-	for ((attempt = 0; attempt < 200; attempt++)); do
-		if [[ -s "$scratch/socket" ]]; then
-			socket=$(<"$scratch/socket")
-			layout=$(tmux -S "$socket" list-panes -F '#{pane_left}:#{pane_top}:#{pane_width}:#{pane_height}' 2>/dev/null)
-			[[ "$layout" == *$'\n'* ]] && break
-		fi
-		sleep 0.01
-	done
+	socket=$(timeout 8 cat "$ready_fifo") || fail "layout completion event missing ($(cat "$scratch/stderr"))"
+	layout=$("$FORK_TEST_REAL_TMUX" -S "$socket" list-panes -F '#{pane_left}:#{pane_top}:#{pane_width}:#{pane_height}') || fail 'could not inspect completed layout'
 	[[ "$layout" =~ $pattern && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] ||
 		fail "unexpected layout ${layout:-none} ($(cat "$scratch/stderr"))"
 	if [[ -n "$title" ]]; then
@@ -107,31 +136,36 @@ check_layout() {
 	fi
 
 	tmux -S "$socket" wait-for -S release-first || fail "could not release the first pane"
-	for ((attempt = 0; attempt < 200; attempt++)); do
-		panes=$(tmux -S "$socket" list-panes -F '#{pane_index}:#{pane_dead}' 2>/dev/null)
-		[[ "$panes" == 0:0 ]] && break
-		sleep 0.01
-	done
+	closed=$(timeout 8 cat "$closed_fifo") || fail 'pane-close completion event missing'
+	[[ $closed == %0 ]] || fail 'wrong pane closed'
+	panes=$("$FORK_TEST_REAL_TMUX" -S "$socket" list-panes -F '#{pane_index}:#{pane_dead}') || fail 'could not inspect remaining pane'
 	[[ "$panes" == 0:0 ]] || fail "the first pane failed to close"
 	tmux -S "$socket" wait-for -S release-second || fail "could not release the second pane"
 	wait "$runner" || status=$?
 	[[ "$status" == 13 ]] || fail "expected the sum of both panes, got $status"
 	[[ ! -e "$socket" ]] || fail "the private tmux socket was left behind"
+	if ! unlink "$ready_fifo" || ! unlink "$closed_fifo"; then
+		fail 'could not retire event channels'
+	fi
 }
 
 # shellcheck disable=SC2016
-first='printf "%s\n" "${TMUX%%,*}" > "$FORK_TEST_ROOT/socket"; tmux wait-for release-first; exit 5'
+first='tmux wait-for release-first; exit 5'
 second='tmux wait-for release-second; exit 8'
 check_layout $'^0:0:([0-9]+):[0-9]+\n0:[1-9][0-9]*:([0-9]+):[0-9]+$' '' \
 	"$fork_command" "$first" "$second"
 
 # Use small stand-ins for the two monitors to exercise the actual supertop.
-printf '#!%s\n%s\n' "$BASH" "$first" >"$scratch/bin/htop"
-printf '#!%s\n%s\n' "$BASH" "$second" >"$scratch/bin/btop"
+# Expand FORK_TEST_ROOT when the fixture executes, not when it is generated.
+# shellcheck disable=SC2016
+printf '#!%s\n: > "$FORK_TEST_ROOT/htop-fixture-ran"\n%s\n' "$BASH" "$first" >"$scratch/bin/htop"
+# shellcheck disable=SC2016
+printf '#!%s\n: > "$FORK_TEST_ROOT/btop-fixture-ran"\n%s\n' "$BASH" "$second" >"$scratch/bin/btop"
 chmod u+x "$scratch/bin/htop" "$scratch/bin/btop" || fail "could not create monitor fixtures"
 ln -s "$fork_command" "$scratch/bin/fork" || fail "could not link fork into the fixture PATH"
 PATH="$scratch/bin:$PATH" check_layout $'^0:0:[0-9]+:([0-9]+)\n[1-9][0-9]*:0:[0-9]+:([0-9]+)$' top \
 	"${fork_command%/*}/supertop"
+[[ -f $scratch/htop-fixture-ran && -f $scratch/btop-fixture-ran ]] || fail 'supertop did not use both monitor fixtures'
 
 # An attached fork must accept mouse drags at the pane border, deliver keyboard
 # input to a child and return the aggregate once the client exits.
@@ -142,7 +176,7 @@ log_user 0
 set title {Monitor #{session_name} #S %Y;}
 set title_sequence "\033\]0;$title\007"
 spawn -noecho $env(FORK_TEST_COMMAND) -h --title=$title \
-    {printf '%s\n' "${TMUX%%,*}" > "$FORK_TEST_ROOT/mouse-socket"; printf 'fork-test-input>'; read -r line; tmux wait-for -S tty-release; [[ $line == go ]] || exit 87; exit 6} \
+    {printf '%s\n' "${TMUX%%,*}" > "$FORK_TEST_ROOT/mouse-socket"; printf 'fork-test-input>'; read -r -n1 marker; [[ $marker == m ]] || exit 86; tmux wait-for -S mouse-handled; read -r line; tmux wait-for -S tty-release; [[ $line == go ]] || exit 87; exit 6} \
     {tmux wait-for tty-release; exit 7}
 set saw_title 0
 set saw_prompt 0
@@ -171,12 +205,11 @@ foreach offset {1 2 6} {
     send -- [format "\033\[<32;%d;4M" [expr {$border + $offset}]]
 }
 send -- [format "\033\[<0;%d;4m" [expr {$border + 6}]]
-set moved 0
-for {set attempt 0} {$attempt < 50} {incr attempt} {
-    if {[right_pane_left $socket] > $border} {set moved 1; break}
-    after 20
-}
-if {!$moved} {puts stderr {mouse drag did not move the pane border}; exit 1}
+# The marker follows the mouse packets on the same client input stream. Its
+# arrival in the pane proves tmux processed the drag before the geometry read.
+send -- m
+exec timeout 5 tmux -S $socket wait-for mouse-handled
+if {[right_pane_left $socket] <= $border} {puts stderr {mouse drag did not move the pane border}; exit 1}
 
 send -- "go\r"
 expect {
