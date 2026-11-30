@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run block-rm-hook against the rm_safe shim installed on this host. A plain rm
+# must be allowed when that shim comes first on PATH and blocked when the
+# system rm does. The hook recognizes the shim by its "# rm override shim:"
+# header, so this fails if rm_safe changes that header (the hook would then
+# block every rm again). The hook only inspects files; no rm is run here.
+# Needs the sibling rm_safe checkout, so it is not hermetic.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+hook="${BLOCK_RM_HOOK:-$root/bin/block-rm-hook}"
+shim_dir="${BLOCK_RM_SHIM_DIR:-$HOME/Code/rm_safe/bin}"
+if [[ ! -f $shim_dir/rm ]]; then
+	printf 'FAIL: rm_safe shim not found at %s\n' "$shim_dir/rm" >&2
+	exit 1
+fi
+system_dir=
+for dir in /run/current-system/sw/bin /bin; do
+	if [[ -x $dir/rm ]]; then system_dir=$dir; break; fi
+done
+if [[ -z $system_dir ]]; then
+	printf 'FAIL: no system rm in /run/current-system/sw/bin or /bin\n' >&2
+	exit 1
+fi
+
+fail=0
+check() {
+	local label="$1" first_dir="$2" expect="$3" want_text="${4-}" out got=ALLOWED
+	out=$(printf '%s' 'rm /nonexistent/block-rm-hook-live-test' | jq -Rs '{tool_input: {command: .}}' |
+		env -u OBLITERATE -u RM_SAFE_BIN PATH="$first_dir:$PATH" "$hook" 2>&1) || got=BLOCKED
+	if [[ $got == "$expect" && ( -z $want_text || $out == *"$want_text"* ) ]]; then
+		printf '✓  %-45s → %s\n' "$label" "$got"
+	else
+		printf '✗  %-45s → got %s expected %s | %s\n' "$label" "$got" "$expect" "$out"
+		fail=1
+	fi
+}
+
+check "installed rm_safe shim first on PATH" "$shim_dir" ALLOWED
+check "system rm first on PATH" "$system_dir" BLOCKED "$system_dir/rm"
+
+if [[ $fail -eq 0 ]]; then
+	echo "ALL PASS"
+	exit 0
+fi
+echo "SOME FAILED"
+exit 1

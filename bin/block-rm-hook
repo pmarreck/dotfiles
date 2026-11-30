@@ -1,39 +1,89 @@
 #!/usr/bin/env bash
 set -u
 
+# Claude Code PreToolUse hook for Bash; Codex runs it through
+# codex-bash-safety-hook. It keeps agents from deleting files permanently.
+#
+# Owner decision (2026-11-29): plain `rm` is allowed when it would run the
+# rm_safe shim, which moves files to the Trash. It stays blocked wherever rm
+# could be something else:
+#   1. rm resolves to another program on this PATH, typically GNU rm put first
+#      by a Nix dev shell that Claude Code was started from;
+#   2. the command changes where rm resolves or what the shim does (sudo, ssh,
+#      containers, nix develop/shell/run, nix-shell, direnv, eval, source, an
+#      rm function or alias, a PATH= assignment, env -i, command -p, another
+#      shell, OBLITERATE or RM_SAFE_BIN); then any rm word anywhere in the
+#      command, heredoc bodies included, is blocked;
+#   3. rm is named by path (/bin/rm, a coreutils store path) that is not the shim;
+#   4. OBLITERATE or RM_SAFE_BIN is set in this environment, so the shim itself
+#      would delete permanently or hand off to another program.
+# Forced git rm is blocked separately (below).
+#
+# The shim is recognized by what it is, not by name: the file must be a script
+# whose first kilobyte carries the "# rm override shim:" header that rm_safe's
+# bin/rm has. If rm_safe drops that header, this hook goes back to blocking;
+# bin/test/block-rm-hook_live_shim_test checks the installed shim against it.
+#
+# Hook PATH versus the Bash tool's PATH: this hook inherits the agent's own
+# environment, while the Bash tool runs each command in a shell initialized from
+# the user's profile in that same environment. The dotfiles PATH plan keeps
+# inherited foreign entries (such as a dev shell's coreutils) in front and puts
+# rm_safe/bin ahead of the system profile, so both resolve rm the same way.
+# Verified 2026-11-29: Claude Code's environment, read from /proc/PID/environ,
+# gives the same PATH as the Bash tool and the same `type -P rm` (the shim);
+# Codex processes on macOS (environment via ps eww) and login shells on every
+# host resolve the shim too. They can still differ in ways this hook cannot
+# see: an rm function or alias defined by the profile (the dotfiles define
+# none), or a ~/Code project bin/rm that appears after the session started.
+#
+# Parsing stays deliberately shallow. Separators (`&&`, `||`, `;`, `|`, `(`,
+# `)`) are split regardless of quoting so real deletions inside quoted
+# `bash -c "..."` / `ssh "..."` strings are seen. Owner decision (2026-11-29):
+# false positives on quoted text (such as `grep 'keep\|rm -r'`) are accepted
+# rather than building a full bash parser. Only `#` comment stripping and
+# heredoc openers are quote-aware. Acknowledged holes: an rm computed at run
+# time (`"$(type -aP rm | tail -1)" x`), `find -delete`, `unlink`, and, when rm
+# is not the shim, rm as the third or later word outside a flagged command.
+
 COMMAND=$(jq -r '.tool_input.command')
 
-# Block if `rm` (but not `rm-safe`) appears as the first OR second word of a
-# command, where "command" means: start of a logical command — start-of-line
-# or after `;`, `&&`, `||`, `|`, or `(`. Heredoc bodies and unquoted shell
-# line-comments are stripped first since their contents are data, not commands.
-#
-# Separators (`&&`, `||`, `;`, `|`, `(`, `)`) are split regardless of quoting
-# so real deletions inside quoted `bash -c "..."` / `ssh "..."` strings stay
-# blocked. Owner decision (2026-11-29): false positives on quoted text (such as
-# `grep 'keep\|rm -r'` or `sed 's|rm|...|'`) are accepted by design rather than
-# loosening this rule or building a full bash parser; agents work around them.
-# Only `#` comment stripping and heredoc openers are quote-aware (strictly
-# tighter: a quoted `#` cannot hide a trailing `; rm`).
-#
-# This catches the common indirect invocations (`xargs rm`, `glob rm *`,
-# `nice rm`, `nohup rm`, `time rm`, `command rm`, etc.) without trying to be
-# a full bash parser. Edge cases that slip through (rm as 3rd+ arg, `find
-# -delete`, `unlink`) are acknowledged holes.
-printf '%s\n' "$COMMAND" | awk '
+# The awk pass prints one fact per line (KIND<TAB>value) and DONE last:
+#   BARE12        rm as the first or second word of a command
+#   BARE          rm as a later word
+#   HEREDOC_RM    an rm word inside a heredoc body
+#   RMPATH p      a word naming an rm by path
+#   TAINT reason  something that changes where rm resolves or what it does
+#   GITRMF        forced git rm
+analysis=$(printf '%s\n' "$COMMAND" | awk '
   BEGIN {
-    in_heredoc = 0; marker = ""; found = 0; forced_git_rm = 0
+    in_heredoc = 0; marker = ""
     in_sq = 0; in_dq = 0; sub_depth = 0
     sq = sprintf("%c", 39)
     hd_re = "^<<-?[[:space:]]*[" sq "\"]?[A-Za-z_][A-Za-z0-9_]*[" sq "\"]?"
+    shells = "^(zsh|fish|ksh|mksh|tcsh|csh|nu|xonsh|elvish)$"
+    elsewhere = "^(sudo|doas|run0|pkexec|su|ssh|mosh|docker|podman|kubectl|nsenter|chroot|systemd-run|machinectl|distrobox|toolbox|wsl|wsl[.]exe)$"
+    devshells = "^(nix-shell|devenv|devbox|flox|direnv|busybox|toybox)$"
+    builtins = "^(eval|source|[.]|hash|alias|function|enable)$"
   }
 
-  # Heredoc body: skip until close marker.
+  # Quote and backslash characters removed, so \rm, "rm" and r"m" read as rm.
+  function norm(w) {
+    gsub(sq, "", w); gsub("\"", "", w); gsub(/\\/, "", w)
+    return w
+  }
+
+  # Heredoc body: data, unless the command feeds it to a flagged program, so
+  # only note that it mentions rm. Skip until the close marker.
   {
     if (in_heredoc) {
       line = $0
       sub(/^\t+/, "", line)        # <<-EOF strips leading tabs on close
-      if (line == marker) { in_heredoc = 0; marker = "" }
+      if (line == marker) { in_heredoc = 0; marker = ""; next }
+      nh = split($0, hw, /[[:space:]]+/)
+      for (k = 1; k <= nh; k++) {
+        w = norm(hw[k])
+        if (w == "rm" || w ~ /\/rm$/) { print "HEREDOC_RM"; break }
+      }
       next
     }
   }
@@ -124,6 +174,11 @@ printf '%s\n' "$COMMAND" | awk '
     }
   }
 
+  # A function named rm replaces the command for the rest of the shell.
+  {
+    if (raw ~ /(^|[^[:alnum:]_.\/-])rm[[:space:]]*\([[:space:]]*\)/) print "TAINT\tan rm function"
+  }
+
   # Split into logical commands on shell separators regardless of quoting.
   {
     gsub(/&&|\|\||[;|()]/, "\001", raw)
@@ -135,9 +190,7 @@ printf '%s\n' "$COMMAND" | awk '
       if (cmd == "") continue
 
       nw = split(cmd, words, /[[:space:]]+/)
-      w1 = words[1]
-      w2 = (nw >= 2) ? words[2] : ""
-      if (w1 == "rm") { found = 1; next }
+      for (k = 1; k <= nw; k++) words[k] = norm(words[k])
 
       # git rm is a git subcommand, not GNU rm. Without force it refuses to
       # remove files with uncommitted changes, so whatever it removes stays
@@ -146,37 +199,105 @@ printf '%s\n' "$COMMAND" | awk '
       # discard edits that exist nowhere else, so forced git rm is blocked.
       # Covers git as the first or second word (env git, nice git) and git
       # global options before rm (git -C dir rm). Words after -- are paths.
-      gi = 0
-      if (w1 ~ /(^|\/)git$/) gi = 1
-      else if (w2 ~ /(^|\/)git$/) gi = 2
+      gi = 0; git_rm_at = 0
+      if (words[1] ~ /(^|\/)git$/) gi = 1
+      else if (nw >= 2 && words[2] ~ /(^|\/)git$/) gi = 2
       if (gi) {
-        saw_rm = 0
         for (k = gi + 1; k <= nw; k++) {
           w = words[k]
-          gsub("[" sq "\"]", "", w)
-          if (!saw_rm) { if (w == "rm") saw_rm = 1; continue }
+          if (!git_rm_at) { if (w == "rm") git_rm_at = k; continue }
           if (w == "--") break
-          if (w ~ /^-[^-]*f/ || w ~ /^--f(o(r(c(e)?)?)?)?$/) { forced_git_rm = 1; break }
+          if (w ~ /^-[^-]*f/ || w ~ /^--f(o(r(c(e)?)?)?)?$/) { print "GITRMF"; break }
         }
-        continue
       }
 
-      if (w2 == "rm") { found = 1; next }
+      nix_at = 0
+      for (k = 1; k <= nw; k++) {
+        w = words[k]
+        base = w; sub(/.*\//, "", base)
+        if (k != git_rm_at) {
+          if (w == "rm") print (k <= 2 ? "BARE12" : "BARE")
+          else if (w ~ /\/rm$/) print "RMPATH\t" w
+        }
+        if (base ~ elsewhere || base ~ devshells || base ~ shells) print "TAINT\t" base
+        if (base == "nix") nix_at = k
+        if (nix_at && w ~ /^(develop|shell|run|print-dev-env)$/) print "TAINT\tnix " w
+        if (w ~ builtins && (k == 1 || (k == 2 && words[1] ~ /^(builtin|command|time|exec)$/))) print "TAINT\t" w
+        if (w ~ /^(PATH|OBLITERATE|RM_SAFE_BIN|REAL_RM)[+]?=/) print "TAINT\t" substr(w, 1, index(w, "=") - 1) "="
+        if (k > 1 && words[k - 1] ~ /(^|\/)env$/ && w ~ /^-/) print "TAINT\tenv " w
+        if (k > 1 && words[k - 1] == "command" && w ~ /^-[[:alpha:]]*p/) print "TAINT\tcommand -p"
+      }
     }
   }
 
-  END { exit (found ? 1 : (forced_git_rm ? 3 : 0)) }
-'
-rc=$?
+  END { print "DONE" }
+')
 
-case $rc in
-  0) exit 0 ;;
-  3)
-    echo "BLOCKED: forced git rm (-f/--force) can permanently discard uncommitted edits, including another agent's work. Use plain git rm (it refuses files with local changes), or commit/stash first." >&2
-    exit 2
-    ;;
-  *)
-    echo "BLOCKED: Use rm-safe instead of rm. A Nix dev shell can put GNU rm ahead of the rm-safe shadow on PATH." >&2
-    exit 2
-    ;;
-esac
+# The shim is a script whose first kilobyte carries rm_safe's header line.
+is_rm_safe_shim() {
+  local path="$1" head
+  [ -n "$path" ] && [ -f "$path" ] && [ -r "$path" ] || return 1
+  head=$(LC_ALL=C head -c 1024 -- "$path" 2>/dev/null | LC_ALL=C tr -d '\000')
+  [[ $head == '#!'* && $head == *'# rm override shim:'* ]]
+}
+
+# A word naming rm by path passes only when that path is the shim.
+rm_path_is_shim() {
+  local word="$1" path
+  # shellcheck disable=SC2016,SC2088 # The patterns match a command word's literal text.
+  case $word in
+    '~/'*) path="$HOME/${word#'~/'}" ;;
+    '$HOME/'*) path="$HOME/${word#'$HOME/'}" ;;
+    '${HOME}/'*) path="$HOME/${word#'${HOME}/'}" ;;
+    /*) path=$word ;;
+    *) return 1 ;;
+  esac
+  case $path in *'$'* | *'`'*) return 1 ;; esac
+  is_rm_safe_shim "$path"
+}
+
+bare12=0 bare=0 heredoc_rm=0 forced_git_rm=0 parsed=0
+taints="" rm_paths=()
+while IFS=$'\t' read -r kind value; do
+  case $kind in
+    BARE12) bare12=1 bare=1 ;;
+    BARE) bare=1 ;;
+    HEREDOC_RM) heredoc_rm=1 ;;
+    GITRMF) forced_git_rm=1 ;;
+    TAINT) case ", $taints, " in *", $value, "*) ;; *) taints="${taints:+$taints, }$value" ;; esac ;;
+    RMPATH) rm_paths+=("$value") ;;
+    DONE) parsed=1 ;;
+  esac
+done <<<"$analysis"
+
+if (( ! parsed )); then
+  echo "BLOCKED: block-rm-hook could not analyze this command (its awk pass failed), so it refuses rather than guess. Fix the hook; meanwhile use rm-safe." >&2
+  exit 2
+fi
+
+reasons=()
+if (( forced_git_rm )); then
+  reasons+=("forced git rm (-f/--force) can permanently discard uncommitted edits, including another agent's work. Use plain git rm (it refuses files with local changes), or commit/stash first.")
+fi
+for word in ${rm_paths[@]+"${rm_paths[@]}"}; do
+  rm_path_is_shim "$word" ||
+    reasons+=("$word names an rm that is not the rm_safe shim, so it may delete permanently. Use rm-safe.")
+done
+# Even the shim's own path is refused in a flagged command (it may run on
+# another host or as another user) or when the environment overrides the shim.
+named=${#rm_paths[@]}
+if [ -n "$taints" ] && (( bare || heredoc_rm || named )); then
+  reasons+=("this command uses $taints, which can run a different rm than the rm_safe shim (another host or user, a dev shell, a changed PATH or a redefined rm). Use rm-safe, or run the rm as its own command.")
+elif (( bare || named )) && { [ -n "${OBLITERATE:-}" ] || [ -n "${RM_SAFE_BIN:-}" ]; }; then
+  reasons+=("OBLITERATE or RM_SAFE_BIN is set in the agent's environment, so rm would not move files to the Trash. Use rm-safe.")
+elif (( bare12 )); then
+  resolved=$(type -P rm 2>/dev/null)
+  is_rm_safe_shim "$resolved" ||
+    reasons+=("rm resolves to ${resolved:-nothing} here, not the rm_safe shim (a Nix dev shell can put GNU rm ahead of it on PATH). Use rm-safe.")
+fi
+
+(( ${#reasons[@]} )) || exit 0
+for reason in "${reasons[@]}"; do
+  echo "BLOCKED: $reason" >&2
+done
+exit 2

@@ -1,28 +1,69 @@
 #!/usr/bin/env bash
-# Tests for block-rm-hook, the Claude Code PreToolUse hook that prevents the
-# LLM from invoking `rm` directly (shadowed by rm-safe on PATH, but nix dev
-# shells re-prepend GNU rm, so the hook is the second line of defense).
+# shellcheck disable=SC2016,SC2088 # Case commands are literal text for the hook, never expanded here.
+# Tests for block-rm-hook, the agents' PreToolUse hook for Bash. Plain rm is
+# allowed when it resolves to the rm_safe shim (moves to the Trash) and blocked
+# when it resolves to anything else (a Nix dev shell can put GNU rm first), when
+# the command changes where rm resolves, or when rm is named by another path.
+#
+# Every case runs under a fixture PATH whose first directory decides what rm
+# resolves to, so results never depend on the host's own rm:
+#   foreign     a script without the shim header (stands in for GNU rm)
+#   shim        a script with rm_safe's "# rm override shim:" header
+#   headerless  the header text without a #! line
+#   binary      binary bytes (with the header text) named rm
+#   brokenawk   an awk that prints nothing (the hook must fail closed)
 
 HOOK="${BLOCK_RM_HOOK:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/block-rm-hook}"
 fail=0
 
+tmp_root=${TMPDIR:-/tmp}
+tmp_root=${tmp_root%/}
+fixture=$(mktemp -d "$tmp_root/block-rm-hook_test.XXXXXX") || exit 1
+case "$fixture" in
+  "$tmp_root"/block-rm-hook_test.*) ;;
+  *) printf 'Refusing to use unexpected fixture path: %s\n' "$fixture" >&2; exit 1 ;;
+esac
+test_rm=$(type -P rm)
+trap 'cd / && "$test_rm" -rf -- "$fixture"' EXIT
+base_path=$PATH
+mkdir -p "$fixture/foreign" "$fixture/shim" "$fixture/headerless" "$fixture/binary" \
+  "$fixture/brokenawk" "$fixture/home/bin" "$fixture/home/elsewhere"
+printf '#!/bin/sh\necho "foreign rm ran" >&2\nexit 99\n' >"$fixture/foreign/rm"
+printf '#!/usr/bin/env bash\n\n# rm override shim: test double\nexit 99\n' >"$fixture/shim/rm"
+printf '# rm override shim: header text, but not a script\n' >"$fixture/headerless/rm"
+# An ELF-like file with NUL bytes, carrying the header text without a #! line.
+printf '\177ELF\002\001\001\000\000\000# rm override shim: inside a binary\000\n' >"$fixture/binary/rm"
+printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$fixture/brokenawk/awk"
+chmod +x "$fixture/foreign/rm" "$fixture/shim/rm" "$fixture/headerless/rm" "$fixture/binary/rm" \
+  "$fixture/brokenawk/awk"
+ln -s "$fixture/shim/rm" "$fixture/home/bin/rm"
+cp "$fixture/foreign/rm" "$fixture/home/elsewhere/rm"
+
+MODE=foreign
+CASE_ENV=()
+
 run_case() {
-  local label="$1"; local cmd="$2"; local expect="$3"
+  local label="$1"; local cmd="$2"; local expect="$3"; local want_text="${4-}"
   local out rc got
-  out=$(printf '%s' "$cmd" | jq -Rs '{tool_input: {command: .}}' | "$HOOK" 2>&1)
+  out=$(printf '%s' "$cmd" | jq -Rs '{tool_input: {command: .}}' |
+    env -u OBLITERATE -u RM_SAFE_BIN HOME="$fixture/home" PATH="$fixture/$MODE:$base_path" \
+      ${CASE_ENV[@]+"${CASE_ENV[@]}"} "$HOOK" 2>&1)
   rc=$?
   got=ALLOWED
   [[ $rc -ne 0 ]] && got=BLOCKED
-  if [[ "$got" == "$expect" ]]; then
-    printf '✓  %-50s → %s\n' "$label" "$got"
+  if [[ "$got" == "$expect" && ( -z $want_text || $out == *"$want_text"* ) ]]; then
+    printf '✓  %-10s %-50s → %s\n' "$MODE" "$label" "$got"
   else
-    printf '✗  %-50s → got %s expected %s | %s\n' "$label" "$got" "$expect" "$out"
+    printf '✗  %-10s %-50s → got %s expected %s%s | %s\n' "$MODE" "$label" "$got" "$expect" \
+      "${want_text:+ mentioning $want_text}" "$out"
     fail=1
   fi
 }
 
+# ════ rm resolves to a program that is not the shim ════
+
 # --- Should BLOCK: real rm at first word ---
-run_case "bare rm"                            'rm /tmp/foo'                                                 BLOCKED
+run_case "bare rm"                            'rm /tmp/foo'                                                 BLOCKED "$fixture/foreign/rm"
 run_case "rm -rf"                             'rm -rf /tmp/foo'                                             BLOCKED
 run_case "rm chained &&"                      'cd /tmp && rm foo'                                           BLOCKED
 run_case "rm chained ;"                       'cd /tmp; rm foo'                                             BLOCKED
@@ -30,6 +71,8 @@ run_case "rm chained ||"                      'true || rm foo'                  
 run_case "rm after pipe"                      'echo x | rm -i bar'                                          BLOCKED
 run_case "rm with stdin heredoc"              $'rm foo <<EOF\nbody\nEOF'                                    BLOCKED
 run_case "rm in subshell"                     '(rm /tmp/foo)'                                               BLOCKED
+run_case "backslash rm"                       '\rm /tmp/foo'                                                BLOCKED
+run_case "quoted rm"                          '"rm" /tmp/foo'                                               BLOCKED
 
 # --- Should BLOCK: rm at second word (covers wrapper invocations) ---
 run_case "glob rm '*'"                        "glob rm '*'"                                                 BLOCKED
@@ -50,7 +93,7 @@ run_case "git rm -r after &&"                 'cd repo && git rm -r old_dir'    
 run_case "absolute-path git rm"               '/usr/bin/git rm foo.txt'                                     ALLOWED
 
 # --- Should BLOCK: forced git rm can discard uncommitted edits ---
-run_case "git rm -f"                          'git rm -f foo.txt'                                           BLOCKED
+run_case "git rm -f"                          'git rm -f foo.txt'                                           BLOCKED "forced git rm"
 run_case "git rm --force"                     'git rm --force foo.txt'                                      BLOCKED
 run_case "git rm --forc (abbreviated)"        'git rm --forc foo.txt'                                       BLOCKED
 run_case "git rm -rf"                         'git rm -rf old_dir'                                          BLOCKED
@@ -125,6 +168,106 @@ run_case "real rm inside double-quoted \$()"  'echo "$(rm /tmp/foo)"'           
 run_case "real rm after quoted alternation"   "grep 'keep\\|rm' f && rm x"                                  BLOCKED
 run_case "real rm after escaped backslash ;"  'echo a\\; rm b'                                              BLOCKED
 run_case "real rm after multiline quote"      $'echo \x27line 1\nline 2\x27; rm /tmp/foo'                   BLOCKED
+
+# ════ rm resolves to the rm_safe shim ════
+MODE=shim
+
+# --- Should ALLOW: rm runs the shim, which moves files to the Trash ---
+run_case "bare rm"                            'rm /tmp/foo'                                                 ALLOWED
+run_case "rm -rf"                             'rm -rf /tmp/foo'                                             ALLOWED
+run_case "rm chained &&"                      'cd /tmp && rm foo'                                           ALLOWED
+run_case "xargs rm"                           'find . -name "*.tmp" | xargs rm'                             ALLOWED
+run_case "nice rm"                            'nice rm /tmp/foo'                                            ALLOWED
+run_case "env rm without options"             'env rm /tmp/foo'                                             ALLOWED
+run_case "command rm"                         'command rm /tmp/foo'                                         ALLOWED
+run_case "backslash rm"                       '\rm /tmp/foo'                                                ALLOWED
+run_case "bash -c quoted && rm"               'bash -c "cd x && rm -rf y"'                                  ALLOWED
+run_case "rm inside double-quoted \$()"       'echo "$(rm /tmp/foo)"'                                       ALLOWED
+run_case "absolute path to the shim"          "$fixture/shim/rm /tmp/foo"                                   ALLOWED
+run_case "~ path to the shim"                 '~/bin/rm /tmp/foo'                                           ALLOWED
+run_case "\$HOME path to the shim"            '"$HOME/bin/rm" /tmp/foo'                                     ALLOWED
+run_case "nix build then rm result"           'nix build .#x && rm result'                                  ALLOWED
+run_case "nix develop with rm-safe"           'nix develop -c rm-safe out'                                  ALLOWED
+run_case "ssh without rm"                     'ssh h uptime'                                                ALLOWED
+run_case "docker run --rm is not rm"          'docker run --rm img true'                                    ALLOWED
+run_case "git rm"                             'git rm foo.txt'                                              ALLOWED
+run_case "heredoc rm to cat"                  $'cat <<EOF\nrm -rf /tmp/x\nEOF'                              ALLOWED
+run_case "man rm"                             'man rm'                                                      ALLOWED
+
+# --- Should BLOCK: forced git rm does not depend on PATH ---
+run_case "git rm -f"                          'git rm -f foo.txt'                                           BLOCKED "forced git rm"
+run_case "git -C dir rm -f"                   'git -C repo rm -f foo.txt'                                   BLOCKED
+
+# --- Should BLOCK: rm named by a path that is not the shim ---
+run_case "/bin/rm"                            '/bin/rm /tmp/foo'                                            BLOCKED "/bin/rm names an rm"
+run_case "system profile rm"                  '/run/current-system/sw/bin/rm -rf /tmp/foo'                  BLOCKED
+run_case "coreutils store path rm"            '/nix/store/abc-coreutils-9.5/bin/rm x'                       BLOCKED
+run_case "quoted absolute rm"                 '"/bin/rm" x'                                                 BLOCKED
+run_case "relative path rm"                   './rm x'                                                      BLOCKED
+run_case "rm path built from a variable"      '"$BIN/rm" x'                                                 BLOCKED
+run_case "~ path to a foreign rm"             '~/elsewhere/rm x'                                            BLOCKED
+run_case "foreign rm after a shim path"       "$fixture/shim/rm a && /bin/rm b"                             BLOCKED
+
+# --- Should BLOCK: the command runs rm elsewhere or as another user ---
+run_case "sudo rm"                            'sudo rm /tmp/foo'                                            BLOCKED "sudo"
+run_case "sudo -u user rm (rm third word)"    'sudo -u root rm /tmp/foo'                                    BLOCKED
+run_case "doas rm"                            'doas rm x'                                                   BLOCKED
+run_case "ssh rm as third word"               'ssh h rm -rf y'                                              BLOCKED
+run_case "ssh quoted ; rm"                    'ssh h "cd a; rm -rf y"'                                      BLOCKED
+run_case "ssh then local rm (accepted false +)" 'ssh h uptime; rm x'                                        BLOCKED
+run_case "ssh heredoc script with rm"         $'ssh h bash <<EOF\nrm -rf /tmp/x\nEOF'                       BLOCKED
+run_case "docker exec rm"                     'docker exec c rm x'                                          BLOCKED
+run_case "busybox rm"                         'busybox rm x'                                                BLOCKED
+run_case "another shell: zsh -c rm"           'zsh -c "rm x"'                                               BLOCKED
+run_case "sudo with the shim's own path"      'sudo ~/bin/rm x'                                             BLOCKED
+run_case "ssh with the shim's own path"       "ssh h $fixture/shim/rm x"                                    BLOCKED
+
+# --- Should BLOCK: explicit dev shells put their own rm first ---
+run_case "nix develop -c rm"                  'nix develop -c rm x'                                         BLOCKED "nix develop"
+run_case "nix develop --command rm"           'nix develop --command rm x'                                  BLOCKED
+run_case "nix develop flake ref -c rm"        'nix develop .#ci -c rm -rf out'                              BLOCKED
+run_case "nix shell -c rm"                    'nix shell nixpkgs#coreutils -c rm x'                         BLOCKED
+run_case "nix run -- rm"                      'nix run nixpkgs#coreutils -- rm x'                           BLOCKED
+run_case "nix develop bash -c quoted ; rm"    'nix develop -c bash -c "cd a; rm -rf out"'                   BLOCKED
+run_case "nix-shell --run rm"                 'nix-shell --run "rm x"'                                      BLOCKED
+run_case "direnv exec rm"                     'direnv exec . rm x'                                          BLOCKED
+run_case "eval a dev env then rm"             'eval "$(nix print-dev-env)"; rm x'                           BLOCKED
+
+# --- Should BLOCK: the command changes PATH or redefines rm ---
+run_case "source then rm"                     'source .venv/bin/activate && rm x'                           BLOCKED
+run_case "dot-source then rm"                 '. ./env.sh; rm x'                                            BLOCKED
+run_case "builtin source then rm"             'builtin source env.sh; rm x'                                 BLOCKED
+run_case "dot as an argument is not source"   'ls . && rm b'                                                ALLOWED
+run_case "PATH= prefix"                       'PATH=/opt/bin:$PATH rm x'                                    BLOCKED "PATH="
+run_case "export PATH then rm"                'export PATH=/opt/bin:$PATH; rm x'                            BLOCKED
+run_case "env PATH= rm"                       'env PATH=/opt/bin rm x'                                      BLOCKED
+run_case "env -i rm"                          'env -i rm x'                                                 BLOCKED
+run_case "command -p rm"                      'command -p rm x'                                             BLOCKED
+run_case "hash -p then rm"                    'hash -p /bin/rm rm; rm x'                                    BLOCKED
+run_case "alias rm then rm"                   'alias rm=rm-safe; rm x'                                      BLOCKED
+run_case "rm function then rm"                'rm() { command rm "$@"; }; rm x'                             BLOCKED "an rm function"
+run_case "function keyword rm"                'function rm { :; }; rm x'                                    BLOCKED
+
+# --- Should BLOCK: the shim would delete permanently or hand off ---
+run_case "OBLITERATE=1 rm"                    'OBLITERATE=1 rm x'                                           BLOCKED "OBLITERATE="
+run_case "export OBLITERATE then rm"          'export OBLITERATE=1 && rm x'                                 BLOCKED
+run_case "RM_SAFE_BIN override"               'RM_SAFE_BIN=/bin/true rm x'                                  BLOCKED
+CASE_ENV=(OBLITERATE=1)
+run_case "OBLITERATE in the environment"      'rm x'                                                        BLOCKED "OBLITERATE or RM_SAFE_BIN"
+run_case "OBLITERATE env, rm as third word"   'find . -print0 | xargs -0 rm'                                BLOCKED
+run_case "OBLITERATE env, the shim's own path" '~/bin/rm x'                                                 BLOCKED
+run_case "OBLITERATE env, no rm"              'ls /tmp'                                                     ALLOWED
+CASE_ENV=(RM_SAFE_BIN=/bin/true)
+run_case "RM_SAFE_BIN in the environment"     'rm x'                                                        BLOCKED
+CASE_ENV=()
+
+# ════ Look-alikes are not the shim; a failed parse fails closed ════
+MODE=headerless
+run_case "header without #! line"             'rm x'                                                        BLOCKED
+MODE=binary
+run_case "binary rm containing the header"    'rm x'                                                        BLOCKED
+MODE=brokenawk
+run_case "awk pass printed nothing"           'ls /tmp'                                                     BLOCKED "could not analyze"
 
 if [[ $fail -eq 0 ]]; then
   echo "ALL PASS"
