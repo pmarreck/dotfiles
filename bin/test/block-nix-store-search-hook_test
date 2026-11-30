@@ -103,6 +103,29 @@ bash_case "heredoc data to cat"                   $'cat <<EOF\nfind /nix/store -
 bash_case "comment"                               'echo done  # find /nix/store'                      ALLOWED
 bash_case "session cwd is a project"              'find . -name x'                                    ALLOWED "" /home/x/proj
 
+# Quoted positional rg patterns are data. Shell commands and path operands
+# surrounding them are still analyzed. Only hook payloads are passed here.
+bash_case "process list filtered by store regex" \
+	"ps -eo pid,ppid,etimes,args --width 320 | rg ' (bash|/nix/store/[^ ]+/bin/bash) /nix/store/.*(check|host|run)\.sh' | head -18" ALLOWED
+bash_case "bounded listing filtered by slash regex" \
+	"rg --files /home/x/llm_skills | rg '/(work-rhythm|repository-and-privacy)\.frontmatter\.md$'" ALLOWED
+bash_case "actual path after quoted pattern" \
+	"ps -eo args | rg 'check' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "store path before quoted filter" \
+	"find /nix/store | rg '/(check|run)'" BLOCKED "find over /nix/store"
+bash_case "store glob after filter" \
+	"ps -eo args | rg '/(check|run)' | cat /nix/store/*/bin/foo" BLOCKED "glob over the store"
+bash_case "search inside command substitution" \
+	'printf "%s" "$(find /nix/store)" | rg '"'"'/(check|run)'"'"'' BLOCKED "find over /nix/store"
+bash_case "search inside shell string" \
+	"bash -c \"ps -eo args | rg 'foo' /nix/store\"" BLOCKED "rg over /nix/store"
+bash_case "quoted option still selects a walker" \
+	"ps -eo args | rg '--files' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "a later -e makes quoted operand a path" \
+	"ps -eo args | rg '/nix/store' -e check" BLOCKED "rg over /nix/store"
+bash_case "existing root cwd rule still applies" \
+	"ps -eo args | rg '/(check|run)'" BLOCKED "contains the store" /
+
 # --- Claude Code's Grep and Glob tools ---
 tool_case "Grep over the store"                   Grep /nix/store         'zlib'                    BLOCKED
 tool_case "Grep over /nix"                        Grep /nix               'zlib'                    BLOCKED

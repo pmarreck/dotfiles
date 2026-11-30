@@ -18,6 +18,7 @@
 -- Parsing is shallow on purpose, like block-rm-hook: separators split commands
 -- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
+-- A simple piped rg with one single-quoted pattern is recognized before splitting.
 
 local M = {}
 
@@ -114,6 +115,42 @@ local function strip_comment(line)
 	return line
 end
 
+-- Remove only literal patterns in simple pipeline filters. Keep the rg word
+-- so the usual cwd check still runs. Any option or extra operand can change
+-- which argument is a path, so leave those forms to the existing classifier.
+local function mask_piped_rg_patterns(line)
+	local parts, start = {}, 1
+	local quote, i = nil, 1
+	while i <= #line do
+		local c = line:sub(i, i)
+		if quote == "'" then
+			if c == quote then quote = nil end
+		elseif c == "\\" then
+			i = i + 1
+		elseif c == "$" or c == "\x60" then
+			-- Do not try to follow shell expansions or nested executable text.
+			return line
+		elseif quote then
+			if c == quote then quote = nil end
+		elseif c == "'" or c == '"' then
+			quote = c
+		elseif c == "|" and line:sub(i - 1, i - 1) ~= "|" then
+			local first, last, pattern = line:find("^%s*rg%s+'([^']*)'", i + 1)
+			if first and pattern:sub(1, 1) ~= "-" then
+				local tail = line:sub(last + 1)
+				if tail:match("^%s*$") or tail:match("^%s*[|;]") then
+					parts[#parts + 1] = line:sub(start, i) .. " rg pattern"
+					start, i = last + 1, last
+				end
+			end
+		end
+		i = i + 1
+	end
+	if quote or #parts == 0 then return line end
+	parts[#parts + 1] = line:sub(start)
+	return table.concat(parts)
+end
+
 local function recursive_grep(words, k)
 	for j = k + 1, #words do
 		local a = words[j]
@@ -190,7 +227,9 @@ function M.check_command(text, cwd)
 		end
 		i = i + 1
 	end
+	local single_line = not text:gsub("\n$", ""):find("\n", 1, true)
 	for _, line in ipairs(scripts) do
+		if single_line then line = mask_piped_rg_patterns(line) end
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)
 			if reason then return reason end
