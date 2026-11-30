@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # plan-open-items-hook: an agent hook that reminds the agent, and the user, when
-# the PLAN.md it works under has many open items, suggesting closing or retiring
-# some before adding more. It never blocks and never fails a prompt or command.
+# the PLAN.md it works under has many open items, gently suggesting working
+# through some backlog. It never blocks and never fails a prompt or command.
 #
-# Claude Code runs it on SessionStart, UserPromptSubmit and PostToolUse; Codex
+# Wording (owner, 2026-11-30): it must never discourage recording new, valid
+# items, and must not invite closing items without evidence; a test pins both.
+#
+# Claude Code runs it on UserPromptSubmit and PostToolUse; Codex
 # gets the same reminder merged into codex-time-awareness-hook's answer.
 #
 # Which plan:
@@ -47,6 +50,7 @@ event=$(field '.hook_event_name // .hookEventName // .event // "UserPromptSubmit
 session=$(field '.session_id // .sessionId // .thread_id // .threadId // .conversation_id // "default"')
 cwd=$(field '.cwd // .current_working_directory // .workspace_dir // .workspaceRoot // empty')
 [ -n "$event" ] || event=UserPromptSubmit
+case "$event" in UserPromptSubmit|PostToolUse) ;; *) exit 0 ;; esac
 [ -n "$session" ] || session=default
 [ -n "$cwd" ] || cwd=$PWD
 
@@ -70,6 +74,16 @@ fi
 now=${PLAN_OPEN_ITEMS_NOW:-$(date +%s)}
 key=$(printf '%s|%s' "$session" "$plan" | cksum | cut -d' ' -f1)
 stamp="$state/fired/$key"
+# Parallel tool events can otherwise all read an absent stamp and all fire.
+# flock belongs to this open file description: Perl locks a duplicate of fd 9,
+# and the parent retains it until exit. Linux and macOS release it on the last
+# close, including abnormal exit; there is no stale lock directory to clear.
+mkdir -p "$state/fired" 2>/dev/null || exit 0
+exec 9>"$stamp.lock" 2>/dev/null || exit 0
+perl -MFcntl=:flock -e '
+	open(my $lock, ">&9") or exit 1;
+	exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : 1);
+' 2>/dev/null || exit 0
 if [ -f "$stamp" ]; then
 	last=$(cat "$stamp" 2>/dev/null)
 	if [[ $last =~ ^[0-9]+$ ]] && (( now - last < interval )); then exit 0; fi
@@ -127,12 +141,12 @@ retirable=$(jq -r '.done_retirable // 0' <<<"$stats" 2>/dev/null)
 [[ $retirable =~ ^[0-9]+$ ]] || retirable=0
 (( open > limit )) || exit 0
 
-context="PLAN.md ($plan) has $open open items (reminder above $limit). Close or retire some before adding more, and tell the user the count."
+context="PLAN.md ($plan) has $open open items (reminder above $limit). Please consider working through some backlog before adding more items, closing only items you can show are done or obsolete. The user can raise MAX_OPEN_PLAN_REMINDER_LIMIT if this becomes noisy. Under no circumstances should this keep you from adding new, valid, pertinent items: recording them is always good."
 if (( retirable > 10 )); then
 	context="$context It also holds $retirable completed items that plan-retire can move to docs/PLAN_LOG.md."
 fi
 context="$context (This reminder repeats at most hourly.)"
-notice="📋 PLAN.md ($plan) has $open open items (reminder above $limit); consider closing some before adding more."
+notice="📋 PLAN.md ($plan) has $open open items (reminder above $limit). Consider working through some backlog; new valid items are always welcome. Raise MAX_OPEN_PLAN_REMINDER_LIMIT if this gets noisy."
 
 mkdir -p "$state/fired" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null
 jq -cn --arg event "$event" --arg context "$context" --arg notice "$notice" \

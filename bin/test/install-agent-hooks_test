@@ -42,7 +42,8 @@ cat >"$HOME/.claude/settings.json" <<EOF
      {"type":"command","command":"$H/.claude/hooks/block-git/block-git.sh"},
      {"type":"command","command":"unrelated-guard"}]}],
   "PreCompact":[{"hooks":[{"type":"command","command":"$H/.claude/hooks/jj-orphan-check/jj-orphan-check.sh"}]}],
-  "SessionStart":[{"hooks":[{"type":"command","command":"bash '$H/.claude/hooks/herdr-agent-state.sh' session"}]}]}}
+  "SessionStart":[{"hooks":[{"type":"command","command":"bash '$H/.claude/hooks/herdr-agent-state.sh' session"},
+    {"type":"command","command":"$H/dotfiles/bin/plan-open-items-hook","timeout":5}]}]}}
 EOF
 printf '{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"keep-codex"}]}]}}\n' >"$HOME/.codex/hooks.json"
 
@@ -73,6 +74,7 @@ s="$HOME/.claude/settings.json"
 check jq -e '.permissions.allow == ["Bash(ls:*)"] and .model == "keep-me"' "$s"
 check jq -e '[.hooks[][].hooks[].command] | index("unrelated-guard") != null' "$s"
 check jq -e '[.hooks.SessionStart[].hooks[].command] | any(contains("herdr-agent-state.sh"))' "$s"
+check jq -e '[.hooks.SessionStart[].hooks[].command] | all(contains("plan-open-items-hook") | not)' "$s"
 check jq -e '[.hooks[][].hooks[].command] | all(contains("block-git") or contains("jj-orphan-check") | not)' "$s"
 check jq -e 'has("hooks") and (.hooks | has("PreCompact") | not)' "$s"
 check jq -e '[.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[] | select(.command == "$HOME/.claude/hooks/block-rm/block-rm.sh") | .timeout] == [2]' "$s"

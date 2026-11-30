@@ -59,15 +59,25 @@ run s1 "$P"; check silent
 P="$H/proj21"; git init -q "$P"; make_plan "$P/PLAN.md" 21
 run s1 "$P"; check fired "has 21 open items (reminder above 20)"
 check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = UserPromptSubmit
-check test "$(jq -r '.systemMessage' <<<"$out")" = "📋 PLAN.md ($P/PLAN.md) has 21 open items (reminder above 20); consider closing some before adding more."
+check test "$(jq -r '.systemMessage' <<<"$out")" = "📋 PLAN.md ($P/PLAN.md) has 21 open items (reminder above 20). Consider working through some backlog; new valid items are always welcome. Raise MAX_OPEN_PLAN_REMINDER_LIMIT if this gets noisy."
+# Owner wording (2026-11-30): never discourage recording new items, and close
+# only with evidence. These sentences must survive any later edit.
+check fired "Under no circumstances should this keep you from adding new, valid, pertinent items: recording them is always good."
+check fired "closing only items you can show are done or obsolete"
+check fired "The user can raise MAX_OPEN_PLAN_REMINDER_LIMIT if this becomes noisy."
+# A scripted prompt such as "Reply with exactly the word: ok" must not get a
+# competing instruction to announce the count. The user notice carries it.
+check test "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out" | grep -ic 'tell the user\|report the count')" -eq 0
 
 # --- Debounce: once an hour per session and plan ---
 NOW=$((1000000 + 600)); run s1 "$P" PostToolUse; check silent
 NOW=$((1000000 + 3599)); run s1 "$P"; check silent
 NOW=$((1000000 + 3600)); run s1 "$P" PostToolUse; check fired "has 21 open items"
 check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = PostToolUse
-NOW=$((1000000 + 3700)); run s2 "$P" SessionStart; check fired "has 21 open items"
-check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = SessionStart
+NOW=$((1000000 + 3700)); run s2 "$P" SessionStart; check silent
+# SessionStart must not consume the session's first turn reminder.
+run s2 "$P"; check fired "has 21 open items"
+check test "$(jq -r '.hookSpecificOutput.hookEventName' <<<"$out")" = UserPromptSubmit
 NOW=1000000
 
 # --- Nested steps are not counted ---
@@ -121,6 +131,39 @@ run g1 "$P"; check silent
 check test "$(grep -c "$P/PLAN.md" "$H/plan-lint.calls")" -eq 1
 printf -- '- [ ] one more\n' >>"$P/PLAN.md"
 run g1 "$P"; check fired "has 21 open items"
+
+# --- Concurrent events share one reminder, without sleeps or a timing oracle ---
+# Hold the first invocation inside plan-lint. The second either completes
+# silently under the lock, or enters plan-lint too on the broken implementation.
+# Both paths signal explicitly, so the pre-fix failure is deterministic.
+mkfifo "$T/events" "$T/release"
+exec 8<>"$T/events" 7<>"$T/release"
+{ printf '#!%s\n' "$bash_path"; cat <<'SH'
+printf 'entered\n' >"$BARRIER/events"
+IFS= read -r -n1 release <"$BARRIER/release"
+exec "$BARRIER/bin/plan-lint" "$@"
+SH
+} >"$T/bin/barrier-lint"
+chmod +x "$T/bin/barrier-lint"
+parallel_event() {
+	printf '{"session_id":"parallel","hook_event_name":"PostToolUse","cwd":"%s"}' "$H/proj21" |
+		env HOME="$H" XDG_STATE_HOME="$T/parallel-state" BARRIER="$T" \
+		PLAN_LINT="$T/bin/barrier-lint" PLAN_OPEN_ITEMS_NOW="$NOW" "$hook" >"$T/event-$1.json"
+	printf '%s\n' "$?" >"$T/event-$1.status"
+	printf 'completed\n' >"$T/events"
+}
+parallel_event first & first=$!
+IFS= read -r event <&8
+check test "$event" = entered
+parallel_event second & second=$!
+IFS= read -r event <&8
+if [[ "$event" == entered ]]; then printf xx >&7; else printf x >&7; fi
+wait "$first"; wait "$second"
+check test "$(cat "$T/event-first.status")" = 0
+check test "$(cat "$T/event-second.status")" = 0
+check test "$(jq -s length "$T/event-first.json" "$T/event-second.json")" = 1
+check test "$(jq -sr '.[0].hookSpecificOutput.hookEventName' "$T/event-first.json" "$T/event-second.json")" = PostToolUse
+exec 8>&- 7>&-
 
 # --- Failures are silent toward the agent and logged ---
 P="$H/proj21"
