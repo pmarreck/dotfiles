@@ -18,7 +18,7 @@
 -- Parsing is shallow on purpose, like block-rm-hook: separators split commands
 -- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
--- A simple piped rg with one single-quoted pattern is recognized before splitting.
+-- A simple rg stage's single-quoted positional pattern is recognized before splitting.
 
 local M = {}
 
@@ -115,12 +115,36 @@ local function strip_comment(line)
 	return line
 end
 
--- Remove only literal patterns in simple pipeline filters. Keep the rg word
--- so the usual cwd check still runs. Any option or extra operand can change
--- which argument is a path, so leave those forms to the existing classifier.
-local function mask_piped_rg_patterns(line)
+-- Find the positional pattern only for the known rg form: optional line
+-- numbers, one single-quoted pattern, then zero or more plain path operands.
+-- Other options can change argument roles (including after the pattern).
+local function rg_pattern_range(line, stage)
+	local args = line:match("^%s*rg%s+()", stage)
+	if not args then return nil end
+	args = line:match("^%-n%s+()", args) or line:match("^%-%-line%-number%s+()", args) or args
+	local first, last, pattern = line:find("^'([^']*)'", args)
+	if not first or pattern:sub(1, 1) == "-" then return nil end
+
+	local tail = line:match("^([^|;]*)", last + 1)
+	if tail ~= "" and not tail:match("^%s") then return nil end
+	for path in tail:gmatch("%S+") do
+		if path:sub(1, 1) == "-" or not path:match("^[%w_./+@,%-]+$") then return nil end
+	end
+	return first, last
+end
+
+-- Preserve the rest of the command so actual paths and cwd are checked.
+local function mask_rg_patterns(line)
 	local parts, start = {}, 1
-	local quote, i = nil, 1
+	local function mask_stage(stage)
+		local first, last = rg_pattern_range(line, stage)
+		if first then
+			parts[#parts + 1] = line:sub(start, first - 1) .. "pattern"
+			start = last + 1
+		end
+		return last
+	end
+	local quote, i = nil, (mask_stage(1) or 0) + 1
 	while i <= #line do
 		local c = line:sub(i, i)
 		if quote == "'" then
@@ -135,14 +159,7 @@ local function mask_piped_rg_patterns(line)
 		elseif c == "'" or c == '"' then
 			quote = c
 		elseif c == "|" and line:sub(i - 1, i - 1) ~= "|" then
-			local first, last, pattern = line:find("^%s*rg%s+'([^']*)'", i + 1)
-			if first and pattern:sub(1, 1) ~= "-" then
-				local tail = line:sub(last + 1)
-				if tail:match("^%s*$") or tail:match("^%s*[|;]") then
-					parts[#parts + 1] = line:sub(start, i) .. " rg pattern"
-					start, i = last + 1, last
-				end
-			end
+			i = mask_stage(i + 1) or i
 		end
 		i = i + 1
 	end
@@ -229,7 +246,7 @@ function M.check_command(text, cwd)
 	end
 	local single_line = not text:gsub("\n$", ""):find("\n", 1, true)
 	for _, line in ipairs(scripts) do
-		if single_line then line = mask_piped_rg_patterns(line) end
+		if single_line then line = mask_rg_patterns(line) end
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)
 			if reason then return reason end

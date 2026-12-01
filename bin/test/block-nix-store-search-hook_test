@@ -126,6 +126,19 @@ bash_case "a later -e makes quoted operand a path" \
 bash_case "existing root cwd rule still applies" \
 	"ps -eo args | rg '/(check|run)'" BLOCKED "contains the store" /
 
+bash_case "line-number search with slash regex and explicit file" \
+	"rg -n ' / |\^|\basin\b' elm/Sim/SignalLamp.elm" ALLOWED
+bash_case "long line-number option and store-looking regex" \
+	"rg --line-number '/nix/store/[^ ]+' log.txt" ALLOWED
+bash_case "file operand after pattern remains a real root" \
+	"rg -n ' / |\^|\basin\b' /" BLOCKED "rg over /"
+bash_case "file operand after pattern remains a real store path" \
+	"rg -n ' / |\^|\basin\b' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "option changes positional pattern into a path" \
+	"rg -n '/nix/store' -e check" BLOCKED "rg over /nix/store"
+bash_case "nested shell search remains conservative" \
+	"bash -c \"rg -n 'check' /nix/store\"" BLOCKED "rg over /nix/store"
+
 # --- Claude Code's Grep and Glob tools ---
 tool_case "Grep over the store"                   Grep /nix/store         'zlib'                    BLOCKED
 tool_case "Grep over /nix"                        Grep /nix               'zlib'                    BLOCKED
