@@ -156,6 +156,8 @@ check_layout $'^0:0:([0-9]+):[0-9]+\n0:[1-9][0-9]*:([0-9]+):[0-9]+$' '' \
 	"$fork_command" "$first" "$second"
 
 # Use small stand-ins for the two monitors to exercise the actual supertop.
+# supertop must launch them without running interactive shell startup.
+printf ': > "$FORK_TEST_ROOT/supertop-loaded-bashrc"\n' >>"$HOME/.bashrc"
 # Expand FORK_TEST_ROOT when the fixture executes, not when it is generated.
 # shellcheck disable=SC2016
 printf '#!%s\n: > "$FORK_TEST_ROOT/htop-fixture-ran"\n%s\n' "$BASH" "$first" >"$scratch/bin/htop"
@@ -166,6 +168,7 @@ ln -s "$fork_command" "$scratch/bin/fork" || fail "could not link fork into the 
 PATH="$scratch/bin:$PATH" check_layout $'^0:0:[0-9]+:([0-9]+)\n[1-9][0-9]*:0:[0-9]+:([0-9]+)$' top \
 	"${fork_command%/*}/supertop"
 [[ -f $scratch/htop-fixture-ran && -f $scratch/btop-fixture-ran ]] || fail 'supertop did not use both monitor fixtures'
+[[ ! -e $scratch/supertop-loaded-bashrc ]] || fail 'supertop loaded interactive shell startup'
 
 # An attached fork must accept mouse drags at the pane border, deliver keyboard
 # input to a child and return the aggregate once the client exits.
