@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { discoverGoogleContexts } from "./agent_context_google.mjs";
 
 const SCHEMA = "erect-agent-stack/latest-context/v1";
 const MAX_PROVIDER_DIRECTORIES = 2048;
@@ -417,97 +417,6 @@ function inspectGrokIndex(databasePath, project, result, nativeById) {
 	}
 }
 
-function discoverGemini(project, home) {
-	const state = statState(home);
-	if (state.status === "missing") return provider("missing");
-	if (state.status === "unreadable" || !state.stat.isDirectory()) return unreadableProvider("gemini", home, state.error || new Error("not a directory"));
-	const result = provider();
-	const projectHash = crypto.createHash("sha256").update(project).digest("hex");
-	const identifiers = new Set([projectHash]);
-	const registryPath = path.join(home, "projects.json");
-	const registryState = statState(registryPath);
-	if (registryState.status === "present") {
-		try {
-			const registry = boundedJson(registryPath);
-			if (!registry || typeof registry.projects !== "object" || Array.isArray(registry.projects)) throw new Error("invalid projects.json schema");
-			for (const [registeredPath, identifier] of Object.entries(registry.projects)) {
-				if (!sameProject(registeredPath, project)) continue;
-				if (typeof identifier !== "string" || !/^[a-z0-9-]+$/.test(identifier)) throw new Error("invalid project identifier");
-				const markerPath = path.join(home, "tmp", identifier, ".project_root");
-				const markerState = statState(markerPath);
-				if (markerState.status === "present" && fs.readFileSync(markerPath, "utf8").trim() !== project) throw new Error(`project marker contradicts registry: ${markerPath}`);
-				identifiers.add(identifier);
-			}
-		} catch (error) {
-			return unreadableProvider("gemini", registryPath, error);
-		}
-	} else if (registryState.status === "unreadable") {
-		return unreadableProvider("gemini", registryPath, registryState.error);
-	}
-	let fileCount = 0;
-	try {
-		for (const identifier of identifiers) {
-			const chats = path.join(home, "tmp", identifier, "chats");
-			if (statState(chats).status !== "present") continue;
-			for (const file of walkSessionFiles(chats, 1)) {
-				fileCount += 1;
-				if (fileCount > MAX_FILES) throw new Error(`file limit exceeded at ${chats}`);
-				inspectGeminiSession(file, chats, projectHash, result);
-			}
-		}
-	} catch (error) {
-		return unreadableProvider("gemini", home, error);
-	}
-	return result;
-}
-
-function walkSessionFiles(directory, childDepth) {
-	const files = [];
-	for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-		const file = path.join(directory, entry.name);
-		if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".json"))) files.push(file);
-		else if (entry.isDirectory() && childDepth > 0) {
-			for (const child of fs.readdirSync(file, { withFileTypes: true })) {
-				if (child.isFile() && (child.name.endsWith(".jsonl") || child.name.endsWith(".json"))) files.push(path.join(file, child.name));
-			}
-		}
-	}
-	return files;
-}
-
-function inspectGeminiSession(file, chatsRoot, projectHash, result) {
-	let records;
-	try {
-		if (file.endsWith(".json")) {
-			const document = boundedJson(file);
-			records = [document, ...(Array.isArray(document.messages) ? document.messages : [])];
-		} else records = boundedJsonl(file).records;
-	} catch (error) {
-		result.warnings.push(warning("gemini", "gemini_session_unreadable", `Cannot read Gemini session: ${errorText(error)}`, { source_path: file }));
-		result._unknown_blocking = true;
-		return;
-	}
-	let metadata = records.find((record) => typeof record?.sessionId === "string" && typeof record?.projectHash === "string");
-	if (!metadata) {
-		result.warnings.push(warning("gemini", "gemini_session_metadata_missing", "Gemini session under an exact project identifier lacks native identity metadata.", { source_path: file }));
-		result._unknown_blocking = true;
-		return;
-	}
-	for (const record of records) {
-		if (record?.$set && typeof record.$set === "object") metadata = { ...metadata, ...record.$set };
-	}
-	if (metadata.projectHash !== projectHash) {
-		result.warnings.push(warning("gemini", "gemini_project_hash_mismatch", "Gemini session is stored under this project identifier, but its native project hash differs.", { session_id: metadata.sessionId, source_path: file }));
-		return;
-	}
-	const record = makeRecord("gemini", metadata.sessionId, metadata.lastUpdated || metadata.startTime, file, ["SHA-256 native project hash exact match", "native session metadata timestamp"]);
-	if (!record) return;
-	const relative = path.relative(chatsRoot, file);
-	const child = metadata.kind === "subagent" || relative.split(path.sep).length > 1;
-	if (child) result.excluded_children.push({ ...record, reason: "subagent session is not an automatic root resume candidate" });
-	else result.candidates.push(record);
-}
-
 function deduplicate(records) {
 	const chosen = new Map();
 	for (const record of records) {
@@ -532,7 +441,10 @@ function main() {
 		codex: discoverCodex(project, storagePath("ERECT_CONTEXT_CODEX_HOME", path.join(userHome, ".codex"))),
 		claude: discoverClaude(project, storagePath("ERECT_CONTEXT_CLAUDE_HOME", path.join(userHome, ".claude"))),
 		grok: discoverGrok(project, storagePath("ERECT_CONTEXT_GROK_HOME", path.join(userHome, ".grok"))),
-		gemini: discoverGemini(project, storagePath("ERECT_CONTEXT_GEMINI_HOME", path.join(userHome, ".gemini"))),
+		...discoverGoogleContexts(project,
+			storagePath("ERECT_CONTEXT_GEMINI_HOME", path.join(userHome, ".gemini")),
+			storagePath("ERECT_CONTEXT_AGY_HOME", path.join(userHome, ".gemini", "antigravity-cli")),
+			{ statState, provider, unreadableProvider, makeRecord, sameProject, MAX_FILES, boundedJson, errorText, boundedJsonl, warning }),
 	};
 	const candidates = deduplicate(Object.values(providers).flatMap((item) => item.candidates));
 	const excludedChildren = deduplicate(Object.values(providers).flatMap((item) => item.excluded_children));

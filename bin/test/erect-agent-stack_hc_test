@@ -122,12 +122,11 @@ check grep -q '^dry-run: planned-created' <<<"$out"
 check test ! -s "$T/calls"
 check test ! -e "$T/state"
 
-# 8. Outside both the Herdr TUI and herdr-core the tool refuses; ERECT_BACKEND=hc opts in.
+# 8. Core is the default outside a terminal, even with an inherited legacy marker.
 reset; save_record
-HC_TERMINAL_SOCKET='' run "$project"
-check test "$rc" -eq 78
-HC_TERMINAL_SOCKET='' ERECT_BACKEND=hc run --dry-run "$project"
+HC_TERMINAL_SOCKET='' HERDR_ENV=1 run --dry-run --json "$project"
 check test "$rc" -eq 0
+check test "$(jq -r .backend <<<"$out")" = herdr-core
 
 # 9. A project whose agent still runs in the Herdr TUI is not launched again in herdr-core.
 reset; save_record; echo '{"spaces":[]}' >"$T/app.json"

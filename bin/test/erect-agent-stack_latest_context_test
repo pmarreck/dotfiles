@@ -18,6 +18,7 @@ export ERECT_CONTEXT_CODEX_HOME="$fixtures/codex"
 export ERECT_CONTEXT_CLAUDE_HOME="$fixtures/claude"
 export ERECT_CONTEXT_GROK_HOME="$fixtures/grok"
 export ERECT_CONTEXT_GEMINI_HOME="$fixtures/gemini"
+export ERECT_CONTEXT_AGY_HOME="$fixtures/agy"
 export ERECT_STATE_DIR="$tmp/state-must-not-exist"
 export ERECT_HERDR="$tmp/herdr-must-not-run"
 export HERDR_ENV=''
@@ -183,6 +184,33 @@ check jq -e '
 	.status == "none" and .latest == null and
 	([.providers[].status] | unique) == ["missing"]
 ' "$tmp/out"
+
+# Antigravity's stored workspace URI preserves spaces and identifies the root
+# conversation even when a newer child exists. It can drive a core restore.
+mkdir -p "$ERECT_CONTEXT_AGY_HOME/conversations"
+node --input-type=module - "$ERECT_CONTEXT_AGY_HOME" "$project" <<'JS'
+import { DatabaseSync } from 'node:sqlite';
+import { writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [home, project] = process.argv.slice(2);
+const db = new DatabaseSync(`${home}/conversation_summaries.db`);
+db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)');
+const add = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)');
+for (const depth of [0, 1]) {
+	const id = `00000000-0000-0000-0000-00000000000${depth}`;
+	add.run(id, JSON.stringify([pathToFileURL(project).href]), `2026-12-02 15:00:0${depth}.123456789+00:00`, '', depth);
+	writeFileSync(`${home}/conversations/${id}.db`, 'fixture');
+}
+db.close();
+JS
+run_json "$project"
+check test "$status" = 0
+check jq -e '.latest.backend == "agy" and .latest.session_id == "00000000-0000-0000-0000-000000000000" and .excluded_children[0].backend == "agy"' "$tmp/out"
+printf '#!%s\nprintf "{\\\"terminals\\\":[]}\\n"\n' "$(command -v bash)" > "$tmp/hc"
+chmod +x "$tmp/hc"
+ERECT_HC="$tmp/hc" ERECT_HERDR_APP="$tmp/no-window" "$tool" --resume-latest --dry-run --json "$project" >"$tmp/restore.out" 2>"$tmp/restore.err"
+check test "$?" = 0
+check jq -e '.outcome=="planned-created" and .backend=="herdr-core" and .agent=="agy" and .mode=="resume"' "$tmp/restore.out"
 
 # Discovery options cannot smuggle launch behavior into the read-only mode.
 "$tool" --latest-context --fresh "$project" >"$tmp/mixed.out" 2>"$tmp/mixed.err"

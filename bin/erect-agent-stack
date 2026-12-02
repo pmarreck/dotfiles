@@ -6,8 +6,8 @@ _eas_help() {
  cat <<'EOF'
 usage: erect-agent-stack [OPTIONS] PROJECT
 Create/reuse a Herdr workspace and unrestricted agent at PROJECT (or ~/Code/NAME).
-Requires the intended Herdr session (HERDR_ENV=1), or a herdr-core terminal
-(HC_TERMINAL_SOCKET; ERECT_BACKEND=hc elsewhere), plus jq and coreutils on PATH.
+Uses herdr-core by default, plus jq and coreutils on PATH.
+Set ERECT_BACKEND=tui for an explicitly selected legacy Herdr TUI session.
 Under herdr-core the agent starts in the project's Herdr app space when a window is
 open (else `hc run --no-parent`); herdr-core reports no native session ID.
 New workspaces receive AI and CLI tabs; existing custom tabs are preserved.
@@ -18,6 +18,7 @@ New workspaces receive AI and CLI tabs; existing custom tabs are preserved.
                      otherwise default Claude. Subscription login is supported.
   --fresh            Start fresh if no live agent; never replace a live one.
   --resume ID        Resume this exact native conversation.
+  --resume-latest    Discover and resume the newest project conversation across harnesses.
   --continue         Explicitly resume latest in this directory (weaker identity).
   --model NAME       Model for a new or resumed launch, passed to the backend's --model.
   --name NAME        Explicit Herdr name; collisions fail rather than rename it.
@@ -72,6 +73,7 @@ _eas_record_json() {
 # The launch to make when no agent is live: the saved exact ID by default, else the
 # operator's explicit --fresh, --continue or --resume. Uses and sets the caller's locals.
 _eas_choose_launch() {
+ if [ "$mode" = latest ]; then _eas_latest_launch || return $?; fi
  if [ -z "$agent" ]; then
   if [ -n "$saved" ]; then agent="$(printf '%s' "$saved" | jq -r '.agent')"; else agent=claude; fi
  fi
@@ -87,6 +89,7 @@ _eas_choose_launch() {
   return 69
  fi
 }
+source "$(dirname "${BASH_SOURCE[0]}")/src/erect-agent-stack-resume.bash"
 # Each backend's unrestricted launch arguments for the chosen mode, into the caller's args.
 _eas_agent_args() {
  case "$agent" in
@@ -180,8 +183,8 @@ _eas_hc_launch() {
   # The project's existing space (matched by folder), so a relaunch joins it.
   spaces="$(_eas_app ls 2>/dev/null)" || spaces=''
   space="$(printf '%s' "$spaces" | jq -r --arg d "$dir" '[.spaces[]? | select(.folder==$d)][0].id // empty' 2>/dev/null)"
+  [ "$mode" != resume ] || requested_id="$resume_id"
   if [ "$dry" = 0 ]; then
-   [ "$mode" = resume ] && requested_id="$resume_id"
    record="$(_eas_record_json "$dir" "$agent" "$requested_id" "" "" "" "" "$name" "$mode" starting)" || return 74
    _eas_write_record || return 74
    if [ -n "$spaces" ] && [ -n "$space" ]; then
@@ -252,6 +255,7 @@ erect-agent-stack() (
     shift 2 ;;
    --fresh) mode=fresh; launch_option=1; shift ;;
    --continue) mode='continue'; launch_option=1; shift ;;
+   --resume-latest) mode=latest; launch_option=1; shift ;;
    --checker) checker=1; launch_option=1; shift ;;
    --dry-run) dry=1; launch_option=1; shift ;;
    --json) json=1; shift ;;
@@ -287,12 +291,12 @@ erect-agent-stack() (
  else
   resume_id=""
  fi
- # The Herdr TUI inside its session; herdr-core inside one of its terminals or on request.
- local hc_mode=0
- if [ "${HERDR_ENV:-}" != 1 ]; then
-  if [ -n "${HC_TERMINAL_SOCKET:-}" ] || [ "${ERECT_BACKEND:-}" = hc ]; then hc_mode=1
-  else _eas_error 'run inside the intended Herdr session or a herdr-core terminal'; return 78; fi
- fi
+ local hc_mode=1
+ case "${ERECT_BACKEND:-hc}" in
+  hc) ;;
+  tui) [ "${HERDR_ENV:-}" = 1 ] || { _eas_error 'legacy TUI mode requires its session'; return 78; }; hc_mode=0 ;;
+  *) _eas_error 'ERECT_BACKEND must be hc or tui'; return 64 ;;
+ esac
  if [ "$hc_mode" = 1 ]; then
   command -v "${ERECT_HC:-hc}" >/dev/null && command -v jq >/dev/null && command -v sha256sum >/dev/null || { _eas_error 'requires hc, jq and sha256sum'; return 78; }
  elif ! command -v "${ERECT_HERDR:-herdr}" >/dev/null || ! command -v jq >/dev/null || ! command -v sha256sum >/dev/null; then
