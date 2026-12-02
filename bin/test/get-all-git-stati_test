@@ -35,6 +35,7 @@ make_repo_with_remote "$FIXT/alpha" "$REMOTES/alpha.git" >/dev/null 2>&1
 make_repo_with_remote "$FIXT/beta"  "$REMOTES/beta.git"  >/dev/null 2>&1
 make_repo_with_remote "$DIRTY/gamma" "$REMOTES/gamma.git" >/dev/null 2>&1
 make_repo_with_remote "$DEFAULT_HOME/Code/defaulted" "$REMOTES/defaulted.git" >/dev/null 2>&1
+make_repo_with_remote "$DEFAULT_HOME/Code/group/nested" "$REMOTES/nested.git" >/dev/null 2>&1
 make_repo_with_remote "$DEFAULT_HOME/not-code/excluded" "$REMOTES/excluded.git" >/dev/null 2>&1
 make_repo_with_remote "$SECOND_ROOT/path with spaces" "$REMOTES/spaces.git" >/dev/null 2>&1
 echo "modified content" > "$DIRTY/gamma/a"
@@ -90,15 +91,28 @@ else
 	((fails++))
 fi
 
-# Test 5: no roots defaults to ~/Code, never bare $HOME
+# Test 5: no roots lists direct projects under ~/Code.
 ((tests++))
-echo "Testing: default root is HOME/Code only..."
+echo "Testing: default root lists direct projects under HOME/Code..."
 out=$(HOME="$DEFAULT_HOME" "$GAGS" 2>/dev/null)
-if [[ "$out" == *"$DEFAULT_HOME/Code/defaulted"* ]] && [[ "$out" != *"$DEFAULT_HOME/not-code/excluded"* ]]; then
+if [[ "$out" == *"$DEFAULT_HOME/Code/defaulted"* ]] &&
+	[[ "$out" != *"$DEFAULT_HOME/Code/group/nested"* ]] &&
+	[[ "$out" != *"$DEFAULT_HOME/not-code/excluded"* ]]; then
 	echo "✓ Test passed: default scan is scoped to HOME/Code"
 else
 	echo "✗ Test failed: default scan escaped HOME/Code or missed its repo" >&2
 	echo "  Output: $out" >&2
+	((fails++))
+fi
+
+# Naming a group explicitly can still find nested working trees.
+((tests++))
+echo "Testing: named root may discover a nested working tree..."
+out=$(HOME="$DEFAULT_HOME" "$GAGS" --root "$DEFAULT_HOME/Code/group" 2>/dev/null)
+if [[ "$out" == *"$DEFAULT_HOME/Code/group/nested"* ]]; then
+	echo "✓ Test passed: nested working tree appears"
+else
+	echo "✗ Test failed: nested working tree missing, got: $out" >&2
 	((fails++))
 fi
 

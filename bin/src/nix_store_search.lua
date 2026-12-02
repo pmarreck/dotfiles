@@ -21,6 +21,8 @@
 -- A simple rg stage's single-quoted positional pattern is recognized before splitting.
 
 local M = {}
+local source = debug.getinfo(1, "S").source:sub(2)
+local walk = dofile((source:match("^(.*)/") or ".") .. "/search_walk.lua")
 
 local function set(list)
 	local s = {}
@@ -252,7 +254,7 @@ function M.check_command(text, cwd)
 			if reason then return reason end
 		end
 	end
-	return nil
+	return nil, walk.check_command(table.concat(scripts, "\n"), cwd, os.getenv("HOME"), M.normalize)
 end
 
 -- Claude Code's Grep tool searches PATH (default: the session cwd).
@@ -276,19 +278,21 @@ end
 
 local function main(argv)
 	local mode = argv[1]
-	local reason
+	local reason, home_reason
 	if mode == "command" then
-		reason = M.check_command(io.read("*a"), argv[2])
+		reason, home_reason = M.check_command(io.read("*a"), argv[2])
 	elseif mode == "grep" then
 		reason = M.check_grep(argv[2], argv[3])
+		home_reason = walk.check_tool(argv[2], nil, argv[3], os.getenv("HOME"), M.normalize)
 	elseif mode == "glob" then
 		reason = M.check_glob(argv[2], argv[3], argv[4])
+		home_reason = walk.check_tool(argv[2], argv[3], argv[4], os.getenv("HOME"), M.normalize)
 	else
 		io.stderr:write("usage: nix_store_search.lua command [CWD] | grep PATH [CWD] | glob PATH PATTERN [CWD]\n")
 		os.exit(2)
 	end
-	if reason then
-		print(reason)
+	if reason or home_reason then
+		print(reason or ("home: " .. home_reason))
 		os.exit(1)
 	end
 	os.exit(0)

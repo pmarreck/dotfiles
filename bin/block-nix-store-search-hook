@@ -7,6 +7,8 @@
 # directory, or a plain listing of it, including inside ssh, sudo and bash -c.
 # Such a walk saturates the disk for minutes to hours and finds nothing a
 # targeted query cannot. Searching inside one resolved store path is allowed.
+# Home and ~/Code walks require a traversal cap of two levels. A wildcard
+# expanding those roots spends part of the same cap before traversal begins.
 # bin/src/nix_store_search.lua holds the rules and explains why bin/rg's PATH
 # wrapper is not enough on its own.
 #
@@ -52,7 +54,11 @@ esac
 case $rc in
 	0) exit 0 ;;
 	1)
-		echo "BLOCKED: this would search the whole Nix store ($reason). Walking /nix/store saturates the disk for minutes to hours and finds nothing a targeted query cannot. Resolve the exact store path instead (nix path-info, nix eval --raw INSTALLABLE.outPath, nix-store --query --references or --referrers, readlink -f \"\$(command -v TOOL)\", or nix-store --print-fixed-path for a predicted source copy) and search inside that one directory. If a whole-store search is ever truly needed, ask Peter to run it himself." >&2
+		if [[ "$reason" == "home: "* ]]; then
+			echo "BLOCKED: this would walk more than depth 2 from home or ~/Code (${reason#home: }). Use a real traversal depth limit, or search inside one named directory. With a wildcard selecting direct children, use depth 1 per match. A limit on printed output does not cap traversal." >&2
+		else
+			echo "BLOCKED: this would search the whole Nix store ($reason). Walking /nix/store saturates the disk for minutes to hours and finds nothing a targeted query cannot. Resolve the exact store path instead (nix path-info, nix eval --raw INSTALLABLE.outPath, nix-store --query --references or --referrers, readlink -f \"\$(command -v TOOL)\", or nix-store --print-fixed-path for a predicted source copy) and search inside that one directory. If a whole-store search is ever truly needed, ask Peter to run it himself." >&2
+		fi
 		exit 2
 		;;
 	*)

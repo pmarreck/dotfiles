@@ -5,6 +5,7 @@
 # ordinary invocations cannot use the store as a search root. The emergency
 # escape hatch requires actual sudo provenance—not merely an already-root
 # shell—and remains intentionally loud.
+# Home and ~/Code traversal is limited to two levels.
 
 set -u
 
@@ -80,14 +81,20 @@ is_nix_store_path() {
 	[[ "$resolved" == "$NIX_STORE" ]]
 }
 
-is_home_root() {
+is_home_or_code_root() {
 	local path="$1"
-	local resolved home_resolved
+	local resolved
 
 	[[ -d "$path" ]] || return 1
 	resolved="$(canonical_path "$path")" || return 1
-	home_resolved="$(canonical_path "$GUARDED_HOME")" || return 1
-	[[ "$resolved" == "$home_resolved" ]]
+	if [[ -z "$home_resolved" ]]; then
+		home_resolved="$(canonical_path "$GUARDED_HOME")" || return 1
+		code_resolved="$home_resolved/Code"
+		if [[ -L "$code_resolved" ]]; then
+			code_resolved="$(canonical_path "$code_resolved")"
+		fi
+	fi
+	[[ "$resolved" == "$home_resolved" || "$resolved" == "$code_resolved" ]]
 }
 
 # Parse only enough of ripgrep's CLI grammar to distinguish patterns from path
@@ -140,7 +147,7 @@ collect_rg_search_roots() {
 				--context-separator | --dfa-size-limit | --engine | \
 				--field-context-separator | --field-match-separator | \
 				--hostname-bin | --hyperlink-format | --ignore-file | \
-				--max-depth | --max-filesize | --path-separator | --pre | \
+				-d | --max-depth | --maxdepth | --max-filesize | --path-separator | --pre | \
 				--pre-glob | --regex-size-limit | --sort | --sortr | \
 				--type-add | --type-clear)
 					consume_next=option
@@ -435,7 +442,7 @@ print_refusal() {
 			printf 'Resolve one exact derivation/source path through Nix metadata and search only that bounded directory.\n' >&2
 			;;
 		home)
-			printf 'Traversing the entire home directory is too exhaustive for this workstation.\n' >&2
+			printf 'Walking home or ~/Code requires a traversal limit of depth 2 or less.\n' >&2
 			printf 'Use fsearch --cli with the existing index instead:\n' >&2
 			printf '  fsearch --cli --path "%s" --search PATTERN\n' "$GUARDED_HOME" >&2
 			printf 'Or narrow this command to one specific directory beneath home.\n' >&2
@@ -484,11 +491,18 @@ case "$INVOKED_AS" in
 	bfs) collect_bfs_search_roots "$@" ;;
 esac
 
+home_resolved='' code_resolved=''
+bounded=''
 for root in "${GUARD_ROOTS[@]}"; do
 	root_kind=''
 	if is_nix_store_path "$root"; then
 		root_kind=nix-store
-	elif is_home_root "$root"; then
+	elif is_home_or_code_root "$root"; then
+		if [[ -z "$bounded" ]] && command -v luajit >/dev/null 2>&1; then
+			depth=$(luajit "${BASH_SOURCE[0]%/*}/src/search_walk.lua" "$INVOKED_AS" "$@")
+			if [[ "$depth" =~ ^[012]$ ]]; then bounded=yes; else bounded=no; fi
+		fi
+		[[ "$bounded" != yes ]] || continue
 		root_kind=home
 	else
 		continue

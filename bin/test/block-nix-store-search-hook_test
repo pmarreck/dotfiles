@@ -97,7 +97,7 @@ bash_case "rg for the text nix/store"             "rg 'nix/store' src/"         
 bash_case "grep without recursion"                'grep nix/store notes.txt'                          ALLOWED
 bash_case "grep without recursion names the store" 'grep -i zlib /nix/store'                          ALLOWED
 bash_case "grep -r here"                          'grep -r foo .'                                     ALLOWED
-bash_case "du of a home directory"                'du -sh ~/Code'                                     ALLOWED
+bash_case "du of one project"                     'du -sh ~/Code/one-project'                         ALLOWED
 bash_case "ls /"                                  'ls /'                                              ALLOWED
 bash_case "heredoc data to cat"                   $'cat <<EOF\nfind /nix/store -name x\nEOF'          ALLOWED
 bash_case "comment"                               'echo done  # find /nix/store'                      ALLOWED
@@ -153,6 +153,38 @@ tool_case "Glob inside one store path"            Glob ''                 '/nix/
 tool_case "Glob from /nix into the store"         Glob /nix               'store/*/lib'             BLOCKED
 tool_case "Glob in a project"                     Glob /home/x/proj       '**/*.lua'                ALLOWED
 tool_case "Read is not checked"                   Read /nix/store         ''                        ALLOWED
+
+HOME=/home/walk-test bash_case "find home at depth 2" 'find ~ -maxdepth 2 -type d' ALLOWED
+HOME=/home/walk-test bash_case "find home at depth 3" 'find ~ -maxdepth 3 -type d' BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "find home without a cap" 'find ${HOME} -type d' BLOCKED
+HOME=/home/walk-test bash_case "later find depth can widen the walk" 'find ~ -maxdepth 2 -maxdepth 3' BLOCKED
+HOME=/home/walk-test bash_case "rg caps Code at depth 2" 'rg -n --max-depth=2 needle "$HOME/Code/"' ALLOWED
+HOME=/home/walk-test bash_case "rg walks Code without a cap" 'rg needle "$HOME/Code/"' BLOCKED
+HOME=/home/walk-test bash_case "rg literal regex can mention Code" 'rg -n "/home/walk-test/Code" one-file' ALLOWED
+HOME=/home/walk-test bash_case "rg Code wildcard uses one level" 'rg -d 1 needle ~/Code/*' ALLOWED
+HOME=/home/walk-test bash_case "rg grouped option can set a real cap" 'rg -nd1 needle ~/Code/*' ALLOWED
+HOME=/home/walk-test bash_case "rg glob argument cannot set a cap" 'rg -gd1 needle ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "rg depth after option terminator is a pattern" 'rg -- --max-depth=1 ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "rg Code wildcard plus depth 2 goes too far" 'rg -d 2 needle ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "rg Code wildcard has no cap" 'rg needle ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "rg globstar has no fixed prefix depth" 'rg -d0 needle ~/Code/**/src' BLOCKED
+HOME=/home/walk-test bash_case "glob wrapper exposes Code wildcard" 'glob rg needle ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "du output depth does not bound the walk" 'du --max-depth=0 "$HOME/Code"' BLOCKED
+HOME=/home/walk-test bash_case "tree -L stops descent" 'tree -L 2 "$HOME/Code"' ALLOWED
+HOME=/home/walk-test bash_case "tree with no cap walks Code" 'tree "$HOME/Code"' BLOCKED
+HOME=/home/walk-test bash_case "implicit home walk" 'find . -type f' BLOCKED '' /home/walk-test
+HOME=/home/walk-test bash_case "relative route to Code" 'fd -d 3 needle ..' BLOCKED '' /home/walk-test/Code/hulk
+HOME=/home/walk-test bash_case "cd into Code, then walk" 'cd "$HOME/Code" && rg needle' BLOCKED
+HOME=/home/walk-test bash_case "nested shell walk of Code" 'bash -c "du -sh ~/Code"' BLOCKED
+HOME=/home/walk-test bash_case "implicit Code walk with redirected output" 'rg needle >results' BLOCKED '' /home/walk-test/Code
+HOME=/home/walk-test bash_case "conditional cannot hide Code walk" 'if test -d ~/Code; then du -sh ~/Code; fi' BLOCKED
+HOME=/home/walk-test bash_case "workdir Code with named project" 'rg needle ./named-repo' ALLOWED '' /home/walk-test/Code
+HOME=/home/walk-test bash_case "Code cwd reading piped stdin" 'git status --short | rg needle' ALLOWED '' /home/walk-test/Code
+HOME=/home/walk-test bash_case "ordinary listing of Code" 'ls ~/Code' ALLOWED
+HOME=/home/walk-test bash_case "recursive listing of Code" 'ls -R ~/Code' BLOCKED
+HOME=/home/walk-test tool_case "native Grep on home" Grep /home/walk-test needle BLOCKED
+HOME=/home/walk-test tool_case "native Glob on Code" Glob /home/walk-test/Code '**/*.lua' BLOCKED
+HOME=/home/walk-test tool_case "native Grep on project" Grep named-repo needle ALLOWED /home/walk-test/Code
 
 # --- Codex input through codex-bash-safety-hook has no tool_name ---
 check "Codex-shaped store search" '{"hook_event_name":"PreToolUse","tool_input":{"command":"find /nix/store -name x"}}' BLOCKED

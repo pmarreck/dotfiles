@@ -10,6 +10,9 @@ Options:
   --root ROOT  Scan ROOT instead of the default ~/Code; repeatable.
   -h, --help   Show this help.
   --about      Print a one-line description.
+
+Home and ~/Code are limited to two levels. Name a directory inside
+either root to look for nested working trees.
 EOF
 }
 
@@ -17,7 +20,7 @@ get_all_git_stati() {
 	[[ -n "${EDIT:-}" ]] && unset EDIT && edit_function "${FUNCNAME[0]}" "${BASH_SOURCE[0]}" && return
 	local roots=()
 	local fd_bin
-	local root
+	local root canonical_root home_root code_root depth
 	local status=0
 
 	while (( $# > 0 )); do
@@ -62,6 +65,8 @@ get_all_git_stati() {
 		printf 'Error: get-all-git-stati requires get_git_status on PATH.\n' >&2
 		return 2
 	fi
+	home_root="$(cd -- "$HOME" >/dev/null 2>&1 && pwd -P)" || home_root=''
+	code_root="$(cd -- "$HOME/Code" >/dev/null 2>&1 && pwd -P)" || code_root=''
 
 	for root in "${roots[@]}"; do
 		if [[ ! -d "$root" ]]; then
@@ -69,9 +74,17 @@ get_all_git_stati() {
 			status=1
 			continue
 		fi
+		canonical_root="$(cd -- "$root" >/dev/null && pwd -P)" || {
+			status=1
+			continue
+		}
+		depth=12
+		if [[ "$canonical_root" == "$home_root" || "$canonical_root" == "$code_root" ]]; then
+			depth=2
+		fi
 		"$fd_bin" '.git' "$root" --base-directory "$root" \
 			--glob --type d --one-file-system --show-errors --absolute-path \
-			--hidden --threads 4 --no-follow --prune --max-depth 12 --min-depth 0 \
+			--hidden --threads 4 --no-follow --prune --max-depth "$depth" --min-depth 0 \
 			--exclude '*com~apple~CloudDocs*' --exclude '*/Library/CloudStorage*' \
 			--exec get_git_status || status=1
 	done

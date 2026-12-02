@@ -15,6 +15,8 @@ tmp="$(mktemp -d --tmpdir rg_guard_test.XXXXXX)"
 fake_bin="$tmp/bin"
 safe_root="$tmp/safe"
 mkdir -p "$fake_bin" "$safe_root"
+walk_home="$tmp/walk-home"
+mkdir -p "$walk_home/Code/project"
 ln -s /nix/store "$tmp/store-link"
 ln -s "$HOME" "$tmp/home-link"
 real_bash="$(readlink -f "$(command -v bash)" 2>/dev/null || :)"
@@ -40,6 +42,7 @@ chmod +x "$fake_bin/rg"
 ln -s rg "$fake_bin/find"
 ln -s rg "$fake_bin/fd"
 ln -s rg "$fake_bin/bfs"
+ln -s "$(command -v luajit)" "$fake_bin/luajit"
 printf '/nix/store\0' >"$tmp/files0-store"
 
 test_path="$fake_bin:/run/current-system/sw/bin:/usr/bin:/bin"
@@ -101,6 +104,30 @@ expect "a directory symlink resolving to home is also blocked" 77 '' 'Use fsearc
 
 expect "a specific directory beneath home remains searchable" 0 'delegated:rg' '' \
 	env PATH="$test_path" "$guard" needle "$HOME/dotfiles"
+
+expect "rg allows depth 2 from the fixture home" 0 'delegated:rg' '' \
+	env HOME="$walk_home" PATH="$test_path" "$guard" --max-depth=2 needle "$walk_home"
+
+expect "rg blocks depth 3 from the fixture home" 77 '' 'depth 2' \
+	env HOME="$walk_home" PATH="$test_path" "$guard" -d 3 needle "$walk_home"
+
+expect "rg blocks unbounded Code searches" 77 '' 'depth 2' \
+	env HOME="$walk_home" PATH="$test_path" "$guard" needle "$walk_home/Code"
+
+expect "rg allows depth 2 from Code" 0 'delegated:rg' '' \
+	env HOME="$walk_home" PATH="$test_path" "$guard" -d2 needle "$walk_home/Code"
+
+expect "rg allows unbounded searches in a single named project" 0 'delegated:rg' '' \
+	env HOME="$walk_home" PATH="$test_path" "$guard" needle "$walk_home/Code/project"
+
+expect "find allows depth 2 from Code" 0 'delegated:find' '' \
+	env HOME="$walk_home" PATH="$test_path" "$find_guard" "$walk_home/Code" -maxdepth 2 -type d
+
+expect "fd allows depth 2 from Code" 0 'delegated:fd' '' \
+	env HOME="$walk_home" PATH="$test_path" "$fd_guard" --max-depth=2 needle "$walk_home/Code"
+
+expect "bfs allows depth 2 from Code" 0 'delegated:bfs' '' \
+	env HOME="$walk_home" PATH="$test_path" "$bfs_guard" "$walk_home/Code" -maxdepth 2 -type d
 
 expect "a single Nix-store-backed symlinked file remains safe" 0 'arg=</etc/os-release>' '' \
 	env PATH="$test_path" "$guard" needle /etc/os-release
