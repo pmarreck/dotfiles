@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # datetime: print the current date and time, or the time a Unix epoch value
-# names, as "YYYY-MM-DD HH:MM:SS" or as RFC 3339 with nanoseconds. Uses GNU
-# date (gdate when present). Run with --help.
+# names, as "YYYY-MM-DD HH:MM:SS" or as RFC 3339 with nanoseconds. Epoch values
+# come from an argument or from stdin, one per line. Uses GNU date (gdate when
+# present). Run with --help.
 
 _datetime_help() {
 	cat <<'EOF'
-Usage: datetime [--rfc3339] [--from-epoch[-UNIT] VALUE]
+Usage: datetime [--rfc3339] [--from-epoch[-UNIT] [VALUE]]
 
 Print the current local date and time, or the time a Unix epoch value names.
 
@@ -14,8 +15,8 @@ Output:
   --rfc3339    2026-12-04T12:25:39.923061183-05:00
                (%Y-%m-%dT%H:%M:%S.%N%:z: nanoseconds and a numeric UTC offset)
 
-Input, at most one; VALUE is digits with an optional fraction, and a leading
-minus sign means before 1970:
+Input, at most one option; VALUE is digits with an optional fraction, and a
+leading minus sign means before 1970:
   --from-epoch VALUE                 seconds, e.g. 1796405139.923061183
   --from-epoch-ms VALUE              milliseconds, e.g. 1796405139923.061183
                                      (alias --from-epoch-milliseconds)
@@ -27,6 +28,12 @@ minus sign means before 1970:
   for GNU date (--date=@SECONDS.FRACTION); digits finer than a nanosecond are
   dropped.
 
+  Stdin: give VALUE as - or @stdin, or give no VALUE at all (nothing follows
+  the option, or the next argument is another option), and the values are read
+  from stdin, one per line, each printing one line. Surrounding whitespace is
+  ignored; an empty line, a bad value or no input at all is an error, and then
+  nothing is printed.
+
   -h, --help   show this help
   --about      describe this command in one line
 
@@ -34,11 +41,15 @@ Examples:
   datetime --rfc3339
   datetime --from-epoch 1796405139.923061183 --rfc3339
   datetime --from-epoch-ms 1796405139923
+  echo 1796405139923 | datetime --from-epoch-ms --rfc3339
+  jq -r '.[].ts' events.json | datetime --from-epoch-ns -
 EOF
 }
 
 # Exact decimal seconds for VALUE in units of 10^-PLACES seconds: the decimal
-# point moves left by PLACES digits, so no floating point is involved.
+# point moves left by PLACES digits, so no floating point is involved. Sets
+# _datetime_seconds (the caller declares it local) rather than printing, so a
+# stream of stdin values needs no subshell per line. Returns 1 for a bad value.
 _datetime_epoch_seconds() {
 	local value="$1" places="$2" sign int frac
 	[[ $value =~ ^(-?)([0-9]+)(\.([0-9]+))?$ ]] || return 1
@@ -49,12 +60,19 @@ _datetime_epoch_seconds() {
 		int=${int:0:${#int}-places}
 	fi
 	int=${int#"${int%%[!0]*}"}
-	printf '%s%s%s\n' "$sign" "${int:-0}" "${frac:+.$frac}"
+	_datetime_seconds="$sign${int:-0}${frac:+.$frac}"
+}
+
+# _datetime_bad_value OPTION VALUE [WHERE]: the message for a malformed value.
+_datetime_bad_value() {
+	printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183; got %s%s\n' \
+		"$1" "'$2'" "${3:+ on $3}" >&2
 }
 
 datetime() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
-	local format='+%Y-%m-%d %H:%M:%S' arg name value digits='' given='' seconds datebin
+	local format='+%Y-%m-%d %H:%M:%S' arg name value digits='' given='' from_stdin=0
+	local _datetime_seconds='' datebin line n=0 stamps=()
 	while (( $# )); do
 		arg=$1
 		shift
@@ -79,7 +97,8 @@ datetime() {
 				return 2
 				;;
 		esac
-		# An epoch option: its value follows "=" or is the next argument.
+		# An epoch option: its value follows "=" or is the next argument, unless
+		# that argument is another option (a negative value has a single dash).
 		if [ -n "$given" ]; then
 			printf 'datetime: give only one --from-epoch option (%s and %s)\n' "$given" "$name" >&2
 			return 2
@@ -87,18 +106,21 @@ datetime() {
 		given=$name
 		if [[ $arg == *=* ]]; then
 			value=${arg#*=}
-		elif (( $# )); then
+		elif (( $# )) && [[ $1 != --* ]]; then
 			value=$1
 			shift
 		else
-			printf 'datetime: %s needs a value (see --help)\n' "$name" >&2
-			return 2
+			value=-
 		fi
-		if ! seconds=$(_datetime_epoch_seconds "$value" "$digits"); then
-			printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183; got %s\n' \
-				"$name" "'$value'" >&2
-			return 2
-		fi
+		case $value in
+			- | @stdin) from_stdin=1 ;;
+			*)
+				if ! _datetime_epoch_seconds "$value" "$digits"; then
+					_datetime_bad_value "$name" "$value"
+					return 2
+				fi
+				;;
+		esac
 	done
 
 	datebin=$(type -P gdate || type -P date) || {
@@ -109,8 +131,26 @@ datetime() {
 		printf 'datetime: %s is not GNU date; install GNU coreutils (gdate)\n' "$datebin" >&2
 		return 1
 	fi
-	if [ -n "$given" ]; then
-		"$datebin" --date="@$seconds" "$format"
+
+	if (( from_stdin )); then
+		# Validate every line before printing any, so output is all or nothing.
+		while IFS= read -r line || [ -n "$line" ]; do
+			n=$((n + 1))
+			line=${line#"${line%%[![:space:]]*}"}
+			line=${line%"${line##*[![:space:]]}"}
+			if ! _datetime_epoch_seconds "$line" "$digits"; then
+				_datetime_bad_value "$given" "$line" "stdin line $n"
+				return 2
+			fi
+			stamps+=("@$_datetime_seconds")
+		done
+		if (( n == 0 )); then
+			printf 'datetime: %s found no value on stdin\n' "$given" >&2
+			return 2
+		fi
+		printf '%s\n' "${stamps[@]}" | "$datebin" --file=- "$format"
+	elif [ -n "$given" ]; then
+		"$datebin" --date="@$_datetime_seconds" "$format"
 	else
 		"$datebin" "$format"
 	fi
