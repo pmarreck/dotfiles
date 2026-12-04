@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Tests for kernel: facts read from a fixture /proc (KERNEL_PROC_ROOT), --version,
+# --json, taint decoding, missing optional files, the Linux-only refusal, and one
+# live check that --version matches uname -r on a Linux host.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+kernel="${KERNEL_CMD:-$root/bin/kernel}"
+T=$(mktemp -d "${TMPDIR:-/tmp}/kernel-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+is() { [[ $1 == "$2" ]] || { printf '  got:  %s\n  want: %s\n' "$1" "$2" >&2; return 1; }; }
+matches() { [[ $1 =~ $2 ]] || { printf '  got: %s\n' "$1" >&2; return 1; }; }
+export TZ=UTC0
+
+# make_proc DIR TAINTED: a /proc-like fixture.
+make_proc() {
+	local p="$1"
+	mkdir -p "$p/sys/kernel"
+	printf 'Linux\n' >"$p/sys/kernel/ostype"
+	printf '6.1.0-test\n' >"$p/sys/kernel/osrelease"
+	printf '#1 SMP PREEMPT_DYNAMIC test build\n' >"$p/sys/kernel/version"
+	printf 'aarch64\n' >"$p/sys/kernel/arch"
+	printf '%s\n' "$2" >"$p/sys/kernel/tainted"
+	printf 'Linux version 6.1.0-test (builder@host) (gcc (GCC) 13.2.0, GNU ld (GNU Binutils) 2.41) #1 SMP PREEMPT_DYNAMIC test build\n' >"$p/version"
+	printf 'cpu  1 2 3 4\nbtime 1796331050\nprocesses 42\n' >"$p/stat"
+	printf '90061.42 12345.67\n' >"$p/uptime"
+	printf 'a 1 0 - Live 0x0\nb 1 0 - Live 0x0\nc 1 0 - Live 0x0\n' >"$p/modules"
+	printf 'root=/dev/sda1 quiet\n' >"$p/cmdline"
+}
+run() { out=$(KERNEL_PROC_ROOT="$P" "$kernel" "$@" 2>"$T/err"); rc=$?; err=$(cat "$T/err"); }
+
+# --- Full report from a fixture ---
+P="$T/proc"; make_proc "$P" 12289
+run
+check is "$rc" 0
+check is "$err" ""
+check is "$out" "$(cat <<'EOF'
+name          Linux
+release       6.1.0-test
+build         #1 SMP PREEMPT_DYNAMIC test build
+architecture  aarch64
+compiler      gcc (GCC) 13.2.0, GNU ld (GNU Binutils) 2.41
+booted        2026-12-03T20:50:50+00:00
+uptime        1d 01h 01m 01s
+modules       3 loaded
+tainted       yes: P proprietary module, O out-of-tree module, E unsigned module
+command line  root=/dev/sda1 quiet
+EOF
+)"
+
+# --- --version, alone and with --json, in either order ---
+run --version; check is "$rc|$out" "0|6.1.0-test"
+run --version --json; check is "$out" '{"release":"6.1.0-test"}'
+run --json --version; check is "$out" '{"release":"6.1.0-test"}'
+
+# --- --json carries the same facts, typed ---
+run --json
+check is "$rc" 0
+check is "$(jq -cS . <<<"$out")" "$(jq -cS . <<'EOF'
+{"name":"Linux","release":"6.1.0-test","build":"#1 SMP PREEMPT_DYNAMIC test build",
+ "architecture":"aarch64","compiler":"gcc (GCC) 13.2.0, GNU ld (GNU Binutils) 2.41",
+ "booted":"2026-12-03T20:50:50+00:00","boot_epoch":1796331050,"uptime_seconds":90061,
+ "modules_loaded":3,"tainted":12289,"taint_flags":["P","O","E"],"command_line":"root=/dev/sda1 quiet"}
+EOF
+)"
+
+# --- Taint decoding: none, and a bit past the documented letters ---
+printf '0\n' >"$P/sys/kernel/tainted"
+run; check matches "$out" $'\ntainted +no\n'
+run --json; check is "$(jq -c '[.tainted, .taint_flags]' <<<"$out")" '[0,[]]'
+printf '%s\n' $(( (1 << 25) | (1 << 9) )) >"$P/sys/kernel/tainted"
+run; check matches "$out" $'\ntainted +yes: W kernel warning, bit 25\n'
+run --json; check is "$(jq -c '.taint_flags' <<<"$out")" '["W","bit25"]'
+
+# --- Missing optional facts are left out, without noise ---
+P="$T/sparse"; make_proc "$P" 0
+command rm -f -- "$P/stat" "$P/uptime" "$P/modules" "$P/cmdline" "$P/sys/kernel/arch"
+printf 'Linux version 6.1.0-test unusual shape\n' >"$P/version"
+run
+check is "$rc|$err" "0|"
+check matches "$out" "^name +Linux"$'\n'"release +6.1.0-test"
+check matches "$out" $'\narchitecture +'"$(uname -m)"$'\n'
+for absent in compiler booted uptime modules 'command line'; do
+	check test "$(printf '%s\n' "$out" | grep -c "^$absent ")" -eq 0
+done
+run --json
+check is "$(jq -c '[.compiler, .booted, .uptime_seconds, .modules_loaded, .command_line]' <<<"$out")" '[null,null,null,null,null]'
+
+# --- Not Linux: no osrelease means a clear refusal ---
+P="$T/empty"; mkdir -p "$P"
+run
+check is "$rc|$out" "1|"
+check matches "$err" "^kernel: only Linux is supported for now"
+run --version; check is "$rc" 1
+
+# --- Options ---
+P="$T/proc"
+run --bogus; check is "$rc" 2; check matches "$err" "unknown option: --bogus"
+run --help; check is "$rc" 0
+for option in --version --json --about --help; do check matches "$out" "$option"; done
+run --about; check is "$rc" 0; check is "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 1
+
+# --- Live: on Linux, --version is the running kernel's release ---
+if [ "$(uname -s)" = Linux ]; then
+	check is "$("$kernel" --version)" "$(uname -r)"
+else
+	"$kernel" --version >/dev/null 2>&1
+	check is "$?" 1
+fi
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# kernel: describe the running kernel (Linux only for now): its name, release,
+# build, architecture, compiler, boot time, uptime, loaded modules, taint flags
+# and command line. --version prints just the release. Run with --help.
+#
+# Everything is read from /proc (test seam: KERNEL_PROC_ROOT names another
+# directory laid out like /proc). Times use GNU date, gdate when present.
+set -u
+
+proc=${KERNEL_PROC_ROOT:-/proc}
+
+usage() {
+	cat <<'EOF'
+Usage: kernel [--version] [--json]
+
+Describe the running kernel. Linux only for now.
+
+  (default)    name, release, build, architecture, compiler, boot time,
+               uptime, loaded modules, taint flags and command line
+  --version    print only the kernel release, such as 6.18.66
+  --json       print the same facts as one JSON object (with --version:
+               {"release": ...})
+  -h, --help   show this help
+  --about      describe this command in one line
+EOF
+}
+
+json=0 version_only=0
+for arg in "$@"; do
+	case $arg in
+		-h | --help) usage; exit 0 ;;
+		--about) printf 'kernel: describe the running Linux kernel (release, build, architecture, boot time, uptime, modules, taint, command line)\n'; exit 0 ;;
+		--version) version_only=1 ;;
+		--json) json=1 ;;
+		*) printf 'kernel: unknown option: %s (see --help)\n' "$arg" >&2; exit 2 ;;
+	esac
+done
+
+# The first line of a /proc file, or nothing.
+first_line() { local line=''; IFS= read -r line 2>/dev/null <"$1"; printf '%s' "$line"; }
+
+release=$(first_line "$proc/sys/kernel/osrelease")
+if [ -z "$release" ]; then
+	printf 'kernel: only Linux is supported for now (no %s on this %s system)\n' \
+		"$proc/sys/kernel/osrelease" "$(uname -s 2>/dev/null || printf 'unknown')" >&2
+	exit 1
+fi
+
+if (( version_only )); then
+	if (( json )); then
+		jq -cn --arg release "$release" '{release: $release}'
+	else
+		printf '%s\n' "$release"
+	fi
+	exit 0
+fi
+
+name=$(first_line "$proc/sys/kernel/ostype")
+build=$(first_line "$proc/sys/kernel/version")
+arch=$(first_line "$proc/sys/kernel/arch")
+[ -n "$arch" ] || arch=$(uname -m 2>/dev/null)
+# /proc/version reads "Linux version REL (BUILDER) (COMPILER) #BUILD".
+compiler=$(first_line "$proc/version")
+case $compiler in
+	*") ("*") #"*) compiler=${compiler#*) (}; compiler=${compiler%%) #*} ;;
+	*) compiler='' ;;
+esac
+boot_epoch=''
+while read -r key value _; do
+	if [ "$key" = btime ]; then boot_epoch=$value; break; fi
+done 2>/dev/null <"$proc/stat"
+uptime_raw=$(first_line "$proc/uptime")
+uptime_seconds=${uptime_raw%%[. ]*}
+modules=''
+[ -r "$proc/modules" ] && modules=$(wc -l <"$proc/modules" | tr -d ' ')
+tainted=$(first_line "$proc/sys/kernel/tainted")
+cmdline=$(first_line "$proc/cmdline")
+
+booted=''
+if [[ $boot_epoch =~ ^[0-9]+$ ]]; then
+	datebin=$(type -P gdate || type -P date)
+	booted=$("$datebin" --date="@$boot_epoch" '+%Y-%m-%dT%H:%M:%S%:z' 2>/dev/null)
+fi
+uptime_text=''
+if [[ $uptime_seconds =~ ^[0-9]+$ ]]; then
+	s=$uptime_seconds
+	uptime_text=$(printf '%dd %02dh %02dm %02ds' $((s / 86400)) $((s % 86400 / 3600)) $((s % 3600 / 60)) $((s % 60)))
+fi
+# Taint bits and their letters, from the kernel's tainted-kernels documentation.
+taint_letters=(P F S R M B U D A W C I O E L K X T N J)
+taint_names=('proprietary module' 'module force-loaded' 'out-of-spec system' 'module force-unloaded'
+	'machine check' 'bad page' 'requested by userspace' 'kernel died (oops or BUG)' 'ACPI table overridden'
+	'kernel warning' 'staging driver' 'firmware bug workaround' 'out-of-tree module' 'unsigned module'
+	'soft lockup' 'live patched' 'auxiliary (distribution)' 'struct randomization' 'in-kernel test run'
+	'fwctl debug operation')
+taint_text='' taint_flags=()
+if [[ $tainted =~ ^[0-9]+$ ]]; then
+	if (( tainted == 0 )); then
+		taint_text='no'
+	else
+		parts=()
+		for ((bit = 0; bit < 63; bit++)); do
+			(( tainted >> bit & 1 )) || continue
+			if (( bit < ${#taint_letters[@]} )); then
+				taint_flags+=("${taint_letters[bit]}")
+				parts+=("${taint_letters[bit]} ${taint_names[bit]}")
+			else
+				taint_flags+=("bit$bit")
+				parts+=("bit $bit")
+			fi
+		done
+		taint_text="yes: $(IFS=,; printf '%s' "${parts[*]}" | sed 's/,/, /g')"
+	fi
+fi
+
+if (( json )); then
+	jq -n --arg name "$name" --arg release "$release" --arg build "$build" --arg arch "$arch" \
+		--arg compiler "$compiler" --arg booted "$booted" --arg boot_epoch "$boot_epoch" \
+		--arg uptime "$uptime_seconds" --arg modules "$modules" --arg tainted "$tainted" --arg cmdline "$cmdline" \
+		--arg flags "${taint_flags[*]+${taint_flags[*]}}" '
+		def num: if . == "" then null else tonumber end;
+		def str: if . == "" then null else . end;
+		{name: ($name | str), release: $release, build: ($build | str), architecture: ($arch | str),
+		 compiler: ($compiler | str), booted: ($booted | str), boot_epoch: ($boot_epoch | num),
+		 uptime_seconds: ($uptime | num), modules_loaded: ($modules | num), tainted: ($tainted | num),
+		 taint_flags: ($flags | split(" ") | map(select(. != ""))), command_line: ($cmdline | str)}'
+	exit 0
+fi
+
+line() { [ -n "$2" ] && printf '%-13s %s\n' "$1" "$2"; return 0; }
+line name "$name"
+line release "$release"
+line build "$build"
+line architecture "$arch"
+line compiler "$compiler"
+line booted "$booted"
+line uptime "$uptime_text"
+line modules "${modules:+$modules loaded}"
+line tainted "$taint_text"
+line 'command line' "$cmdline"

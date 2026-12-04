@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # Stand-in scripts and option names are literal text.
+# Tests for datetime: the default and RFC 3339 formats, epoch input in seconds,
+# milliseconds, microseconds and nanoseconds (exact decimal shifting, optional
+# fractions, negative values), option forms and order, errors, help, and the
+# GNU date preference. POSIX TZ strings (UTC0, EST+5) need no zone database.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+dt="${DATETIME:-$root/bin/datetime}"
+T=$(mktemp -d "${TMPDIR:-/tmp}/datetime-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T"' EXIT
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+run() { out=$("$dt" "$@" 2>"$T/err"); rc=$?; err=$(cat "$T/err"); }
+is() { [[ $1 == "$2" ]] || { printf '  got:  %s\n  want: %s\n' "$1" "$2" >&2; return 1; }; }
+matches() { [[ $1 =~ $2 ]] || { printf '  got: %s\n' "$1" >&2; return 1; }; }
+
+# --- Formats of the current time ---
+run
+check matches "$out" '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+run --rfc3339
+check matches "$out" '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}[+-][0-9]{2}:[0-9]{2}$'
+
+# --- The same instant in every unit, with and without fractions ---
+want='2026-12-04T17:25:39.923061183+00:00'
+export TZ=UTC0
+run --from-epoch 1796405139.923061183 --rfc3339; check is "$out" "$want"
+run --rfc3339 --from-epoch 1796405139.923061183; check is "$out" "$want"
+run --from-epoch=1796405139.923061183 --rfc3339; check is "$out" "$want"
+run --from-epoch-ms 1796405139923.061183 --rfc3339; check is "$out" "$want"
+run --from-epoch-milliseconds=1796405139923.061183 --rfc3339; check is "$out" "$want"
+run --from-epoch-µs 1796405139923061.183 --rfc3339; check is "$out" "$want"
+run --from-epoch-μs 1796405139923061.183 --rfc3339; check is "$out" "$want"   # Greek mu
+run --from-epoch-us 1796405139923061.183 --rfc3339; check is "$out" "$want"
+run --from-epoch-microseconds 1796405139923061.183 --rfc3339; check is "$out" "$want"
+run --from-epoch-ns 1796405139923061183 --rfc3339; check is "$out" "$want"
+run --from-epoch-nanoseconds=1796405139923061183 --rfc3339; check is "$out" "$want"
+# Without a fraction, and in the default format.
+run --from-epoch 1796405139 --rfc3339; check is "$out" '2026-12-04T17:25:39.000000000+00:00'
+run --from-epoch-ms 1796405139923 --rfc3339; check is "$out" '2026-12-04T17:25:39.923000000+00:00'
+run --from-epoch-ms 1796405139923; check is "$out" '2026-12-04 17:25:39'
+
+# --- Shifting edge cases ---
+run --from-epoch-ms 5 --rfc3339; check is "$out" '1970-01-01T00:00:00.005000000+00:00'
+run --from-epoch-ns 1 --rfc3339; check is "$out" '1970-01-01T00:00:00.000000001+00:00'
+run --from-epoch-ms 0001500 --rfc3339; check is "$out" '1970-01-01T00:00:01.500000000+00:00'
+run --from-epoch-ms -1500 --rfc3339; check is "$out" '1969-12-31T23:59:58.500000000+00:00'
+run --from-epoch -1.25 --rfc3339; check is "$out" '1969-12-31T23:59:58.750000000+00:00'
+# Digits finer than a nanosecond are dropped, not rounded.
+run --from-epoch-ns 1.9 --rfc3339; check is "$out" '1970-01-01T00:00:00.000000001+00:00'
+
+# --- The offset follows TZ ---
+TZ=EST+5 run --from-epoch 1796405139.923061183 --rfc3339
+check is "$out" '2026-12-04T12:25:39.923061183-05:00'
+
+# --- Errors: nothing on stdout, a message on stderr, status 2 ---
+for bad in abc 1. .5 1e3 1,5 '' '+5'; do
+	run --from-epoch "$bad"
+	check is "$rc/$out" "2/"
+	check matches "$err" "expects digits with an optional fraction"
+done
+run --from-epoch 1 --from-epoch-ms 2; check is "$rc" 2; check matches "$err" "only one --from-epoch option"
+run --from-epoch; check is "$rc" 2; check matches "$err" "needs a value"
+run --rfc3339=x; check is "$rc" 2; check matches "$err" "unknown option: --rfc3339=x"
+run --bogus; check is "$rc" 2; check matches "$err" "unknown option: --bogus"
+
+# --- Help and about ---
+run --help
+check is "$rc" 0
+for option in --rfc3339 --from-epoch --from-epoch-ms --from-epoch-milliseconds --from-epoch-µs \
+	--from-epoch-us --from-epoch-microseconds --from-epoch-ns --from-epoch-nanoseconds --about; do
+	check matches "$out" "(^|[^a-z-])$option([^a-z-]|$)"
+done
+run -h; check is "$rc" 0
+run --about; check is "$rc" 0; check is "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 1
+
+# --- GNU date: gdate first, then date; never a non-GNU date ---
+mkdir -p "$T/gnu" "$T/bsd"
+for tool in bash grep env basename; do ln -s "$(type -P "$tool")" "$T/gnu/$tool"; ln -s "$(type -P "$tool")" "$T/bsd/$tool"; done
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "date (GNU coreutils) 9.9"; exit 0; }\nprintf "gdate:%%s|" "$@"\n' >"$T/gnu/gdate"
+printf '#!/bin/sh\necho "date: should not run when gdate exists" >&2; exit 9\n' >"$T/gnu/date"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "usage: date [-jnRu]" >&2; exit 1; }\necho ran >&2; exit 9\n' >"$T/bsd/date"
+chmod +x "$T/gnu/gdate" "$T/gnu/date" "$T/bsd/date"
+out=$(PATH="$T/gnu" "$dt" --from-epoch-ms 1796405139923.061183 2>&1); rc=$?
+check is "$rc|$out" '0|gdate:--date=@1796405139.923061183|gdate:+%Y-%m-%d %H:%M:%S|'
+# The seconds handed to date are normalized: no leading zeros, a 0 before the point.
+out=$(PATH="$T/gnu" "$dt" --from-epoch-ms 0001500 2>&1)
+check is "$out" 'gdate:--date=@1.500|gdate:+%Y-%m-%d %H:%M:%S|'
+out=$(PATH="$T/gnu" "$dt" --from-epoch-ns 5 --rfc3339 2>&1)
+check is "$out" 'gdate:--date=@0.000000005|gdate:+%Y-%m-%dT%H:%M:%S.%N%:z|'
+out=$(PATH="$T/bsd" "$dt" 2>&1); rc=$?
+check is "$rc" 1
+check matches "$out" "is not GNU date"
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

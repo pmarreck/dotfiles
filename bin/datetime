@@ -1,8 +1,119 @@
 #!/usr/bin/env bash
+# datetime: print the current date and time, or the time a Unix epoch value
+# names, as "YYYY-MM-DD HH:MM:SS" or as RFC 3339 with nanoseconds. Uses GNU
+# date (gdate when present). Run with --help.
+
+_datetime_help() {
+	cat <<'EOF'
+Usage: datetime [--rfc3339] [--from-epoch[-UNIT] VALUE]
+
+Print the current local date and time, or the time a Unix epoch value names.
+
+Output:
+  (default)    2026-12-04 12:25:39
+  --rfc3339    2026-12-04T12:25:39.923061183-05:00
+               (%Y-%m-%dT%H:%M:%S.%N%:z: nanoseconds and a numeric UTC offset)
+
+Input, at most one; VALUE is digits with an optional fraction, and a leading
+minus sign means before 1970:
+  --from-epoch VALUE                 seconds, e.g. 1796405139.923061183
+  --from-epoch-ms VALUE              milliseconds, e.g. 1796405139923.061183
+                                     (alias --from-epoch-milliseconds)
+  --from-epoch-µs VALUE              microseconds, e.g. 1796405139923061.183
+                                     (aliases --from-epoch-us, --from-epoch-microseconds)
+  --from-epoch-ns VALUE              nanoseconds, e.g. 1796405139923061183
+                                     (alias --from-epoch-nanoseconds)
+  Each also accepts --option=VALUE. The value becomes exact decimal seconds
+  for GNU date (--date=@SECONDS.FRACTION); digits finer than a nanosecond are
+  dropped.
+
+  -h, --help   show this help
+  --about      describe this command in one line
+
+Examples:
+  datetime --rfc3339
+  datetime --from-epoch 1796405139.923061183 --rfc3339
+  datetime --from-epoch-ms 1796405139923
+EOF
+}
+
+# Exact decimal seconds for VALUE in units of 10^-PLACES seconds: the decimal
+# point moves left by PLACES digits, so no floating point is involved.
+_datetime_epoch_seconds() {
+	local value="$1" places="$2" sign int frac
+	[[ $value =~ ^(-?)([0-9]+)(\.([0-9]+))?$ ]] || return 1
+	sign=${BASH_REMATCH[1]} int=${BASH_REMATCH[2]} frac=${BASH_REMATCH[4]}
+	while (( ${#int} <= places )); do int="0$int"; done
+	if (( places > 0 )); then
+		frac="${int:${#int}-places}$frac"
+		int=${int:0:${#int}-places}
+	fi
+	int=${int#"${int%%[!0]*}"}
+	printf '%s%s%s\n' "$sign" "${int:-0}" "${frac:+.$frac}"
+}
 
 datetime() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
-	date "+%Y-%m-%d %H:%M:%S"
+	local format='+%Y-%m-%d %H:%M:%S' arg name value digits='' given='' seconds datebin
+	while (( $# )); do
+		arg=$1
+		shift
+		# Flags take no value; only the epoch options accept "=VALUE".
+		case $arg in
+			-h | --help) _datetime_help; return 0 ;;
+			--about)
+				printf 'datetime: print the current or a given epoch time as a local timestamp or RFC 3339 with nanoseconds\n'
+				return 0
+				;;
+			--rfc3339) format='+%Y-%m-%dT%H:%M:%S.%N%:z'; continue ;;
+		esac
+		name=${arg%%=*}
+		case $name in
+			--from-epoch) digits=0 ;;
+			--from-epoch-ms | --from-epoch-milliseconds) digits=3 ;;
+			# µ is accepted as MICRO SIGN (U+00B5) and as GREEK SMALL LETTER MU (U+03BC).
+			--from-epoch-µs | --from-epoch-μs | --from-epoch-us | --from-epoch-microseconds) digits=6 ;;
+			--from-epoch-ns | --from-epoch-nanoseconds) digits=9 ;;
+			*)
+				printf 'datetime: unknown option: %s (see --help)\n' "$arg" >&2
+				return 2
+				;;
+		esac
+		# An epoch option: its value follows "=" or is the next argument.
+		if [ -n "$given" ]; then
+			printf 'datetime: give only one --from-epoch option (%s and %s)\n' "$given" "$name" >&2
+			return 2
+		fi
+		given=$name
+		if [[ $arg == *=* ]]; then
+			value=${arg#*=}
+		elif (( $# )); then
+			value=$1
+			shift
+		else
+			printf 'datetime: %s needs a value (see --help)\n' "$name" >&2
+			return 2
+		fi
+		if ! seconds=$(_datetime_epoch_seconds "$value" "$digits"); then
+			printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183; got %s\n' \
+				"$name" "'$value'" >&2
+			return 2
+		fi
+	done
+
+	datebin=$(type -P gdate || type -P date) || {
+		printf 'datetime: GNU date (gdate or date) is not installed\n' >&2
+		return 1
+	}
+	if ! "$datebin" --version 2>/dev/null | grep -q 'GNU coreutils'; then
+		printf 'datetime: %s is not GNU date; install GNU coreutils (gdate)\n' "$datebin" >&2
+		return 1
+	fi
+	if [ -n "$given" ]; then
+		"$datebin" --date="@$seconds" "$format"
+	else
+		"$datebin" "$format"
+	fi
 }
 
 # Run the function if this script is executed directly
