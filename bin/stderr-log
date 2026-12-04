@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# stderr-log: keep a command's noisy stderr off the screen without losing it.
+#
+#   cmd 2> >(stderr-log --name NAME)       pipe stderr in
+#   stderr-log --name NAME -- cmd ARG...   or wrap the command
+#
+# Each non-empty capture becomes one entry in the log directory,
+# ${STDERR_LOG_DIR:-${TMPDIR:-/tmp}/stderr-log-$UID}, private to this user. A new
+# entry leaves an "unseen" marker there, which the prompt hook in
+# bin/src/stderr_log_prompt.bash turns into an icon and STDERR_LOG_UNSEEN=1: a
+# piped command cannot set its parent shell's environment, so the shell checks.
+# --show prints the newest entry and clears the marker; --list lists them all.
+set -u
+set +f # entries are found by globbing, even if the caller's shell disabled it
+
+dir=${STDERR_LOG_DIR:-${TMPDIR:-/tmp}/stderr-log-$UID}
+max_bytes=${STDERR_LOG_MAX_BYTES:-1048576}
+keep=${STDERR_LOG_KEEP:-100}
+
+usage() {
+	cat <<'EOF'
+Usage: stderr-log [--name NAME]                       save stderr piped in
+       stderr-log [--name NAME] -- COMMAND [ARG...]   run COMMAND, saving its stderr
+       stderr-log --show [N] | --list | --ack | --dir
+
+Keep noisy stderr off the screen without losing it. Each non-empty capture is
+saved as one entry; a command that wrote no stderr leaves nothing behind.
+
+  cmd 2> >(stderr-log --name cmd)
+                pipe stderr in; stdout is untouched
+  stderr-log -- cmd ARG...
+                run cmd with its stderr saved: waits for it, exits with its
+                status and records that status. Ctrl-C still stops cmd, and
+                the stderr it wrote until then is saved.
+  --name NAME   label for the entry (default: the command's name, or stdin)
+  --show [N]    print the Nth newest entry (default 1, the newest) exactly as
+                written, on stdout, with a one-line summary on stderr, and
+                clear the prompt icon
+  --list        list entries, newest first: number, time, exit status, bytes
+                (+ when truncated), label and first line
+  --ack         clear the prompt icon without showing anything
+  --dir         print the log directory
+  -h, --help    show this help
+  --about       describe this command in one line
+
+Prompt icon: while an entry is unseen, the prompt hook that apply-hooks
+installs sets STDERR_LOG_UNSEEN=1 in every one of your shells, like a new-mail
+flag. A starship prompt shows it through an env_var.STDERR_LOG_UNSEEN module
+in starship.toml; any other prompt gets STDERR_LOG_ICON (default ⚠️; empty
+for none) in front of it from the hook.
+
+Storage: STDERR_LOG_DIR, default ${TMPDIR:-/tmp}/stderr-log-$UID, mode 700. A
+directory that is a symlink or belongs to someone else is refused, and the
+stderr is shown instead of being lost. An entry keeps the first
+STDERR_LOG_MAX_BYTES bytes (default 1048576); the rest is still read to the
+end, so the writer never gets SIGPIPE. The newest STDERR_LOG_KEEP entries
+(default 100) are kept.
+EOF
+}
+
+fail() { printf 'stderr-log: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+# quiet_rm PATH...: delete our own files. The dotfiles rm shadow reports each
+# deletion on stderr, which is the noise this command exists to hide.
+quiet_rm() { command rm -f -- "$@" 2>/dev/null; }
+
+# use_dir: make the log directory, private to this user, or refuse one that is
+# a symlink or someone else's (it may sit in a shared /tmp).
+use_dir() {
+	if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+		(umask 077 && mkdir -p -- "$dir") 2>/dev/null
+	fi
+	[ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ]
+}
+
+# list_entries: set the entries array to entry paths, newest first. Names start
+# with a fixed-width microsecond timestamp, so C-locale order is time order.
+list_entries() {
+	local LC_ALL=C all i
+	all=("$dir"/*.log)
+	entries=()
+	[ -e "${all[0]}" ] || return 0
+	for ((i = ${#all[@]} - 1; i >= 0; i--)); do entries+=("${all[i]}"); done
+}
+
+# read_header FILE: set h_time h_status h_bytes h_truncated h_label h_command.
+# Fields are tab-separated and never empty ("-" stands in), since read
+# collapses runs of tabs.
+read_header() {
+	local magic
+	IFS=$'\t' read -r magic h_time h_status h_bytes h_truncated h_label h_command <"$1" &&
+		[ "$magic" = stderr-log/1 ]
+}
+
+# clean TEXT: TEXT with control characters (tabs, newlines, escapes) as spaces,
+# or "-" when empty, for a header field or a one-line listing.
+clean() {
+	local text=${1//[[:cntrl:]]/ }
+	printf '%s' "${text:--}"
+}
+
+# capture FILE: copy stdin into FILE, keeping one byte past the limit so a
+# truncation shows, then read the rest to the end. Ctrl-C is ignored here (and
+# by head and cat), so the capture outlives an interrupted writer.
+capture() {
+	trap '' INT
+	head -c "$((max_bytes + 1))" >"$1"
+	cat >/dev/null
+}
+
+# save TMP LABEL STATUS COMMAND: turn a finished capture into an entry, unless
+# it is empty; raise the unseen marker and prune old entries.
+save() {
+	local tmp=$1 label=$2 status=$3 command=$4 size truncated=no stamp time name
+	size=$(wc -c <"$tmp")
+	size=${size//[!0-9]/}
+	if ((size == 0)); then
+		quiet_rm "$tmp"
+		return 0
+	fi
+	if ((size > max_bytes)); then
+		truncated=yes
+		size=$max_bytes
+	fi
+	stamp=${EPOCHREALTIME:-}
+	stamp=${stamp//[!0-9]/}
+	[ -n "$stamp" ] || stamp="$(date +%s)000000"
+	printf -v time '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+	name="$stamp-$$"
+	if ! {
+		printf 'stderr-log/1\t%s\t%s\t%s\t%s\t%s\t%s\n' "$time" "$status" "$size" "$truncated" \
+			"$(clean "$label")" "$(clean "$command")"
+		head -c "$max_bytes" "$tmp"
+	} >"$dir/.$name.part" || ! mv -f -- "$dir/.$name.part" "$dir/$name.log"; then
+		quiet_rm "$dir/.$name.part"
+		printf 'stderr-log: could not save an entry in %s; the stderr follows\n' "$dir" >&2
+		head -c "$max_bytes" "$tmp" >&2
+		quiet_rm "$tmp"
+		return 1
+	fi
+	quiet_rm "$tmp"
+	: >"$dir/unseen"
+	prune
+}
+
+# prune: keep the newest $keep entries, and remove captures left behind by a
+# process that died mid-capture.
+prune() {
+	local entries i stale pid
+	list_entries
+	if ((${#entries[@]} > keep)); then quiet_rm "${entries[@]:keep}"; fi
+	for stale in "$dir"/.capture.*; do
+		[ -e "$stale" ] || continue
+		pid=${stale##*/.capture.}
+		pid=${pid%%.*}
+		builtin kill -0 "$pid" 2>/dev/null || quiet_rm "$stale"
+	done
+}
+
+# new_capture: print a fresh capture file's path, named after this process.
+new_capture() { mktemp "$dir/.capture.$$.XXXXXX" 2>/dev/null; }
+
+capture_stdin() {
+	local label=${1:-stdin} tmp
+	trap '' INT
+	[ ! -t 0 ] || fail "nothing is piped in; use cmd 2> >(stderr-log) or stderr-log -- cmd" 2
+	if ! use_dir || ! tmp=$(new_capture); then
+		printf 'stderr-log: cannot use %s; showing the stderr instead\n' "$dir" >&2
+		cat >&2
+		exit 1
+	fi
+	capture "$tmp"
+	save "$tmp" "$label" - -
+}
+
+run_command() {
+	local label=$1 tmp cmdline status=0 interrupted=0
+	shift
+	(($#)) || fail "-- needs a command to run" 2
+	[ -n "$label" ] || label=${1##*/}
+	command -v -- "$1" >/dev/null 2>&1 || fail "$1: command not found" 127
+	if ! use_dir || ! tmp=$(new_capture); then
+		printf 'stderr-log: cannot use %s; running %s with its stderr shown\n' "$dir" "$1" >&2
+		command "$@"
+		exit
+	fi
+	printf -v cmdline '%q ' "$@"
+	# A handler, unlike an ignored signal, is reset when the command starts, so
+	# Ctrl-C still reaches it; this script then saves what it wrote and exits.
+	trap 'interrupted=1' INT
+	{ command "$@" 2>&1 1>&3 3>&- | capture "$tmp"; status=${PIPESTATUS[0]}; } 3>&1
+	save "$tmp" "$label" "$status" "${cmdline% }"
+	if ((interrupted && status == 130)); then
+		trap - INT
+		builtin kill -INT $$
+	fi
+	exit "$status"
+}
+
+show_entry() {
+	local n=$1 entries file h_time h_status h_bytes h_truncated h_label h_command note=''
+	use_dir || fail "cannot use $dir"
+	quiet_rm "$dir/unseen"
+	list_entries
+	((${#entries[@]})) || fail "nothing has been logged"
+	((n <= ${#entries[@]})) || fail "there is no entry $n; there are ${#entries[@]}"
+	file=${entries[n - 1]}
+	read_header "$file" || fail "$file is not a stderr-log entry"
+	[ "$h_truncated" = yes ] && note=', truncated'
+	printf 'stderr-log: entry %s of %s, %s, %s, exit %s, %s bytes%s, command: %s\n' "$n" "${#entries[@]}" \
+		"$h_label" "$h_time" "$h_status" "$h_bytes" "$note" "$h_command" >&2
+	{ IFS= read -r _ && cat; } <"$file"
+}
+
+list_all() {
+	# shellcheck disable=SC2034 # read_header sets every h_ variable; local keeps them here.
+	local entries file i first h_time h_status h_bytes h_truncated h_label h_command
+	use_dir || fail "cannot use $dir"
+	list_entries
+	for i in "${!entries[@]}"; do
+		file=${entries[i]}
+		read_header "$file" || continue
+		first=''
+		{ IFS= read -r _ && IFS= read -r first; } <"$file"
+		first=$(clean "$first")
+		[ "$h_truncated" = yes ] && h_bytes+='+'
+		printf '%3s  %s  exit %-3s %9s  %-14s %.70s\n' "$((i + 1))" "$h_time" "$h_status" "$h_bytes" \
+			"$h_label" "$first"
+	done
+}
+
+mode=capture label='' show_n=1
+while (($#)); do
+	case $1 in
+		-h | --help) usage; exit 0 ;;
+		--about)
+			printf 'stderr-log: keep noisy stderr off the screen, logged per user, with a prompt icon until you look\n'
+			exit 0
+			;;
+		--name) (($# > 1)) || fail "--name needs a value" 2; label=$2; shift ;;
+		--name=*) label=${1#*=} ;;
+		--show)
+			mode=show
+			if [[ ${2-} =~ ^[0-9]+$ ]]; then show_n=$2; shift; fi
+			((show_n >= 1)) || fail "--show takes a positive number" 2
+			;;
+		--list) mode=list ;;
+		--ack) mode=ack ;;
+		--dir) mode=dir ;;
+		--) shift; mode=run; break ;;
+		*) fail "unknown option: $1 (see --help)" 2 ;;
+	esac
+	shift
+done
+
+case $mode in
+	capture) capture_stdin "$label" ;;
+	run) run_command "$label" "$@" ;;
+	show) show_entry "$show_n" ;;
+	list) list_all ;;
+	ack) use_dir && quiet_rm "$dir/unseen" ;;
+	dir) printf '%s\n' "$dir" ;;
+esac

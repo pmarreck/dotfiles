@@ -153,6 +153,18 @@ if [[ "$TERM_PROGRAM" = "WezTerm" ]]; then
 	report_prompt_commands "after" "wezterm setup"
 fi
 
+# stderr-log's prompt flag: exports STDERR_LOG_UNSEEN while silently logged
+# stderr is unseen. It must come before starship_precmd, which renders the
+# prompt (starship.toml's env_var.STDERR_LOG_UNSEEN module) from the environment;
+# bash-preexec restores $? before each precmd, so starship still sees the
+# command's status.
+if [[ -r "$HOME/dotfiles/bin/src/stderr_log_prompt.bash" ]]; then
+	# shellcheck source=bin/src/stderr_log_prompt.bash
+	. "$HOME/dotfiles/bin/src/stderr_log_prompt.bash"
+	array_contains_element precmd_functions __stderr_log_prompt || precmd_functions+=(__stderr_log_prompt)
+	report_prompt_commands "after" "stderr-log prompt"
+fi
+
 # starship - defines starship_precmd and uses precmd_functions if bash-preexec is loaded
 if command -v starship >/dev/null 2>&1; then
 	# The cached text is the full init that `starship init bash` evaluates.

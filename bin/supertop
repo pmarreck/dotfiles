@@ -2,13 +2,15 @@
 
 supertop() {
 	local dep
-	for dep in fork htop btop; do
+	for dep in fork htop btop stderr-log; do
 		if ! command -v "$dep" >/dev/null; then
 			printf 'supertop: %s is required.\n' "$dep" >&2
 			return 1
 		fi
 	done
-	fork --noshell --stack horizontal --title top 'exec htop' 'exec btop' 2>/dev/null
+	# fork's stderr is noise here; keep it out of sight but on file
+	# (stderr-log --show), with a prompt icon when there is any.
+	stderr-log --name supertop -- fork --noshell --stack horizontal --title top 'exec htop' 'exec btop'
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

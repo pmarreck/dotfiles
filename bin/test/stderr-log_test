@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # Commands for bash -c and expect are literal text.
+# Tests for stderr-log and its prompt hook: piped and wrapped capture, exact
+# bytes, empty input, exit status, truncation without SIGPIPE, ordering,
+# retention, concurrent writers, the unseen marker, refused directories, a
+# terminal on stdin, Ctrl-C, the prompt icon and its registration.
+set -u
+exec </dev/null # Nothing reads the caller's stdin; cases pipe their own.
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+sl="${STDERR_LOG_CMD:-$root/bin/stderr-log}"
+T=$(mktemp -d "${TMPDIR:-/tmp}/stderr-log-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T" 2>/dev/null' EXIT
+unset STDERR_LOG_MAX_BYTES STDERR_LOG_KEEP STDERR_LOG_ICON STDERR_LOG_UNSEEN
+export STDERR_LOG_DIR="$T/logs"
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+is() { [[ $1 == "$2" ]] || { printf '  got:  %s\n  want: %s\n' "$1" "$2" >&2; return 1; }; }
+matches() { [[ $1 =~ $2 ]] || { printf '  got: %s\n' "$1" >&2; return 1; }; }
+reset_logs() { command rm -rf -- "$STDERR_LOG_DIR" 2>/dev/null; }
+count_entries() { local n=0 f; for f in "$STDERR_LOG_DIR"/*.log; do [ -e "$f" ] && n=$((n + 1)); done; printf '%s' "$n"; }
+hex() { od -An -tx1 -v "$1" | tr -d ' \n'; }
+# show [N]: --show's stdout in $T/shown, its stderr in $err, status in $rc.
+show() { "$sl" --show "$@" >"$T/shown" 2>"$T/err"; rc=$?; err=$(cat "$T/err"); }
+
+# --- Piped stderr is saved byte for byte, and raises the unseen marker ---
+printf 'oops\nline two' | "$sl" --name demo; check is "$?" 0
+check is "$(count_entries)" 1
+check test -e "$STDERR_LOG_DIR/unseen"
+show
+check is "$rc" 0
+check is "$(cat "$T/shown")" $'oops\nline two'
+check is "$(hex "$T/shown")" "$(printf 'oops\nline two' | od -An -tx1 -v | tr -d ' \n')"
+check matches "$err" '^stderr-log: entry 1 of 1, demo, [0-9T:-]+[+-][0-9]{4}, exit -, 13 bytes, command: -$'
+check test ! -e "$STDERR_LOG_DIR/unseen"
+# NUL bytes, escapes and no final newline survive; the label defaults to stdin.
+printf 'a\0b\033[31mred\033[0m' >"$T/raw"
+"$sl" <"$T/raw"; show
+check is "$(hex "$T/shown")" "$(hex "$T/raw")"
+check matches "$err" 'entry 1 of 2, stdin,'
+
+# --- No stderr, no entry ---
+reset_logs
+"$sl" </dev/null; check is "$?" 0
+"$sl" -- true; check is "$?" 0
+check is "$(count_entries)" 0
+check test ! -e "$STDERR_LOG_DIR/unseen"
+
+# --- Wrapping a command: stdout passes, stderr is saved, status is kept ---
+reset_logs
+out=$("$sl" -- bash -c 'echo to-stdout; echo to-stderr >&2; exit 3'); rc=$?
+check is "$rc|$out" "3|to-stdout"
+show
+check is "$(cat "$T/shown")" "to-stderr"
+check matches "$err" ', bash, .*, exit 3, 10 bytes, command: bash -c '
+"$sl" --name=custom -- bash -c 'echo named >&2'; show
+check matches "$err" 'entry 1 of 2, custom, .*, exit 0,'
+out=$("$sl" -- definitely-not-a-command-xyz 2>&1); rc=$?
+check is "$rc" 127
+check matches "$out" 'definitely-not-a-command-xyz: command not found'
+check is "$(count_entries)" 2
+"$sl" -- 2>/dev/null; check is "$?" 2
+
+# --- A limit on bytes kept, with the writer never cut off ---
+reset_logs
+out=$(STDERR_LOG_MAX_BYTES=1000 "$sl" -- bash -c 'head -c 3000000 /dev/zero | tr "\0" x >&2; echo done'); rc=$?
+check is "$rc|$out" "0|done"
+show
+check is "$(wc -c <"$T/shown" | tr -d ' ')" 1000
+check is "$(tr -d x <"$T/shown")" ""
+check matches "$err" ', 1000 bytes, truncated, '
+check matches "$("$sl" --list)" '^  1  .* 1000\+  bash '
+head -c 3000000 /dev/zero | tr '\0' y | STDERR_LOG_MAX_BYTES=1000 "$sl" --name piped
+check is "${PIPESTATUS[*]}" "0 0 0"
+printf '%01000d' 0 | STDERR_LOG_MAX_BYTES=1000 "$sl" --name exact; show
+check matches "$err" ', exact, .*, 1000 bytes, command'
+
+# --- Newest first: --list and --show N ---
+reset_logs
+for word in first second third; do printf '%s\n' "$word" | "$sl" --name "$word"; done
+list=$("$sl" --list)
+check matches "$list" $'^  1  [^\n]* third +third\n  2  [^\n]* second +second\n  3  [^\n]* first +first$'
+show 3; check is "$rc|$(cat "$T/shown")" "0|first"
+check matches "$err" '^stderr-log: entry 3 of 3, first,'
+show 4; check is "$rc" 1; check matches "$err" 'there is no entry 4; there are 3'
+"$sl" --show 0 2>/dev/null; check is "$?" 2
+reset_logs
+show; check is "$rc" 1; check matches "$err" 'nothing has been logged'
+check is "$("$sl" --list)" ""
+
+# --- Retention keeps the newest STDERR_LOG_KEEP entries ---
+for i in 1 2 3 4 5; do printf 'n%s' "$i" | STDERR_LOG_KEEP=3 "$sl"; done
+check is "$(count_entries)" 3
+kept=''
+for i in 1 2 3; do "$sl" --show "$i" >"$T/shown" 2>/dev/null; kept+="$(cat "$T/shown") "; done
+check is "$kept" "n5 n4 n3 "
+
+# --- Concurrent writers each get their own entry ---
+reset_logs
+for i in $(seq 1 20); do printf 'c%s' "$i" | "$sl" & done
+wait
+check is "$(count_entries)" 20
+all=''
+for i in $(seq 1 20); do "$sl" --show "$i" >"$T/shown" 2>/dev/null; all+="$(cat "$T/shown")"$'\n'; done
+check is "$(printf '%s' "$all" | sort -V | tr '\n' ' ')" "$(seq 1 20 | sed 's/^/c/' | tr '\n' ' ')"
+# A capture whose process died is cleaned up at the next save.
+: >"$STDERR_LOG_DIR/.capture.999999999.dead"
+printf 'more' | "$sl"
+check test ! -e "$STDERR_LOG_DIR/.capture.999999999.dead"
+
+# --- --ack and --dir ---
+reset_logs
+printf x | "$sl"
+check is "$("$sl" --ack)" ""
+check test ! -e "$STDERR_LOG_DIR/unseen"
+check is "$(count_entries)" 1
+check is "$("$sl" --dir)" "$STDERR_LOG_DIR"
+mkdir -p "$T/tmpdir"
+check is "$(env -u STDERR_LOG_DIR TMPDIR="$T/tmpdir" "$sl" --dir)" "$T/tmpdir/stderr-log-$UID"
+printf x | env -u STDERR_LOG_DIR TMPDIR="$T/tmpdir" "$sl"
+check matches "$(ls -ld "$T/tmpdir/stderr-log-$UID")" '^drwx------'
+
+# --- A refused directory shows the stderr rather than losing it ---
+mkdir -p "$T/elsewhere"
+ln -s "$T/elsewhere" "$T/link"
+printf 'visible\n' | STDERR_LOG_DIR="$T/link" "$sl" 2>"$T/err"; rc=$?
+check is "$rc" 1
+check matches "$(cat "$T/err")" $'cannot use .*/link; showing the stderr instead\nvisible'
+out=$(STDERR_LOG_DIR="$T/link" "$sl" -- bash -c 'echo shown >&2; exit 4' 2>&1); rc=$?
+check is "$rc" 4
+check matches "$out" $'running bash with its stderr shown\nshown'
+check is "$(ls -A "$T/elsewhere")" ""
+
+# --- A terminal on stdin, and Ctrl-C (expect provides the terminal) ---
+cat >"$T/tty.exp" <<'EOF'
+log_user 0
+set timeout 20
+spawn -noecho {*}$argv
+if {[info exists env(INTERRUPT_AFTER)]} {
+	expect {
+		$env(INTERRUPT_AFTER) { send "\003" }
+		timeout { puts "TIMEOUT before interrupt"; exit 124 }
+	}
+}
+expect {
+	eof {}
+	timeout { puts "TIMEOUT: still waiting"; exit 124 }
+}
+puts -nonewline $expect_out(buffer)
+puts "WAIT: [lrange [wait] 3 end]"
+EOF
+reset_logs
+out=$(expect "$T/tty.exp" "$sl" 2>&1)
+check matches "$out" 'nothing is piped in'
+check matches "$out" 'WAIT: 2$'
+out=$(INTERRUPT_AFTER=ready expect "$T/tty.exp" "$sl" --name intr -- bash -c 'echo before >&2; echo ready; sleep 30' 2>&1)
+check matches "$out" 'WAIT: .*CHILDKILLED SIGINT'
+show
+check is "$(cat "$T/shown")" "before"
+check matches "$err" ', intr, .*, exit 130, '
+
+# --- The prompt hook ---
+out=$(
+	# shellcheck source=bin/src/stderr_log_prompt.bash
+	. "$root/bin/src/stderr_log_prompt.bash"
+	STDERR_LOG_DIR="$T/hook"
+	mkdir -p "$STDERR_LOG_DIR"
+	PS1='base$ '
+	__stderr_log_prompt; printf '1:%s|%s\n' "$PS1" "${STDERR_LOG_UNSEEN-unset}"
+	: >"$STDERR_LOG_DIR/unseen"
+	__stderr_log_prompt; printf '2:%s|%s|%s\n' "$PS1" "$STDERR_LOG_UNSEEN" "$(bash -c 'echo "$STDERR_LOG_UNSEEN"')"
+	__stderr_log_prompt; printf '3:%s\n' "$PS1" # a static PS1 gets one icon, not two
+	command rm -f -- "$STDERR_LOG_DIR/unseen" 2>/dev/null
+	__stderr_log_prompt; printf '4:%s|%s\n' "$PS1" "${STDERR_LOG_UNSEEN-unset}"
+	: >"$STDERR_LOG_DIR/unseen"
+	# shellcheck disable=SC2034 # read by __stderr_log_prompt
+	STDERR_LOG_ICON='!' PS1='rebuilt$ '
+	__stderr_log_prompt; printf '5:%s\n' "$PS1"
+	STDERR_LOG_ICON='' PS1='plain$ '
+	__stderr_log_prompt; printf '6:%s|%s\n' "$PS1" "$?" # an empty icon adds nothing, not a space
+)
+check is "$out" $'1:base$ |unset\n2:⚠️ base$ |1|1\n3:⚠️ base$ \n4:base$ |unset\n5:! rebuilt$ \n6:plain$ |0'
+# Under starship the hook leaves PS1 alone and only sets the variable, which the
+# prompt starship renders next shows; this stand-in renders the way
+# starship.toml's env_var.STDERR_LOG_UNSEEN module does.
+out=$(
+	# shellcheck source=bin/src/stderr_log_prompt.bash
+	. "$root/bin/src/stderr_log_prompt.bash"
+	STDERR_LOG_DIR="$T/hook-starship"
+	mkdir -p "$STDERR_LOG_DIR"
+	starship_precmd() { PS1="${STDERR_LOG_UNSEEN:+⚠️ }star$ "; }
+	prompt() { __stderr_log_prompt; starship_precmd; } # apply-hooks' order
+	PS1='ignored$ '
+	__stderr_log_prompt; printf '1:%s|%s|%s\n' "$PS1" "${STDERR_LOG_UNSEEN-unset}" "$?"
+	: >"$STDERR_LOG_DIR/unseen"
+	PS1='star$ '
+	__stderr_log_prompt; printf '2:%s|%s\n' "$PS1" "$(bash -c 'echo "$STDERR_LOG_UNSEEN"')"
+	prompt; printf '3:%s\n' "$PS1"
+	prompt; printf '4:%s\n' "$PS1"
+	command rm -f -- "$STDERR_LOG_DIR/unseen" 2>/dev/null
+	prompt; printf '5:%s|%s\n' "$PS1" "${STDERR_LOG_UNSEEN-unset}"
+)
+check is "$out" $'1:ignored$ |unset|0\n2:star$ |1\n3:⚠️ star$ \n4:⚠️ star$ \n5:star$ |unset'
+# apply-hooks registers it before starship's init, which appends starship_precmd.
+starship_line=$(grep -n 'eval "$(starship init bash)"' "$root/bin/apply-hooks" | cut -d: -f1)
+hook_line=$(grep -n 'precmd_functions+=(__stderr_log_prompt)' "$root/bin/apply-hooks" | cut -d: -f1)
+check test -n "$starship_line"
+check test -n "$hook_line"
+check test "${hook_line:-999999}" -lt "${starship_line:-0}"
+
+# --- Options ---
+out=$("$sl" --help); check is "$?" 0
+for option in --name --show --list --ack --dir --help --about STDERR_LOG_DIR STDERR_LOG_MAX_BYTES \
+	STDERR_LOG_KEEP STDERR_LOG_ICON STDERR_LOG_UNSEEN; do
+	check matches "$out" "$option"
+done
+out=$("$sl" --about); check is "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 1
+"$sl" --bogus 2>/dev/null; check is "$?" 2
+"$sl" --name 2>/dev/null; check is "$?" 2
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0

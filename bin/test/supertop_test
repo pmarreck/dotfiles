@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Tests for supertop with stand-ins for fork, htop and btop: fork gets the two
+# monitors, its stdout reaches the screen, its stderr goes to stderr-log under
+# the label supertop, its exit status passes through, and a missing dependency
+# is named.
+set -u
+exec </dev/null
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+T=$(mktemp -d "${TMPDIR:-/tmp}/supertop-test.XXXXXX") || exit 1
+trap 'command rm -rf -- "$T" 2>/dev/null' EXIT
+export STDERR_LOG_DIR="$T/logs"
+tests=0 failures=0
+check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
+is() { [[ $1 == "$2" ]] || { printf '  got:  %s\n  want: %s\n' "$1" "$2" >&2; return 1; }; }
+matches() { [[ $1 =~ $2 ]] || { printf '  got: %s\n' "$1" >&2; return 1; }; }
+
+mkdir -p "$T/bin"
+# An absolute interpreter path: the Nix build sandbox has no /usr/bin/env.
+printf '#!%s\n' "$(type -P bash)" >"$T/bin/fork"
+cat >>"$T/bin/fork" <<'EOF'
+printf 'fork-args:'; printf ' [%s]' "$@"; printf '\n'
+echo "fork-noise" >&2
+exit "${FAKE_FORK_STATUS:-0}"
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$T/bin/htop"
+cp "$T/bin/htop" "$T/bin/btop"
+ln -s "$root/bin/stderr-log" "$T/bin/stderr-log"
+chmod +x "$T/bin/fork" "$T/bin/htop" "$T/bin/btop"
+
+out=$(PATH="$T/bin:$PATH" "$root/bin/supertop" 2>"$T/err"); rc=$?
+check is "$rc" 0
+check is "$out" "fork-args: [--noshell] [--stack] [horizontal] [--title] [top] [exec htop] [exec btop]"
+check is "$(cat "$T/err")" ""
+shown=$("$root/bin/stderr-log" --show 2>"$T/summary")
+check is "$shown" "fork-noise"
+check matches "$(cat "$T/summary")" '^stderr-log: entry 1 of 1, supertop, .*, exit 0, '
+
+FAKE_FORK_STATUS=5 PATH="$T/bin:$PATH" "$root/bin/supertop" >/dev/null 2>&1
+check is "$?" 5
+
+command rm -f -- "$T/bin/btop" 2>/dev/null
+mkdir -p "$T/min" && ln -s "$(type -P bash)" "$T/min/bash"
+out=$(PATH="$T/bin:$T/min" "$root/bin/supertop" 2>&1); rc=$?
+check is "$rc" 1
+check matches "$out" '^supertop: btop is required\.$'
+
+printf '%s checks, %s failures\n' "$tests" "$failures"
+test "$failures" -eq 0
