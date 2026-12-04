@@ -81,6 +81,17 @@ check_status 0 --stack vertically :
 check_status 0 --stack=horizontally :
 check_status 5 'exit 2' 'exit 3'
 
+# A normal exit writes nothing on stderr, even when unlink reports each deletion
+# there the way the rm_safe shadow does (supertop logs fork's stderr). tmux
+# leaves its socket every time, so the cleanup always reaches unlink.
+mkdir -p "$scratch/noisy" || fail 'could not create the noisy unlink directory'
+printf '#!%s\nprintf "unlink-noise %%s\\n" "$*" >&2\nprintf x >>"$FORK_TEST_ROOT/unlink-called"\nexec %q "$@"\n' \
+	"$BASH" "$(type -P unlink)" >"$scratch/noisy/unlink" || fail 'could not write the noisy unlink'
+chmod u+x "$scratch/noisy/unlink" || fail 'could not make the noisy unlink executable'
+PATH="$scratch/noisy:$PATH" check_status 0 --noshell :
+[[ -s $scratch/unlink-called ]] || fail 'the normal exit never reached the socket cleanup'
+[[ ! -s $scratch/stderr ]] || fail "a normal exit wrote to stderr: $(cat "$scratch/stderr")"
+
 cat >"$HOME/.bashrc" <<'EOF'
 # System-wide interactive startup may rebuild PATH before this file runs.
 # Keep every pane on the fixture's monitors and observation adapter.

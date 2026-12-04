@@ -114,8 +114,11 @@ cleanup() {
 		printf 'fork: tmux is still running. Reattach with tmux -S %q attach.\n' "$socket" >&2
 		return
 	fi
-	# Only a stale socket from this invocation can remain after tmux exits.
-	[[ ! -S "$socket" ]] || unlink "$socket"
+	# Only a stale socket from this invocation can remain after tmux exits, and
+	# tmux leaves it every time. A shadowing unlink (the dotfiles' rm_safe) reports
+	# each deletion on stderr; this one is routine, so keep it quiet. A failed
+	# unlink still shows, as rmdir's complaint about a directory that is not empty.
+	[[ ! -S "$socket" ]] || unlink -- "$socket" 2>/dev/null
 	rmdir -- "$socket_dir"
 }
 trap cleanup EXIT
