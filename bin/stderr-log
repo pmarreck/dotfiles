@@ -5,17 +5,19 @@
 #   stderr-log --name NAME -- cmd ARG...   or wrap the command
 #
 # Each non-empty capture becomes one entry in the log directory,
-# ${STDERR_LOG_DIR:-${TMPDIR:-/tmp}/stderr-log-$UID}, private to this user. A new
-# entry leaves an "unseen" marker there, which the prompt hook in
-# bin/src/stderr_log_prompt.bash turns into an icon and STDERR_LOG_UNSEEN=1: a
-# piped command cannot set its parent shell's environment, so the shell checks.
-# --show prints the newest entry and clears the marker; --list lists them all.
+# ${STDERR_LOG_DIR:-${TMPDIR:-/tmp}/stderr-log-$UID}, private to this user, and
+# leaves a marker of the same name in its unseen.d subdirectory. The prompt hook
+# in bin/src/stderr_log_prompt.bash counts those markers into STDERR_LOG_UNSEEN:
+# a piped command cannot set its parent shell's environment, so the shell checks.
+# --show N prints entry N and clears its marker, --ack clears them all, and
+# --list lists every entry.
 set -u
 set +f # entries are found by globbing, even if the caller's shell disabled it
 
 dir=${STDERR_LOG_DIR:-${TMPDIR:-/tmp}/stderr-log-$UID}
 max_bytes=${STDERR_LOG_MAX_BYTES:-1048576}
 keep=${STDERR_LOG_KEEP:-100}
+unseen_dir=$dir/unseen.d
 
 usage() {
 	cat <<'EOF'
@@ -35,19 +37,20 @@ saved as one entry; a command that wrote no stderr leaves nothing behind.
   --name NAME   label for the entry (default: the command's name, or stdin)
   --show [N]    print the Nth newest entry (default 1, the newest) exactly as
                 written, on stdout, with a one-line summary on stderr, and
-                clear the prompt icon
-  --list        list entries, newest first: number, time, exit status, bytes
-                (+ when truncated), label and first line
-  --ack         clear the prompt icon without showing anything
+                mark it seen
+  --list        list entries, newest first: number (* while unseen), time,
+                exit status, bytes (+ when truncated), label and first line
+  --ack         mark every entry seen without showing anything
   --dir         print the log directory
   -h, --help    show this help
   --about       describe this command in one line
 
-Prompt icon: while an entry is unseen, the prompt hook that apply-hooks
-installs sets STDERR_LOG_UNSEEN=1 in every one of your shells, like a new-mail
-flag. A starship prompt shows it through an env_var.STDERR_LOG_UNSEEN module
-in starship.toml; any other prompt gets STDERR_LOG_ICON (default ⚠️; empty
-for none) in front of it from the hook.
+Prompt count: the prompt hook that apply-hooks installs sets STDERR_LOG_UNSEEN
+to the number of unseen entries, in every one of your shells, like a new-mail
+count, and unsets it at none. A starship prompt shows it through an
+env_var.STDERR_LOG_UNSEEN module in starship.toml; any other prompt gets
+STDERR_LOG_ICON (default ⚠️; empty for none) and the count in front of it
+from the hook.
 
 Storage: STDERR_LOG_DIR, default ${TMPDIR:-/tmp}/stderr-log-$UID, mode 700. A
 directory that is a symlink or belongs to someone else is refused, and the
@@ -109,7 +112,7 @@ capture() {
 }
 
 # save TMP LABEL STATUS COMMAND: turn a finished capture into an entry, unless
-# it is empty; raise the unseen marker and prune old entries.
+# it is empty; mark it unseen and prune old entries.
 save() {
 	local tmp=$1 label=$2 status=$3 command=$4 size truncated=no stamp time name
 	size=$(wc -c <"$tmp")
@@ -139,16 +142,24 @@ save() {
 		return 1
 	fi
 	quiet_rm "$tmp"
-	: >"$dir/unseen"
+	# One marker per entry, so concurrent saves never lose one from the count.
+	{ mkdir -p -- "$unseen_dir" && : >"$unseen_dir/$name"; } 2>/dev/null ||
+		printf 'stderr-log: could not mark %s unseen in %s\n' "$name" "$unseen_dir" >&2
 	prune
 }
 
-# prune: keep the newest $keep entries, and remove captures left behind by a
-# process that died mid-capture.
+# prune: keep the newest $keep entries (with their unseen markers), and remove
+# captures left behind by a process that died mid-capture.
 prune() {
-	local entries i stale pid
+	local entries old markers=() stale pid
 	list_entries
-	if ((${#entries[@]} > keep)); then quiet_rm "${entries[@]:keep}"; fi
+	if ((${#entries[@]} > keep)); then
+		for old in "${entries[@]:keep}"; do
+			old=${old##*/}
+			markers+=("$unseen_dir/${old%.log}")
+		done
+		quiet_rm "${entries[@]:keep}" "${markers[@]}"
+	fi
 	for stale in "$dir"/.capture.*; do
 		[ -e "$stale" ] || continue
 		pid=${stale##*/.capture.}
@@ -198,14 +209,15 @@ run_command() {
 }
 
 show_entry() {
-	local n=$1 entries file h_time h_status h_bytes h_truncated h_label h_command note=''
+	local n=$1 entries file name h_time h_status h_bytes h_truncated h_label h_command note=''
 	use_dir || fail "cannot use $dir"
-	quiet_rm "$dir/unseen"
 	list_entries
 	((${#entries[@]})) || fail "nothing has been logged"
 	((n <= ${#entries[@]})) || fail "there is no entry $n; there are ${#entries[@]}"
 	file=${entries[n - 1]}
 	read_header "$file" || fail "$file is not a stderr-log entry"
+	name=${file##*/}
+	quiet_rm "$unseen_dir/${name%.log}"
 	[ "$h_truncated" = yes ] && note=', truncated'
 	printf 'stderr-log: entry %s of %s, %s, %s, exit %s, %s bytes%s, command: %s\n' "$n" "${#entries[@]}" \
 		"$h_label" "$h_time" "$h_status" "$h_bytes" "$note" "$h_command" >&2
@@ -214,18 +226,21 @@ show_entry() {
 
 list_all() {
 	# shellcheck disable=SC2034 # read_header sets every h_ variable; local keeps them here.
-	local entries file i first h_time h_status h_bytes h_truncated h_label h_command
+	local entries file i first name mark h_time h_status h_bytes h_truncated h_label h_command
 	use_dir || fail "cannot use $dir"
 	list_entries
 	for i in "${!entries[@]}"; do
 		file=${entries[i]}
 		read_header "$file" || continue
+		name=${file##*/}
+		mark=''
+		[ ! -e "$unseen_dir/${name%.log}" ] || mark='*'
 		first=''
 		{ IFS= read -r _ && IFS= read -r first; } <"$file"
 		first=$(clean "$first")
 		[ "$h_truncated" = yes ] && h_bytes+='+'
-		printf '%3s  %s  exit %-3s %9s  %-14s %.70s\n' "$((i + 1))" "$h_time" "$h_status" "$h_bytes" \
-			"$h_label" "$first"
+		printf '%3s%-2s%s  exit %-3s %9s  %-14s %.70s\n' "$((i + 1))" "$mark" "$h_time" "$h_status" \
+			"$h_bytes" "$h_label" "$first"
 	done
 }
 
@@ -234,7 +249,7 @@ while (($#)); do
 	case $1 in
 		-h | --help) usage; exit 0 ;;
 		--about)
-			printf 'stderr-log: keep noisy stderr off the screen, logged per user, with a prompt icon until you look\n'
+			printf 'stderr-log: keep noisy stderr off the screen, logged per user, with a prompt count until you look\n'
 			exit 0
 			;;
 		--name) (($# > 1)) || fail "--name needs a value" 2; label=$2; shift ;;
@@ -258,6 +273,6 @@ case $mode in
 	run) run_command "$label" "$@" ;;
 	show) show_entry "$show_n" ;;
 	list) list_all ;;
-	ack) use_dir && quiet_rm "$dir/unseen" ;;
+	ack) use_dir && quiet_rm "$unseen_dir"/* ;;
 	dir) printf '%s\n' "$dir" ;;
 esac
