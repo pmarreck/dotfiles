@@ -8,7 +8,7 @@ clock() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
 	_read_clock_font_data() {
 		# reads everything in this file below __DATA__
-		$SED '0,/^__DATA__$/d' "$BASH_SOURCE"
+		$SED -e '0,/^__DATA__$/d' -e '/^__DATA_END__$/,$d' "$BASH_SOURCE"
 	}
 	_decode_data() {
 		# decodes base64-encoded data
@@ -52,6 +52,9 @@ fi
 return 0 2>/dev/null || exit 0
 # the bitmap font is "drdos8x8.psfu", available in most "fonts" packages
 # ... but I don't like dependencies, so I've included it here, 7zipped and base64-encoded
+# The heredoc never runs (the return or exit above); it keeps shellcheck from
+# parsing the data as shell. _read_clock_font_data reads between the markers.
+: <<'__DATA_END__'
 __DATA__
 /Td6WFoAAAFpIt42AgAhAQEAAABSQCtu4BN2ClZdADktRUhgBsjf8DwN0YLTabgF9jns88gIN4dZ
 r3wHuVCMlSH0W55jSJTrlrqCPeux0KQpNTd787Zie2psUcrfE4IfbAaCMyBbJE5bzCSsF3AUX6yt
@@ -101,3 +104,4 @@ IduqiRPXDDPbfYk4UOKhA1jVb0rq3guCTbYvpbTL4ntm7NLzSVhDs5VzfDmcbYeiuMFNPAcbeVSm
 rZd1xpL7YN5xteGUBUOPJblkGMf/adfVrh+sWxlBuE+qXN+N2fMTcS4qoEu4FEaX9npWm7LBZsk8
 DFNWWitRn8rIeDdpxZ6Szk/ni64LCDRO54LISQZcYKB10uY0D7+2GBeHWUA9Qk7ZtHSn8lcYAAAA
 AKZSicUAAe4U9yYAACGLCl0+MA2LAgAAAAABWVo=
+__DATA_END__

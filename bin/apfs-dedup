@@ -36,7 +36,7 @@ usage() {
 }
 
 clone_checker_c_source() {
-	awk 'p;/^__clone_checker.c__$/{p=1}' "${BASH_SOURCE[0]}"
+	awk '/^__clone_checker.c_end__$/{exit} p; /^__clone_checker.c__$/{p=1}' "${BASH_SOURCE[0]}"
 }
 
 TMPDIR="$(mktemp --tmpdir -d apfs_dedup.XXXXXX)"
@@ -721,6 +721,9 @@ exit 0
 
 #### The rest of this is the C source for clone_checker.c, because I hate external deps... lol
 #### (...but love transparency! :D That ruled out sticking an encoded binary in here...)
+# The heredoc never runs (exit 0 above); it keeps bash -n and shellcheck from
+# parsing the C source as shell. clone_checker_c_source reads between the markers.
+: <<'__clone_checker.c_end__'
 __clone_checker.c__
 //
 //  clone_checker.c
@@ -970,3 +973,4 @@ struct stat check_file(char *filename, bool is_forced_mode) {
 	}
 	return st;
 }
+__clone_checker.c_end__
