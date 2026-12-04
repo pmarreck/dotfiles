@@ -15,8 +15,8 @@ Output:
   --rfc3339    2026-12-04T12:25:39.923061183-05:00
                (%Y-%m-%dT%H:%M:%S.%N%:z: nanoseconds and a numeric UTC offset)
 
-Input, at most one option; VALUE is digits with an optional fraction, and a
-leading minus sign means before 1970:
+Input, at most one option; VALUE is digits with an optional fraction (a
+leading minus sign means before 1970), or a file of them:
   --from-epoch VALUE                 seconds, e.g. 1796405139.923061183
   --from-epoch-ms VALUE              milliseconds, e.g. 1796405139923.061183
                                      (alias --from-epoch-milliseconds)
@@ -28,14 +28,16 @@ leading minus sign means before 1970:
   for GNU date (--date=@SECONDS.FRACTION); digits finer than a nanosecond are
   dropped.
 
-  Stdin: give VALUE as - or @stdin, or give no VALUE at all (nothing follows
-  the option, or the next argument is another option), and the values are read
-  from stdin, one per line, each printing one line. Surrounding whitespace is
-  ignored; an empty line, a bad value or no input at all is an error, and then
-  nothing is printed. With no VALUE, a terminal on stdin is an error rather
-  than a silent wait; - or @stdin still read the terminal (end with Ctrl-D).
-  Quote variables (--from-epoch "$ts"): an empty unquoted one leaves no VALUE,
-  so stdin is read, which inside a "while read" loop takes the loop's input.
+  Many values: VALUE may name a readable file of values, one per line, such
+  as times.txt, /dev/stdin or <(command); each line prints one line. A number
+  always wins, so write ./123 for a file named 123. VALUE - or @stdin, or no
+  VALUE at all (nothing follows the option, or the next argument is another
+  option), reads the lines from stdin. Surrounding whitespace is ignored; an
+  empty line, a bad value or no input at all is an error, and then nothing is
+  printed. With no VALUE, a terminal on stdin is an error rather than a silent
+  wait; - or @stdin still read the terminal (end with Ctrl-D). Quote variables
+  (--from-epoch "$ts"): an empty unquoted one leaves no VALUE, so stdin is
+  read, which inside a "while read" loop takes the loop's input.
 
   -h, --help   show this help
   --about      describe this command in one line
@@ -46,6 +48,7 @@ Examples:
   datetime --from-epoch-ms 1796405139923
   echo 1796405139923 | datetime --from-epoch-ms --rfc3339
   jq -r '.[].ts' events.json | datetime --from-epoch-ns -
+  datetime --from-epoch-ms <(jq -r '.[].ts' events.json) --rfc3339
 EOF
 }
 
@@ -66,16 +69,46 @@ _datetime_epoch_seconds() {
 	_datetime_seconds="$sign${int:-0}${frac:+.$frac}"
 }
 
-# _datetime_bad_value OPTION VALUE [WHERE]: the message for a malformed value.
+# _datetime_bad_value OPTION VALUE [WHERE]: the message for a malformed value,
+# given as an argument (no WHERE) or read from a line of input (WHERE says which).
 _datetime_bad_value() {
-	printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183; got %s%s\n' \
-		"$1" "'$2'" "${3:+ on $3}" >&2
+	if [ -n "${3:-}" ]; then
+		printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183; got %s on %s\n' \
+			"$1" "'$2'" "$3" >&2
+	else
+		printf 'datetime: %s expects digits with an optional fraction, such as 1796405139.923061183, or a readable file of them; got %s\n' \
+			"$1" "'$2'" >&2
+	fi
+}
+
+# _datetime_read_values OPTION PLACES [FILE]: read values from stdin, one per
+# line, appending @SECONDS for each to the caller's stamps array. FILE, when
+# given, is only the name stdin was redirected from, for messages. Every line is
+# checked before the caller prints anything. Returns 2 after a message.
+_datetime_read_values() {
+	local option="$1" places="$2" file="${3:-}" line n=0 where
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((n + 1))
+		line=${line#"${line%%[![:space:]]*}"}
+		line=${line%"${line##*[![:space:]]}"}
+		if ! _datetime_epoch_seconds "$line" "$places"; then
+			if [ -n "$file" ]; then where="line $n of $file"; else where="stdin line $n"; fi
+			_datetime_bad_value "$option" "$line" "$where"
+			return 2
+		fi
+		stamps+=("@$_datetime_seconds")
+	done
+	if (( n == 0 )); then
+		if [ -n "$file" ]; then where="in $file"; else where='on stdin'; fi
+		printf 'datetime: %s found no value %s\n' "$option" "$where" >&2
+		return 2
+	fi
 }
 
 datetime() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
 	local format='+%Y-%m-%d %H:%M:%S' arg name value digits='' given='' from_stdin=0
-	local _datetime_seconds='' datebin line n=0 stamps=()
+	local values_file='' _datetime_seconds='' datebin stamps=()
 	while (( $# )); do
 		arg=$1
 		shift
@@ -124,7 +157,13 @@ datetime() {
 		case $value in
 			- | @stdin) from_stdin=1 ;;
 			*)
-				if ! _datetime_epoch_seconds "$value" "$digits"; then
+				# A number always wins; anything else must be a readable file of
+				# values (such as /dev/stdin or a <(command) substitution).
+				if _datetime_epoch_seconds "$value" "$digits"; then
+					:
+				elif [ -r "$value" ] && [ ! -d "$value" ]; then
+					values_file=$value
+				else
 					_datetime_bad_value "$name" "$value"
 					return 2
 				fi
@@ -141,22 +180,11 @@ datetime() {
 		return 1
 	fi
 
-	if (( from_stdin )); then
-		# Validate every line before printing any, so output is all or nothing.
-		while IFS= read -r line || [ -n "$line" ]; do
-			n=$((n + 1))
-			line=${line#"${line%%[![:space:]]*}"}
-			line=${line%"${line##*[![:space:]]}"}
-			if ! _datetime_epoch_seconds "$line" "$digits"; then
-				_datetime_bad_value "$given" "$line" "stdin line $n"
-				return 2
-			fi
-			stamps+=("@$_datetime_seconds")
-		done
-		if (( n == 0 )); then
-			printf 'datetime: %s found no value on stdin\n' "$given" >&2
-			return 2
-		fi
+	if [ -n "$values_file" ]; then
+		_datetime_read_values "$given" "$digits" "$values_file" <"$values_file" || return 2
+		printf '%s\n' "${stamps[@]}" | "$datebin" --file=- "$format"
+	elif (( from_stdin )); then
+		_datetime_read_values "$given" "$digits" || return 2
 		printf '%s\n' "${stamps[@]}" | "$datebin" --file=- "$format"
 	elif [ -n "$given" ]; then
 		"$datebin" --date="@$_datetime_seconds" "$format"

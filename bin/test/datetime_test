@@ -2,9 +2,9 @@
 # shellcheck disable=SC2016 # Stand-in scripts and option names are literal text.
 # Tests for datetime: the default and RFC 3339 formats, epoch input in seconds,
 # milliseconds, microseconds and nanoseconds (exact decimal shifting, optional
-# fractions, negative values), values from stdin, option forms and order,
-# errors, help, and the GNU date preference. POSIX TZ strings (UTC0, EST+5)
-# need no zone database.
+# fractions, negative values), values from stdin or a file, option forms and
+# order, errors, help, and the GNU date preference. POSIX TZ strings (UTC0,
+# EST+5) need no zone database.
 set -u
 exec </dev/null # Nothing reads the caller's stdin; stdin cases pipe their own.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -115,12 +115,43 @@ out=$(expect "$T/tty.exp" bash -c 'set -o pipefail; "$0" --from-epoch 2>&1 | cat
 check is "$rc" 2
 check matches "$out" "needs a VALUE; stdin is a terminal"
 
+# --- Values from a file: any readable non-directory, one value per line ---
+printf ' 1796405139.923061183 \r\n-1.25\n0' >"$T/times.txt"
+run --from-epoch "$T/times.txt" --rfc3339
+check is "$rc|$out" "0|$want"$'\n''1969-12-31T23:59:58.750000000+00:00'$'\n''1970-01-01T00:00:00.000000000+00:00'
+run --rfc3339 --from-epoch-ms <(printf '1796405139923.061183\n'); check is "$rc|$out" "0|$want"
+run_in $'1796405139.923061183\n' --from-epoch /dev/stdin --rfc3339; check is "$rc|$out" "0|$want"
+run_in $'1796405139.923061183\n' --from-epoch=/dev/fd/0 --rfc3339; check is "$rc|$out" "0|$want"
+# A file argument reads the file, not stdin.
+run_in $'5\n' --from-epoch "$T/times.txt"; check is "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 3
+# A number always wins over a file of that name; ./NAME reads the file.
+mkdir -p "$T/numbered" && printf '5\n' >"$T/numbered/123"
+(cd "$T/numbered" && "$dt" --from-epoch 123 --rfc3339 && "$dt" --from-epoch ./123 --rfc3339) >"$T/out" 2>&1
+check is "$(cat "$T/out")" $'1970-01-01T00:02:03.000000000+00:00\n1970-01-01T00:00:05.000000000+00:00'
+# Bad lines and empty files are named; nothing is printed.
+printf '1\nx\n' >"$T/bad.txt"
+run --from-epoch "$T/bad.txt"; check is "$rc|$out" "2|"; check matches "$err" "got 'x' on line 2 of $T/bad.txt\$"
+: >"$T/empty.txt"
+run --from-epoch "$T/empty.txt"; check is "$rc|$out" "2|"; check matches "$err" "found no value in $T/empty.txt\$"
+# A directory, a missing path and an unreadable file are not files of values.
+printf '1\n' >"$T/locked.txt" && chmod 000 "$T/locked.txt"
+for notfile in "$T" "$T/missing.txt" "$T/locked.txt"; do
+	if [ "$notfile" = "$T/locked.txt" ] && [ -r "$notfile" ]; then continue; fi # root reads anything
+	run --from-epoch "$notfile"
+	check is "$rc|$out" "2|"
+	check matches "$err" "or a readable file of them; got '$notfile'\$"
+done
+
 # --- Errors: nothing on stdout, a message on stderr, status 2 ---
+# Run where no file shares a bad value's name, since a readable file is a VALUE.
+mkdir -p "$T/nothing-here"
+cd "$T/nothing-here" || exit 1
 for bad in abc 1. .5 1e3 1,5 '' '+5' -h; do
 	run --from-epoch "$bad"
 	check is "$rc/$out" "2/"
 	check matches "$err" "expects digits with an optional fraction"
 done
+cd - >/dev/null || exit 1
 run --from-epoch 1 --from-epoch-ms 2; check is "$rc" 2; check matches "$err" "only one --from-epoch option"
 run --from-epoch --from-epoch-ms; check is "$rc" 2; check matches "$err" "only one --from-epoch option"
 run --rfc3339=x; check is "$rc" 2; check matches "$err" "unknown option: --rfc3339=x"
@@ -133,7 +164,8 @@ for option in --rfc3339 --from-epoch --from-epoch-ms --from-epoch-milliseconds -
 	--from-epoch-us --from-epoch-microseconds --from-epoch-ns --from-epoch-nanoseconds --about @stdin; do
 	check matches "$out" "(^|[^a-z-])$option([^a-z-]|$)"
 done
-check matches "$out" "VALUE as - or @stdin"
+check matches "$out" "VALUE - or @stdin"
+check matches "$out" "VALUE may name a readable file of values"
 run -h; check is "$rc" 0
 run --about; check is "$rc" 0; check is "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 1
 
@@ -160,6 +192,9 @@ check is "$out" 'gdate:--date=@0.000000005|gdate:+%Y-%m-%dT%H:%M:%S.%N%:z|'
 # Stdin values all go to one date process, as @SECONDS lines on its stdin.
 out=$(printf '1500\n0005\n-2\n' | PATH="$T/gnu" "$dt" --from-epoch-ms 2>&1); rc=$?
 check is "$rc|$out" '0|gdate:--file=-|gdate:+%Y-%m-%d %H:%M:%S|in:@1.500|in:@0.005|in:@-0.002|'
+printf '1500\n0005\n' >"$T/ms.txt"
+out=$(PATH="$T/gnu" "$dt" --from-epoch-ms "$T/ms.txt" 2>&1); rc=$?
+check is "$rc|$out" '0|gdate:--file=-|gdate:+%Y-%m-%d %H:%M:%S|in:@1.500|in:@0.005|'
 out=$(PATH="$T/bsd" "$dt" 2>&1); rc=$?
 check is "$rc" 1
 check matches "$out" "is not GNU date"
