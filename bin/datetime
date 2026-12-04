@@ -32,7 +32,10 @@ leading minus sign means before 1970:
   the option, or the next argument is another option), and the values are read
   from stdin, one per line, each printing one line. Surrounding whitespace is
   ignored; an empty line, a bad value or no input at all is an error, and then
-  nothing is printed.
+  nothing is printed. With no VALUE, a terminal on stdin is an error rather
+  than a silent wait; - or @stdin still read the terminal (end with Ctrl-D).
+  Quote variables (--from-epoch "$ts"): an empty unquoted one leaves no VALUE,
+  so stdin is read, which inside a "while read" loop takes the loop's input.
 
   -h, --help   show this help
   --about      describe this command in one line
@@ -109,6 +112,12 @@ datetime() {
 		elif (( $# )) && [[ $1 != --* ]]; then
 			value=$1
 			shift
+		elif [ -t 0 ]; then
+			# No VALUE and nothing piped in: refuse rather than wait silently on
+			# the terminal. An explicit - or @stdin still reads it.
+			printf 'datetime: %s needs a VALUE; stdin is a terminal, so nothing was piped in (give - or @stdin to type values, one per line, ending with Ctrl-D)\n' \
+				"$name" >&2
+			return 2
 		else
 			value=-
 		fi

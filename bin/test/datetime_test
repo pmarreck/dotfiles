@@ -75,6 +75,45 @@ run_in $'5\n' --from-epoch 1796405139.923061183 --rfc3339; check is "$out" "$wan
 run_in '' --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "--from-epoch found no value on stdin"
 run_in $'1\nabc\n3\n' --from-epoch-ms; check is "$rc|$out" "2|"; check matches "$err" "--from-epoch-ms expects .*got 'abc' on stdin line 2"
 run_in $'1\n\n' --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "got '' on stdin line 2"
+# Stdin at /dev/null (as in some agent shells) fails at once too.
+run --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "found no value on stdin"
+
+# --- A terminal on stdin: no VALUE is refused at once; - still reads it ---
+# expect gives datetime a real pseudo-terminal. Its timeout only guards against
+# a hang (status 124); the passing cases finish in milliseconds.
+cat >"$T/tty.exp" <<'EOF'
+log_user 0
+set timeout 20
+spawn -noecho {*}$argv
+if {[info exists env(TTY_INPUT)]} { send -- $env(TTY_INPUT) }
+expect {
+	eof {}
+	timeout { puts "TIMEOUT: still waiting"; exit 124 }
+}
+puts -nonewline $expect_out(buffer)
+exit [lindex [wait] 3]
+EOF
+# on_tty ARGS...: run datetime on a terminal; output (stdout and stderr) in $out.
+on_tty() { out=$(expect "$T/tty.exp" "$dt" "$@" 2>&1); rc=$?; out=${out//$'\r'/}; }
+on_tty --from-epoch
+check is "$rc" 2
+check matches "$out" "^datetime: --from-epoch needs a VALUE; stdin is a terminal"
+on_tty --from-epoch-ms --rfc3339
+check is "$rc" 2
+check matches "$out" "^datetime: --from-epoch-ms needs a VALUE; stdin is a terminal"
+TTY_INPUT=$'1796405139.923061183\r\004' on_tty --from-epoch - --rfc3339
+check is "$rc" 0
+check matches "$out" $'(^|\n)'"${want//+/\\+}"'$'
+TTY_INPUT=$'1796405139923\r\004' on_tty --from-epoch-ms=@stdin --rfc3339
+check is "$rc" 0
+check matches "$out" $'(^|\n)2026-12-04T17:25:39.923000000\\+00:00$'
+# Only stdin matters: a terminal on stdout with piped input reads the pipe, and
+# a terminal on stdin with stdout piped away is still refused.
+out=$(expect "$T/tty.exp" bash -c 'printf "1796405139\n" | "$0" --from-epoch --rfc3339' "$dt" 2>&1); rc=$?
+check is "$rc|${out//$'\r'/}" "0|2026-12-04T17:25:39.000000000+00:00"
+out=$(expect "$T/tty.exp" bash -c 'set -o pipefail; "$0" --from-epoch 2>&1 | cat' "$dt" 2>&1); rc=$?
+check is "$rc" 2
+check matches "$out" "needs a VALUE; stdin is a terminal"
 
 # --- Errors: nothing on stdout, a message on stderr, status 2 ---
 for bad in abc 1. .5 1e3 1,5 '' '+5' -h; do
