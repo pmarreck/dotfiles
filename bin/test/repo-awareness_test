@@ -173,5 +173,38 @@ git -C "$work/repo" update-ref refs/remotes/origin/main HEAD
 for harness in codex claude; do
 	check test "$(drift_hook "$harness" 22224 PostToolUse)" = ''
 done
+
+# Exercise the real commit path. A large working tree must still allow a
+# smaller commit, and Markdown does not count toward the aggregate limit.
+size_repo="$work/staged-size"
+git init -qb main "$size_repo" || exit 1
+size_git() { git -C "$size_repo" "$@"; }
+size_git config user.name Test
+size_git config user.email test@example.invalid
+size_git -c core.hooksPath=/dev/null commit -qm initial --allow-empty > "$work/commit.log" 2>&1 ||
+	{ cat "$work/commit.log" >&2; exit 1; }
+size_git config core.hooksPath "$root/.global-githooks"
+for n in {1..8}; do seq 1 500 > "$size_repo/part-$n.txt"; done
+seq 1 4500 > "$size_repo/README.md"
+size_git add -- .
+before=$(size_git rev-parse HEAD)
+# Git should still enforce the size cap in a project shell without lua-cjson.
+output=$(LUAJIT_CJSON_CANDIDATES="$work/nocjson/luajit" bare --staged-gate --repo "$size_repo" 2>&1); status=$?
+check test "$status" -eq 1
+check test "${output#*4000 staged non-Markdown line changes}" != "$output"
+output=$(size_git commit -qm oversized 2>&1); status=$?
+check test "$status" -ne 0
+check test "${output#*4000 staged non-Markdown line changes}" != "$output"
+check test "$(size_git rev-parse HEAD)" = "$before"
+check test "$(size_git show :part-8.txt | wc -l)" -eq 500
+
+seq 1 499 > "$size_repo/part-8.txt"
+size_git add -- part-8.txt
+printf '500\n' >> "$size_repo/part-8.txt"
+output=$(size_git commit -qm focused 2>&1); status=$?
+check test "$status" -eq 0
+check test "$(size_git show HEAD:part-8.txt | wc -l)" -eq 499
+check test "$(size_git show HEAD:README.md | wc -l)" -eq 4500
+check test "$(wc -l < "$size_repo/part-8.txt")" -eq 500
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

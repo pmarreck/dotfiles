@@ -4,11 +4,16 @@
 adapters. It never fetches, stages, commits, pushes or runs tests.
 
 The default dirty-work reminder starts at 500 non-Markdown added plus removed
-lines and repeats at most hourly. It asks for a coherent, genuinely green
-increment and a commit, explicitly forbidding removed, skipped or weakened test
-coverage as a way to satisfy the reminder. That instruction is not a mechanical
-proof that coverage was preserved. Independent test review and existing coverage
-controls still matter.
+lines and repeats at most hourly. Stage a focused change with its tests and run
+the required checks for that increment before committing. If other working
+tree edits could affect the result, test the staged increment in isolation.
+Keep existing coverage and required checks intact.
+
+The pre-commit gate refuses 4,000 or more staged non-Markdown line changes
+across the commit, counting additions and removals. It uses Git's effective
+index and preserves staged and unstaged work on refusal. It leaves room to
+commit a smaller, independently green subset of a large working tree. The
+line budget measures text churn. It does not run the required checks.
 
 The primary count is the net diff between HEAD and the working tree, plus
 untracked text. Staged changes are reported separately, because staged edits can
@@ -103,6 +108,7 @@ git config repoAwareness.dirtyLines 500
 git config repoAwareness.dirtyInterval 3600
 repo-awareness --json --repo .
 repo-awareness --commit --repo .
+repo-awareness --staged-gate --repo .
 install-repo-awareness-hooks
 ```
 
