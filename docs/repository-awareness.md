@@ -19,11 +19,20 @@ repository counts current tracked file contents, including edits after staging.
 Untracked reads have a shared 4 MiB budget and exclude symlinks. The count is a
 useful bounded estimate, not a claim to have read every byte in the repository.
 
-More than one outgoing commit, or any incoming commits, produces a separate
-hourly advisory. A post-commit hook always reports the current counts. Local
-commits are never blocked by drift. Missing upstreams produce **unknown**, not
-zero. Incoming counts reflect cached remote-tracking refs; fetching remains a
-separate operation.
+Two or three outgoing commits, or any incoming commits, produce an hourly
+advisory. At four outgoing commits the advice escalates to a push checkpoint.
+It directs the agent to push once required checks pass and it has authorization,
+or tell the owner what blocks the push. A newly reached tier appears at the
+next sample. Active sessions repeat the reminder after 20 minutes for 4–9
+commits, 10 minutes for 10–15, and 5 minutes for 16 or more.
+
+The post-commit hook reports current counts and uses the same push checkpoint.
+Git's branch update gate permits up to eight unpushed commits on a branch with
+a cached remote-tracking upstream. It refuses a branch update that would grow
+the backlog beyond eight, including a ninth commit. A branch already over the
+limit can still reduce its backlog or replace its tip without increasing it.
+Fetching and pushing can advance the cached upstream. A missing upstream
+means the count is unknown.
 
 ## Host configuration repositories
 
@@ -102,7 +111,7 @@ settings. Positive integer values are required; invalid values use the defaults.
 State lives under `$XDG_STATE_HOME/repo-awareness`, or
 `$HOME/.local/state/repo-awareness`. Each repository/session gets independent
 state and a nonblocking lock. Ordinary events sample at most every 30 seconds;
-the hourly deadline and compaction bypass that cache. Clock rollback permits a
+reminder deadlines and compaction bypass that cache. Clock rollback permits a
 fresh reminder. Tests inject `REPO_AWARENESS_NOW`; normal operation uses wall time.
 
 The installer preserves unrelated configuration and stores a backup before

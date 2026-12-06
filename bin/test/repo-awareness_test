@@ -121,5 +121,57 @@ check grep -q 'no LuaJIT with lua-cjson' "$work/bare.err"
 # A candidate that passes the probe but still lacks cjson must not rerun forever.
 LUAJIT_CJSON_CANDIDATES="$work/liar/luajit" timeout 20 "$work/nocjson/luajit" "$root/bin/repo-awareness" --json --repo "$work/repo" >/dev/null 2>&1; status=$?
 check test "$status" = 1
+
+# Use actual Git divergence and a fake clock to check delivery in both harnesses.
+drift_hook() {
+	printf '{"cwd":"%s","session_id":"drift-%s","hook_event_name":"%s"}' "$work/repo" "$1" "$3" |
+		REPO_AWARENESS_NOW="$2" "$root/bin/repo-awareness" --harness "$1"
+}
+drift_notice() {
+	jq -e --arg event "$1" --arg count "$2 ahead" '
+		.hookSpecificOutput | .hookEventName == $event and
+		(.additionalContext | contains($count) and contains("Push this branch") and contains("tell the owner why"))
+	' >/dev/null <<< "$3"
+}
+git -C "$work/repo" update-ref refs/remotes/origin/main HEAD
+empty_commits() {
+	local n
+	for ((n=0; n<$1; n++)); do
+		# Synthesize an over-limit history by creating fixture commits without
+		# remote tracking. The actual reminders use the branch's normal config.
+		git -C "$work/repo" -c "branch.$branch.remote=." commit -qm drift --allow-empty --only \
+			> "$work/commit.log" 2>&1 || { cat "$work/commit.log" >&2; return 1; }
+	done
+}
+empty_commits 3 || exit 1
+for harness in codex claude; do
+	output=$(drift_hook "$harness" 20000 UserPromptSubmit)
+	check test -n "$output"
+	check test "${output#*Push this branch}" = "$output"
+done
+empty_commits 1 || exit 1
+for harness in codex claude; do
+	check drift_notice PostToolUse 4 "$(drift_hook "$harness" 20031 PostToolUse)"
+	check test "$(drift_hook "$harness" 21230 PostToolUse)" = ''
+	check drift_notice UserPromptSubmit 4 "$(drift_hook "$harness" 21231 UserPromptSubmit)"
+done
+empty_commits 6 || exit 1
+for harness in codex claude; do
+	check drift_notice PostToolUse 10 "$(drift_hook "$harness" 21262 PostToolUse)"
+	check test "$(drift_hook "$harness" 21861 PostToolUse)" = ''
+	check drift_notice UserPromptSubmit 10 "$(drift_hook "$harness" 21862 UserPromptSubmit)"
+done
+empty_commits 6 || exit 1
+for harness in codex claude; do
+	check drift_notice PostToolUse 16 "$(drift_hook "$harness" 21893 PostToolUse)"
+	check test "$(drift_hook "$harness" 22192 PostToolUse)" = ''
+	check drift_notice PostToolUse 16 "$(drift_hook "$harness" 22193 PostToolUse)"
+done
+output=$("$root/bin/repo-awareness" --commit --repo "$work/repo")
+check test "${output#*Push this branch}" != "$output"
+git -C "$work/repo" update-ref refs/remotes/origin/main HEAD
+for harness in codex claude; do
+	check test "$(drift_hook "$harness" 22224 PostToolUse)" = ''
+done
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

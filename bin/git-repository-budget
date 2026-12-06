@@ -2,6 +2,7 @@
 -- Shared-repository capacity checks. Never prune, remove or reset user work.
 local ffi = require("ffi")
 local bit = require("bit")
+local max_unpushed=8
 ffi.cdef[[
 int open(const char *, int, ...); int close(int); int flock(int, int);
 int fcntl(int, int, ...); int setenv(const char *, const char *, int);
@@ -62,7 +63,11 @@ local function refuse(kind, current, projected, maximum)
 end
 local function heads(base)
 	local set, n = {}, 0
-	for name in get(base, "for-each-ref", "--format=%(refname)", "refs/heads"):gmatch("[^\n]+") do set[name] = true; n = n+1 end
+	for line in get(base, "for-each-ref", "--format=%(refname) %(upstream)", "refs/heads"):gmatch("[^\n]+") do
+		local name, upstream = line:match("^(%S+) (.*)$")
+		assert(name, "malformed branch listing")
+		set[name]=upstream; n=n+1
+	end
 	return set, n
 end
 local function worktrees(base)
@@ -211,6 +216,21 @@ local function run(raw, args)
 	release_lock()
 	return code
 end
+local function backlog_allowed(base, name, upstream, old, new)
+	if not upstream:match("^refs/remotes/") or old==new then return true end
+	local remote,status=capture(extend(base,"rev-parse","--verify","--quiet",upstream.."^{commit}"))
+	if status==1 then return true end -- No cached remote commit to compare.
+	assert(status==0, "cannot resolve cached upstream")
+	remote=assert(remote:match("^(%x+)\n$"), "invalid cached upstream commit")
+	local projected=assert(tonumber(get(base,"rev-list","--count",remote..".."..new)))
+	if projected<=max_unpushed then return true end
+	local current=assert(tonumber(get(base,"rev-list","--count",remote..".."..old)))
+	if projected<=current then return true end
+	io.stderr:write(string.format(
+		"BLOCKED: %s has %d unpushed commits against cached %s; this update would leave %d (limit %d). Run the required checks and push authorized work, or tell the owner what is blocking the push.\n",
+		name:sub(#"refs/heads/"+1),current,upstream:sub(#"refs/remotes/"+1),projected,max_unpushed))
+	return false
+end
 local function reference(state)
 	if state ~= "prepared" then return 0 end
 	local payload=io.read("*a")
@@ -222,9 +242,11 @@ local function reference(state)
 		local old,new,name=line:match("^(%S+) (%S+) (%S+)$"); assert(name,"malformed reference transaction")
 		if name:match("^refs/heads/") then
 			local exists=not new:match("^0+$")
-			if exists and not existing[name] then after=after+1
-			elseif not exists and existing[name] then after=after-1 end
-			existing[name]=exists or nil
+			local upstream=existing[name]
+			if exists and upstream and not old:match("^0+$") and not backlog_allowed(base,name,upstream,old,new) then return 1 end
+			if exists and not upstream then after=after+1
+			elseif not exists and upstream then after=after-1 end
+			existing[name]=exists and (upstream or "") or nil
 		end
 	end
 	if after<=before then return 0 end -- Updating, renaming and cleanup stay possible.

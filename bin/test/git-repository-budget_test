@@ -109,5 +109,55 @@ run checkout main; check test "$rc" -eq 0
 output=$(timeout 3 "$gate" --run "$real_git" -C "$work/repo" branch -f custom-five HEAD 2>&1); rc=$?
 check test "$rc" -eq 0
 if [[ -s $work/repo/hook-pid ]]; then kill "$(cat "$work/repo/hook-pid")" 2>/dev/null; fi
+
+# The push backlog limit is exercised against real branch updates, with a
+# synthetic remote-tracking ref. The fixture does no network I/O.
+drift_repo="$work/drift"
+"$real_git" init -qb main "$drift_repo" || exit 1
+"$real_git" -C "$drift_repo" config user.name 'Budget Test'
+"$real_git" -C "$drift_repo" config user.email test@example.invalid
+"$real_git" -C "$drift_repo" config core.hooksPath /dev/null
+"$real_git" -C "$drift_repo" commit -qm initial --allow-empty || exit 1
+"$real_git" -C "$drift_repo" update-ref refs/remotes/origin/main HEAD || exit 1
+"$real_git" -C "$drift_repo" remote add origin "$work/nonexistent-remote" || exit 1
+"$real_git" -C "$drift_repo" branch --set-upstream-to=origin/main >/dev/null || exit 1
+for ((n=1; n<=7; n++)); do
+	"$real_git" -C "$drift_repo" commit -qm "local $n" --allow-empty || exit 1
+done
+drift_git() { "$real_git" -C "$drift_repo" "$@"; }
+drift_commit() { "$gate" --run "$real_git" -C "$drift_repo" commit "$@"; }
+ahead() { drift_git rev-list --count '@{u}..HEAD'; }
+output=$(drift_commit -qm eighth --allow-empty 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(ahead)" -eq 8
+before=$(drift_git rev-parse HEAD)
+printf 'pending change\n' > "$drift_repo/change.txt"
+drift_git add change.txt
+output=$(drift_commit -qm ninth 2>&1); rc=$?
+check test "$rc" -ne 0
+check test "${output#*8 unpushed commits}" != "$output"
+check test "$(drift_git rev-parse HEAD)" = "$before"
+check test "$(drift_git show :change.txt)" = 'pending change'
+# Native Git using the global dispatcher enforces the same limit even when
+# standard pre-commit hooks are disabled for this fixture.
+output=$(drift_git -c core.hooksPath="$root/.global-githooks" commit --no-verify -qm native-ninth 2>&1); rc=$?
+check test "$rc" -ne 0
+check test "$(ahead)" -eq 8
+# Rewriting the existing tip without increasing the number of outstanding
+# commits is allowed. When the cached upstream advances, one slot opens.
+output=$(drift_commit --amend --only --allow-empty -qm amended 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(ahead)" -eq 8
+check test "$(drift_git rev-parse HEAD)" != "$before"
+check test "$(drift_git show :change.txt)" = 'pending change'
+drift_git update-ref refs/remotes/origin/main "$(drift_git rev-parse HEAD~7)" || exit 1
+output=$(drift_commit -qm reopened 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(ahead)" -eq 8
+# A branch already over budget can still be reduced.
+drift_git update-ref refs/remotes/origin/main "$(drift_git rev-parse HEAD~9)" || exit 1
+output=$("$gate" --run "$real_git" -C "$drift_repo" update-ref refs/heads/main HEAD^ 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(ahead)" -eq 8
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

@@ -204,14 +204,26 @@ local function collect()
 	s.pending_lines=math.max(s.changed_lines,s.staged_lines)
 	return s
 end
+local push_checkpoint_ahead=4
+local function drift_interval(s)
+	local ahead=s.ahead or 0
+	if ahead>15 then return 300 end
+	if ahead>=10 then return 600 end
+	if ahead>=push_checkpoint_ahead then return 1200 end
+	if ahead>1 or (s.behind or 0)>0 then return 3600 end
+end
 local function message(s)
 	local msg=string.format('Git checkpoint: %d uncommitted non-Markdown line changes (+%d/-%d, net HEAD to working tree, including untracked text); %s ahead, %s behind.',s.changed_lines,s.added,s.removed,tostring(s.ahead or 'unknown'),tostring(s.behind or 'unknown'))
 	msg=msg..string.format(' Index separately contains %d changed lines (not added to the net count).',s.staged_lines)
 	if s.binary_files>0 or s.untracked_unmeasured>0 or s.incomplete then msg=msg..string.format(' Also %d binary files and %d unmeasured untracked files; incomplete counts are not a clean bill of health.',s.binary_files,s.untracked_unmeasured) end
 	if s.detached then msg=msg..' Detached HEAD; preserve work before choosing a branch.' end
 	if s.pending_lines>=threshold then msg=msg..' ALERT: Get a coherent increment to a valid green test state, then commit. Do not remove, skip, weaken or hide test coverage to get green.' end
-	if (s.ahead or 0)>1 then msg=msg..' ALERT: With valid test evidence, consider a push/sync.' end
 	if (s.behind or 0)>0 then msg=msg..' NOTICE: Remote commits are not integrated; fetch and reconcile without discarding local work.' end
+	local ahead=s.ahead or 0
+	if ahead>=push_checkpoint_ahead then
+		msg=msg..' PUSH CHECKPOINT: Push this branch once the required checks pass, if authorized.'
+			..' If anything is blocking the push, tell the owner why.'
+	elseif ahead>1 then msg=msg..' ALERT: With valid test evidence, consider a push/sync.' end
 	if s.upstream then msg=msg..' Counts use cached '..s.upstream..'; no fetch was performed.' else msg=msg..' No usable upstream: divergence is unknown, not zero.' end
 	return msg
 end
@@ -247,7 +259,8 @@ local function repository_context()
 	if marker then state.compacted=true; save(); close(); return nil end
 	local force=compact_start or state.compacted
 	if grok_prompt then close(); return nil end
-	local deadline=math.min((state.dirty_at or math.huge)+interval,(state.drift_at or math.huge)+3600)
+	local previous_drift_interval=state.drift_interval or 3600
+	local deadline=math.min((state.dirty_at or math.huge)+interval,(state.drift_at or math.huge)+previous_drift_interval)
 	if not force and now<deadline and state.sample and now-(state.sample_at or 0)<30 and now>=(state.sample_at or 0) then close(); return nil end
 	local s=collect(); state.sample=s; state.sample_at=now
 	local function due(name,active,seconds)
@@ -255,9 +268,11 @@ local function repository_context()
 		if not state[name] or now-state[name]>=seconds or now<state[name] then return true end
 		return false
 	end
-	local drift=(s.ahead or 0)>1 or (s.behind or 0)>0
+	local drift_seconds=drift_interval(s)
+	local drift=drift_seconds~=nil
 	local dirty_due=due('dirty_at',s.pending_lines>=threshold,interval)
-	local drift_due=due('drift_at',drift,3600)
+	local drift_due=due('drift_at',drift,drift_seconds) or (drift and drift_seconds<previous_drift_interval)
+	state.drift_interval=drift_seconds
 	local emit=force or dirty_due or drift_due
 	if emit then
 		if s.pending_lines>=threshold then state.dirty_at=now end
