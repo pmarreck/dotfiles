@@ -109,6 +109,15 @@ bash_case "process list filtered by store regex" \
 	"ps -eo pid,ppid,etimes,args --width 320 | rg ' (bash|/nix/store/[^ ]+/bin/bash) /nix/store/.*(check|host|run)\.sh' | head -18" ALLOWED
 bash_case "bounded listing filtered by slash regex" \
 	"rg --files /home/x/llm_skills | rg '/(work-rhythm|repository-and-privacy)\.frontmatter\.md$'" ALLOWED
+bounded_filter="rg --files /home/x/llm_skills | rg '/(work-rhythm|repository-and-privacy)\.frontmatter\.md$'"
+bash_case "set -e then bounded listing" $'set -e\n'"$bounded_filter" ALLOWED
+bash_case "git status then bounded listing" $'git status --short\n'"$bounded_filter" ALLOWED
+bash_case "real store path after an earlier line" \
+	$'set -e\n'"ps -eo args | rg '/(check|run)' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "multiline shell quote keeps conservative checking" \
+	"$(printf 'bash -c "\n%s\n"' "rg -n 'check' /nix/store")" BLOCKED "rg over /nix/store"
+bash_case "continued command keeps conservative checking" \
+	$'set -e\nfind /nix/store \\\n-name x' BLOCKED "find over /nix/store"
 bash_case "actual path after quoted pattern" \
 	"ps -eo args | rg 'check' /nix/store" BLOCKED "rg over /nix/store"
 bash_case "store path before quoted filter" \

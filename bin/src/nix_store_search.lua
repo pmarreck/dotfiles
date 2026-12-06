@@ -138,6 +138,7 @@ end
 -- Preserve the rest of the command so actual paths and cwd are checked.
 local function mask_rg_patterns(line)
 	local parts, start = {}, 1
+	local standalone = true
 	local function mask_stage(stage)
 		local first, last = rg_pattern_range(line, stage)
 		if first then
@@ -152,22 +153,38 @@ local function mask_rg_patterns(line)
 		if quote == "'" then
 			if c == quote then quote = nil end
 		elseif c == "\\" then
+			if i == #line then return line, false end
 			i = i + 1
 		elseif c == "$" or c == "\x60" then
 			-- Do not try to follow shell expansions or nested executable text.
-			return line
+			return line, false
 		elseif quote then
 			if c == quote then quote = nil end
 		elseif c == "'" or c == '"' then
 			quote = c
+		elseif c == "(" or c == ")" then
+			standalone = false
 		elseif c == "|" and line:sub(i - 1, i - 1) ~= "|" then
 			i = mask_stage(i + 1) or i
 		end
 		i = i + 1
 	end
-	if quote or #parts == 0 then return line end
+	if quote then return line, false end
+	if #parts == 0 then return line, standalone end
 	parts[#parts + 1] = line:sub(start)
-	return table.concat(parts)
+	return table.concat(parts), standalone
+end
+
+-- A physical newline can be inside shell syntax. Apply the same pattern
+-- recognition to a multi-line command only if every line is self-contained.
+local function mask_rg_lines(lines, single_line)
+	local masked = {}
+	for i, line in ipairs(lines) do
+		local rewritten, standalone = mask_rg_patterns(line)
+		if not single_line and not standalone then return lines end
+		masked[i] = rewritten
+	end
+	return masked
 end
 
 local function recursive_grep(words, k)
@@ -227,13 +244,14 @@ function M.check_command(text, cwd)
 	local state = { root_cwd = cwd ~= nil and cwd ~= "" and M.covers_store(cwd) }
 	local lines = {}
 	for line in (text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
-	local scripts = {}
+	local scripts, heredoc = {}, false
 	local i = 1
 	while i <= #lines do
 		local line = strip_comment(lines[i])
 		scripts[#scripts + 1] = line
 		local marker = line:match("<<%-?%s*['\"]?([%w_]+)['\"]?")
 		if marker then
+			heredoc = true
 			local feeds_shell = false
 			for _, w in ipairs(words_of(line)) do
 				if SHELLISH[base(w)] then feeds_shell = true end
@@ -247,8 +265,8 @@ function M.check_command(text, cwd)
 		i = i + 1
 	end
 	local single_line = not text:gsub("\n$", ""):find("\n", 1, true)
-	for _, line in ipairs(scripts) do
-		if single_line then line = mask_rg_patterns(line) end
+	local scanned = (heredoc and not single_line) and scripts or mask_rg_lines(scripts, single_line)
+	for _, line in ipairs(scanned) do
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)
 			if reason then return reason end
