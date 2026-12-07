@@ -11,9 +11,16 @@ input=$(cat && printf x) || exit 2
 input=${input%x}
 repository=$(git rev-parse --absolute-git-dir) || exit 2
 digest=$(printf '%s' "$input" | git hash-object --stdin) || exit 2
-identity="$repository:$digest"
+# Git passes the remote's name and the URL it is pushing to, after insteadOf, pushInsteadOf and pushurl.
+# The gate looks that URL up in its per-remote settings, so the URL is part of what was checked.
+url=${2-}
+identity="$repository:$url:$digest"
 if [[ ${REPO_PUSH_EVIDENCE_CHECKED:-} != "$identity" ]]; then
-	"$root/bin/git-push-evidence" < <(printf '%s' "$input") || exit "$?"
+	if (($# >= 2)); then
+		"$root/bin/git-push-evidence" --remote-url "$url" < <(printf '%s' "$input") || exit "$?"
+	else
+		"$root/bin/git-push-evidence" < <(printf '%s' "$input") || exit "$?"
+	fi
 	export REPO_PUSH_EVIDENCE_CHECKED="$identity"
 fi
 if [[ -n $delegate && -x $delegate && ! -d $delegate ]]; then

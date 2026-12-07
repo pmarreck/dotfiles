@@ -10,8 +10,13 @@ local function trim(s) return (s or ''):gsub('[\r\n]+$','') end
 local function git(args) return capture('git '..args) end
 local function fail(s) io.stderr:write('Push evidence: '..s..'\n'); os.exit(1) end
 if arg[1]=='--help' or arg[1]=='-h' then
-	print([[git-push-evidence [--check REV | --prepare REV | --evidence-commit REV]
+	print([[git-push-evidence [--remote-url URL | --check REV | --prepare REV | --evidence-commit REV]
 Default: inspect git pre-push ref updates on stdin; never run tests.
+--remote-url: the same, for a push to URL (the pre-push hook passes the URL Git is pushing to).
+  Per-remote settings come from src/git-push-evidence.conf beside this script (Git config syntax),
+  as committed in this script's own repository. A [remote "URL"] section with evidence = none and
+  a reason skips the checks for pushes to URL; every such push prints the reason and that no checks
+  were verified. Pushes of this script's own repository ignore the file.
 --check: query already-realized checks for REV (also never runs tests).
 --prepare: explicitly build the required checks for immutable REV.
 --evidence-commit: print the commit whose evidence covers REV: REV itself, or the last code commit
@@ -28,9 +33,10 @@ checks are then read from DIR/flake.nix, while .push-checks stays at the reposit
 	os.exit(0)
 end
 local prepare=arg[1]=='--prepare'
-if #arg>0 and not ((prepare or arg[1]=='--check' or arg[1]=='--evidence-commit') and #arg==2) then fail('invalid arguments; use --help') end
+local remote_url=arg[1]=='--remote-url' and #arg==2 and arg[2] or nil
+if #arg>0 and not remote_url and not ((prepare or arg[1]=='--check' or arg[1]=='--evidence-commit') and #arg==2) then fail('invalid arguments; use --help') end
 local revisions={}
-if #arg>0 then revisions[1]=arg[2]
+if #arg>0 and not remote_url then revisions[1]=arg[2]
 else
 	for line in io.lines() do
 		local localref,sha,remoteref,remote=line:match('^(%S+) (%x+) (%S+) (%x+)$')
@@ -41,6 +47,87 @@ end
 if #revisions==0 then os.exit(0) end
 local root,rc=git('rev-parse --show-toplevel'); if rc~=0 then fail('a working repository is required') end
 root=trim(root)
+-- Per-remote settings live in src/git-push-evidence.conf beside this script, in Git config syntax. They are not the
+-- pushed repository's to change: Git reads them from the committed HEAD of this script's own checkout, without
+-- includes and with Git's repository and config variables cleared, because a hook runs with those variables pointing
+-- at the pushed repository. A section applies when its URL names the destination Git is actually pushing to. Pushes
+-- of this script's own repository ignore the file, and anything uncertain (no checkout, no file, a file Git cannot
+-- read) leaves the full rule in force.
+-- A remote URL is compared by host and path, ignoring the user name, port, host case and a trailing .git; a local
+-- path matches only the same path, never a host.
+local function remote_identity(u)
+	u=u:gsub('/+$',''):gsub('%.git$',''):gsub('/+$','')
+	local scheme,rest=u:match('^(%a[%w+.-]*)://(.*)$')
+	if scheme then
+		if scheme:lower()=='file' then return 'path:'..rest end
+		local authority=rest:match('^[^/]*')
+		return authority:gsub('^.*@',''):gsub(':%d*$',''):lower()..rest:sub(#authority+1)
+	end
+	local userhost,path=u:match('^([^/:]+):(.*)$')
+	if userhost then return userhost:gsub('^.*@',''):lower()..'/'..path:gsub('^/+','') end
+	return 'path:'..u
+end
+local settings_file='src/git-push-evidence.conf'
+local function remote_settings(destination)
+	local wanted=remote_identity(destination)
+	if wanted=='path:' then return nil end -- an empty URL names no remote
+	local isolated='env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY '..
+		'-u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES '..
+		'-u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT git'
+	local function real(path)
+		local resolved,rrc=capture('realpath -- '..quote(path)..' 2>/dev/null || readlink -f -- '..quote(path))
+		return rrc==0 and trim(resolved) or nil
+	end
+	local script=real(arg[0]); if not script then return nil end
+	local here=isolated..' -C '..quote(script:match('^(.*)/[^/]*$') or '.')
+	local prefix,prc=capture(here..' rev-parse --show-prefix'); if prc~=0 then return nil end
+	local mine,mrc=capture(here..' rev-parse --path-format=absolute --git-common-dir')
+	local theirs,trc=git('rev-parse --path-format=absolute --git-common-dir')
+	if mrc~=0 or trc~=0 then return nil end
+	mine,theirs=real(trim(mine)),real(trim(theirs))
+	if not mine or not theirs or mine==theirs then return nil end
+	local blob=quote('HEAD:'..trim(prefix)..settings_file)
+	local _,erc=capture(here..' cat-file -e '..blob); if erc~=0 then return nil end
+	-- Git reports a malformed file on stderr yet still prints, and exits 0 with, the settings before the error, so any
+	-- complaint at all means the file is not read.
+	local complaint=capture(here..' config --no-includes --blob='..blob..' --list 2>&1 >/dev/null')
+	if complaint:match('%S') then
+		io.stderr:write('Push evidence: ignoring the gate\'s '..settings_file..': '..trim(complaint)..'\n')
+		return nil
+	end
+	local found,frc=capture(here..' config --no-includes -z --blob='..blob..' --get-regexp '..quote('^remote\\.')..' 2>/dev/null')
+	if frc~=0 then return nil end
+	local settings={evidence={}}
+	for record in found:gmatch('([^%z]*)%z') do
+		local section,name,value=record:match('^remote%.(.*)%.([^.\n]*)\n(.*)$')
+		if section and remote_identity(section)==wanted then
+			settings.remote=section
+			if name=='evidence' then settings.evidence[#settings.evidence+1]=value
+			elseif name=='reason' and value:match('%S') then settings.reason=value end
+		end
+	end
+	return settings.remote and settings
+end
+if remote_url then
+	local settings=remote_settings(remote_url)
+	if settings and #settings.evidence>0 then
+		local none=true
+		for _,value in ipairs(settings.evidence) do none=none and value=='none' end
+		local problem=(not none and 'the only evidence setting is none') or (not settings.reason and 'evidence = none needs a reason')
+		if problem then
+			io.stderr:write('Push evidence: ignoring the gate\'s '..settings_file..' for '..settings.remote..': '..problem..'.\n')
+		else
+			local tips,counted=0,{}
+			for _,revision in ipairs(revisions) do
+				if not counted[revision] then counted[revision]=true; tips=tips+1 end
+			end
+			io.stderr:write('Push evidence: not required for '..settings.remote..' ('..settings.reason..'), as set in the gate\'s '..
+				settings_file..'.\n'..
+				'Push evidence: NO CHECKS WERE VERIFIED for '..tips..' commit tip(s). Run the tests yourself when a change needs them.\n')
+			os.exit(0)
+		end
+	end
+end
 local url='git+file://'..root:gsub('[^%w/_.~-]',function(c) return string.format('%%%02X',c:byte()) end)
 local configured,status=git('config --get-all pushEvidence.check')
 if status~=0 and status~=1 then fail('cannot read required-check configuration') end
