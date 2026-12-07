@@ -20,8 +20,8 @@ Default: inspect git pre-push ref updates on stdin; never run tests.
 --check: query already-realized checks for REV (also never runs tests).
 --prepare: explicitly build the required checks for immutable REV.
 --evidence-commit: print the commit whose evidence covers REV: REV itself, or the last code commit
-when every commit since it changes only documentation (Markdown and similar). Such a tip reuses
-that commit's evidence, and the push says so.
+when every commit since it changes only documentation (Markdown and similar, and .dirtree-state).
+Such a tip reuses that commit's evidence, and the push says so.
 Checks: git config --add pushEvidence.check checks.SYSTEM.NAME;
 otherwise committed .push-checks, then checks from .mechatron-prime/targets.
 No declaration or no successful cached outputs means refusal.
@@ -192,11 +192,14 @@ end
 -- Documentation does not change what the checks build or test, so a tip whose commits since the last code change
 -- touch only documentation reuses that commit's evidence (owner 2026-11-27). CI still tests the pushed tip. A .txt
 -- file is documentation unless its path names tests, fixtures, data or examples, where tests read such files; a
--- rename is a deletion plus an addition.
+-- rename is a deletion plus an addition. .dirtree-state, the dirtree tool's committed tree state and annotations,
+-- is documentation by its exact name (owner 2026-12-07); a name that only ends in .dirtree-state is not.
 local doc_extensions={md=true,markdown=true,mdx=true,rst=true,adoc=true,asciidoc=true,org=true}
 local doc_names={README=true,CHANGELOG=true,CONTRIBUTING=true,LICENSE=true,COPYING=true,NOTICE=true,AUTHORS=true}
+local doc_exact_names={['.dirtree-state']=true}
 local function is_documentation(path)
 	local name=path:match('([^/]+)$'); local extension=name:match('%.([^.]+)$')
+	if doc_exact_names[name] then return true end
 	if not extension then return doc_names[name:upper()]==true end
 	extension=extension:lower()
 	if extension=='txt' then

@@ -254,6 +254,20 @@ for fixture in tests/fixtures/expected.txt testdata/out.txt examples/output.txt 
 	mkdir -p "$docs/${fixture%/*}" && printf 'expected output\n' > "$docs/$fixture" && docs_commit "$fixture"
 	docs_gate --check HEAD; check test "$fixture:$rc" != "$fixture:0"
 done
+# .dirtree-state, the committed state of the dirtree tool, counts as documentation by its exact name (owner
+# 2026-12-07), at the root or in a subdirectory. A name that merely ends in .dirtree-state does not, and neither
+# does a commit that pairs it with code.
+git -C "$docs" checkout -q --detach "$coded"
+printf 'open=[bin]\n' > "$docs/.dirtree-state" && docs_commit dirtree
+mkdir -p "$docs/sub" && printf 'open=[x]\n' > "$docs/sub/.dirtree-state" && docs_commit dirtree-sub
+docs_gate --evidence-commit HEAD; check test "$rc:$output" = "0:$coded"
+docs_gate --check HEAD; check test "$rc" = 0
+git -C "$docs" checkout -q --detach "$coded"
+printf 'open=[bin]\n' > "$docs/.dirtree-state" && printf 'z\n' >> "$docs/main.lua" && docs_commit dirtree-mixed
+docs_gate --check HEAD; check test "$rc" != 0
+git -C "$docs" checkout -q --detach "$coded"
+printf 'open=[bin]\n' > "$docs/notes.dirtree-state" && docs_commit dirtree-lookalike
+docs_gate --check HEAD; check test "$rc" != 0
 # A flake in a subdirectory: pushEvidence.flakeDir reads DIR/flake.nix and names DIR in the query, while
 # .push-checks stays at the root. Without the setting the gate refuses, and a setting that leaves the tree is refused
 # before Nix is asked anything.
