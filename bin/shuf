@@ -12,9 +12,7 @@
 # stderr in orange — the caller probably wants GNU semantics and will
 # misbehave silently otherwise. Set MUTE_GNU_WRAPPER_WARNINGS=1 to suppress.
 #
-# Recursion guard: the function below resolves the wrapper's own canonical
-# path and skips any fallback candidate whose readlink -f matches it — so
-# the wrapper can't pick itself up via PATH lookup.
+# PATH fallback skips other copies of Dotfiles wrappers.
 
 # Hand-off nesting guard (bin/src/wrapper_depth.bash). As a function in an
 # interactive shell this must not raise the shell's own count, so only the
@@ -24,24 +22,12 @@
 
 shuf() {
 	dotfiles_wrapper_depth shuf || return
-	local self
-	self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
-
 	local whichshuf
 	# Prefer gshuf (full path via type -P; gshuf is never us)
 	whichshuf=$(type -P gshuf 2>/dev/null)
 	local is_gnu=1
 	if [ -z "$whichshuf" ]; then
-		# No gshuf — find the first shuf on PATH whose canonical path isn't us
-		local candidate canonical
-		while IFS= read -r candidate; do
-			[ -z "$candidate" ] && continue
-			canonical=$(readlink -f "$candidate" 2>/dev/null) || canonical="$candidate"
-			if [ "$canonical" != "$self" ]; then
-				whichshuf="$candidate"
-				break
-			fi
-		done < <(type -aP shuf 2>/dev/null)
+		whichshuf=$(dotfiles_native_tool shuf "${BASH_SOURCE[0]}") || :
 		# Detect whether the fallback is GNU. GNU has `--version` and
 		# prints "(GNU coreutils)"; BSD-flavored tools error out instead.
 		is_gnu=0

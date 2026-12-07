@@ -11,9 +11,7 @@
 # in orange — the caller probably wants GNU semantics and will misbehave
 # silently otherwise. Set MUTE_GNU_WRAPPER_WARNINGS=1 to suppress.
 #
-# Recursion guard: the function below resolves the wrapper's own canonical
-# path and skips any fallback candidate whose readlink -f matches it — so
-# the wrapper can't pick itself up via PATH lookup.
+# PATH fallback skips other copies of Dotfiles wrappers.
 
 # Hand-off nesting guard (bin/src/wrapper_depth.bash). As a function in an
 # interactive shell this must not raise the shell's own count, so only the
@@ -23,24 +21,12 @@
 
 tac() {
 	dotfiles_wrapper_depth tac || return
-	local self
-	self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
-
 	local whichtac
 	# Prefer gtac (full path via type -P; gtac is never us)
 	whichtac=$(type -P gtac 2>/dev/null)
 	local is_gnu=1
 	if [ -z "$whichtac" ]; then
-		# No gtac — find the first tac on PATH whose canonical path isn't us
-		local candidate canonical
-		while IFS= read -r candidate; do
-			[ -z "$candidate" ] && continue
-			canonical=$(readlink -f "$candidate" 2>/dev/null) || canonical="$candidate"
-			if [ "$canonical" != "$self" ]; then
-				whichtac="$candidate"
-				break
-			fi
-		done < <(type -aP tac 2>/dev/null)
+		whichtac=$(dotfiles_native_tool tac "${BASH_SOURCE[0]}") || :
 		# Detect whether the fallback is GNU. GNU has `--version` and
 		# prints "(GNU coreutils)"; BSD-flavored tools error out instead.
 		is_gnu=0

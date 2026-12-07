@@ -33,18 +33,6 @@ fi
 readonly GUARDED_HOME="$guarded_home"
 unset guarded_home passwd_entry dscl_home
 
-find_real_tool() {
-	local tool="$1"
-	local candidate
-	while IFS= read -r candidate; do
-		[[ -x "$candidate" ]] || continue
-		[[ "$candidate" -ef "${BASH_SOURCE[0]}" ]] && continue
-		printf '%s\n' "$candidate"
-		return 0
-	done < <(type -a -p "$tool" 2>/dev/null)
-	return 1
-}
-
 canonical_path() {
 	local path="$1"
 	local resolved
@@ -478,7 +466,7 @@ case "$INVOKED_AS" in
 		;;
 esac
 
-real_tool="$(find_real_tool "$INVOKED_AS")" || {
+real_tool="$(dotfiles_native_tool "$INVOKED_AS" "${BASH_SOURCE[0]}")" || {
 	printf '%s-guard: unable to find the real %s executable after the wrapper on PATH\n' "$INVOKED_AS" "$INVOKED_AS" >&2
 	exit 127
 }

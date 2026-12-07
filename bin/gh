@@ -8,13 +8,8 @@ script_dir=$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 2
 . "$script_dir/src/wrapper_depth.bash"
 dotfiles_wrapper_depth "gh" || exit
 export DOTFILES_WRAPPER_DEPTH=$_dotfiles_wrapper_next
-real=''
-IFS=: read -r -a search_dirs <<< "$PATH"
-for directory in "${search_dirs[@]}"; do
-	candidate="${directory:-.}/gh"
-	if [[ -f $candidate && -x $candidate && ! $candidate -ef ${BASH_SOURCE[0]} ]]; then real=$candidate; break; fi
-done
-if [[ -z $real ]]; then printf 'gh spelling gate: underlying gh executable not found.\n' >&2; exit 127; fi
+real=$(dotfiles_native_tool gh "${BASH_SOURCE[0]}") ||
+	{ printf 'gh spelling gate: underlying gh executable not found.\n' >&2; exit 127; }
 original=("$@")
 prefix=()
 while (( $# )); do

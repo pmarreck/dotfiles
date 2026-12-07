@@ -13,9 +13,7 @@
 # for legitimate BSD-aware callers; set MUTE_GNU_WRAPPER_WARNINGS=1 in
 # that case (or globally if the noise outweighs the safety net).
 #
-# Recursion guard: the function below resolves the wrapper's own
-# canonical path and skips any fallback candidate whose readlink -f
-# matches it — so the wrapper can't pick itself up via PATH lookup.
+# PATH fallback skips other copies of Dotfiles wrappers.
 
 # Hand-off nesting guard (bin/src/wrapper_depth.bash). As a function in an
 # interactive shell this must not raise the shell's own count, so only the
@@ -25,24 +23,12 @@
 
 date() {
 	dotfiles_wrapper_depth date || return
-	local self
-	self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
-
 	local whichdate
 	# Prefer gdate (full path via type -P; gdate is never us)
 	whichdate=$(type -P gdate 2>/dev/null)
 	local is_gnu=1
 	if [ -z "$whichdate" ]; then
-		# No gdate — find the first date on PATH whose canonical path isn't us
-		local candidate canonical
-		while IFS= read -r candidate; do
-			[ -z "$candidate" ] && continue
-			canonical=$(readlink -f "$candidate" 2>/dev/null) || canonical="$candidate"
-			if [ "$canonical" != "$self" ]; then
-				whichdate="$candidate"
-				break
-			fi
-		done < <(type -aP date 2>/dev/null)
+		whichdate=$(dotfiles_native_tool date "${BASH_SOURCE[0]}") || :
 		# Detect whether the fallback is GNU. GNU has `--version` and
 		# prints "(GNU coreutils)"; BSD prints usage to stderr and exits non-zero.
 		is_gnu=0

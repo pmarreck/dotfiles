@@ -18,9 +18,7 @@
 # macOS) we warn to stderr in orange. Set MUTE_GNU_WRAPPER_WARNINGS=1
 # to suppress.
 #
-# Recursion guard: the function below resolves the wrapper's own
-# canonical path and skips any fallback candidate whose readlink -f
-# matches it — so the wrapper can't pick itself up via PATH lookup.
+# PATH fallback skips other copies of Dotfiles wrappers.
 
 # Hand-off nesting guard (bin/src/wrapper_depth.bash). As a function in an
 # interactive shell this must not raise the shell's own count, so only the
@@ -30,24 +28,12 @@
 
 sed() {
 	dotfiles_wrapper_depth sed || return
-	local self
-	self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
-
 	local whichsed
 	# Prefer gsed (full path via type -P; gsed is never us)
 	whichsed=$(type -P gsed 2>/dev/null)
 	local is_gnu=1
 	if [ -z "$whichsed" ]; then
-		# No gsed — find the first sed on PATH whose canonical path isn't us
-		local candidate canonical
-		while IFS= read -r candidate; do
-			[ -z "$candidate" ] && continue
-			canonical=$(readlink -f "$candidate" 2>/dev/null) || canonical="$candidate"
-			if [ "$canonical" != "$self" ]; then
-				whichsed="$candidate"
-				break
-			fi
-		done < <(type -aP sed 2>/dev/null)
+		whichsed=$(dotfiles_native_tool sed "${BASH_SOURCE[0]}") || :
 		# Detect whether the fallback is GNU. GNU has `--version` and
 		# prints "(GNU sed)"; BSD prints usage to stderr and exits non-zero.
 		is_gnu=0
