@@ -1,120 +1,154 @@
-#!/usr/bin/env bash
+#!/usr/bin/env luajit
+-- sizes: apparent (logical) and on-disk (physical) sizes of paths, as a table or a bar chart.
+local source_path = debug.getinfo(1, "S").source:sub(2)
+local script_dir = source_path:match("^(.*)/[^/]+$") or "."
+package.path = script_dir .. "/src/?.lua;" .. package.path
 
-set -euo pipefail
+local ffi = require("ffi")
+local scan = require("sizes_scan")
+local graph = require("sizes_graph")
 
-usage() {
-	cat <<'EOF'
-Usage: sizes [OPTIONS] PATH...
+local USAGE = [[Usage: sizes [OPTIONS] PATH...
 
-Report apparent (logical) and disk (physical) sizes for each specified path.
+Report apparent (logical) and disk (physical) sizes for each specified path, counted as GNU du -s
+counts them: symlinks are not followed, and a file with several hard links counts once per path.
 
 Options:
-  -h, --help     Show this help message and exit
-      --about    Show a short description and exit
-      --test     Run the sizes test suite (stdout suppressed)
-EOF
-}
+      --graph        Draw the sizes as a bar chart on a linear scale
+      --log-graph    Draw the bar chart on a logarithmic scale
+      --force-ansi   Draw the chart with Unicode blocks and color even when stdout is not a terminal
+                     (with NO_COLOR set, the blocks are drawn without color)
+      --width N      Chart width in columns (default: the terminal's width, else $COLUMNS, else 80)
+  -b, --bytes        Show exact byte counts instead of du -h style sizes
+  -h, --help         Show this help message and exit
+      --about        Show a short description and exit
+      --test         Run the sizes test suite (stdout suppressed)
 
-about() {
-	echo "sizes - show logical vs physical sizes for paths"
-}
+A chart measures every path before drawing, with progress on stderr when stderr is a terminal.
+When stdout is not a terminal, the chart is plain ASCII unless --force-ansi is given.]]
 
-run_tests() {
-	local script_dir test_script
-	script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-	test_script="$script_dir/test/sizes_test"
-	if [[ ! -x "$test_script" ]]; then
-		echo "sizes: test script not found at $test_script" >&2
-		return 1
-	fi
-	"$test_script" >/dev/null
-}
+ffi.cdef([[
+	int isatty(int fd);
+	int ioctl(int fd, unsigned long request, ...);
+	struct sizes_winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
+	struct sizes_timespec { long tv_sec; long tv_nsec; };
+	int clock_gettime(int clock, struct sizes_timespec *ts);
+]])
+local TIOCGWINSZ = ffi.os == "OSX" and 0x40087468 or 0x5413
+local CLOCK_MONOTONIC = ffi.os == "OSX" and 6 or 1
 
-normalize_size() {
-	local value="$1"
-	if [[ "$value" =~ ^[0-9]+$ ]]; then
-		printf '%sB' "$value"
+local function terminal_columns(fd)
+	if ffi.C.isatty(fd) == 0 then return nil end
+	local ws = ffi.new("struct sizes_winsize")
+	if ffi.C.ioctl(fd, TIOCGWINSZ, ws) == 0 and ws.ws_col > 0 then return ws.ws_col end
+end
+
+local clock = ffi.new("struct sizes_timespec")
+local function now()
+	ffi.C.clock_gettime(CLOCK_MONOTONIC, clock)
+	return tonumber(clock.tv_sec) + tonumber(clock.tv_nsec) / 1e9
+end
+
+local function usage_error(message)
+	io.stderr:write("sizes: " .. message .. "\nTry 'sizes --help' for usage.\n")
+	os.exit(1)
+end
+
+-- Options may come in any order; a lone -- ends them.
+local opts, paths, problems = {}, {}, {}
+local i, only_paths = 1, false
+while i <= #arg do
+	local a = arg[i]
+	if only_paths or a == "-" or a:sub(1, 1) ~= "-" then paths[#paths + 1] = a
+	elseif a == "--" then only_paths = true
+	elseif a == "-h" or a == "--help" then opts.help = true
+	elseif a == "--about" then opts.about = true
+	elseif a == "--test" then opts.test = true
+	elseif a == "--graph" or a == "--log-graph" then
+		local scale = a == "--graph" and "linear" or "log"
+		if opts.scale and opts.scale ~= scale then problems[#problems + 1] = "choose either --graph or --log-graph" end
+		opts.scale = scale
+	elseif a == "--force-ansi" then opts.force_ansi = true
+	elseif a == "-b" or a == "--bytes" then opts.bytes = true
+	elseif a == "--width" or a:match("^%-%-width=") then
+		local value = a:match("^%-%-width=(.*)$")
+		if not value then i = i + 1; value = arg[i] end
+		if not value or not value:match("^%d+$") or tonumber(value) < 20 then
+			problems[#problems + 1] = "--width needs a number of columns, at least 20"
+		else
+			opts.width = tonumber(value)
+		end
 	else
-		printf '%s' "$value"
-	fi
-}
+		problems[#problems + 1] = "unknown option: " .. a
+	end
+	i = i + 1
+end
 
-trim_directory_path() {
-	local path="$1"
-	if [[ "$path" == "/" ]]; then
-		echo "/"
-		return
-	fi
-	echo "${path%/}"
-}
+if opts.help then print(USAGE); os.exit(0) end
+if opts.about then print("sizes - show logical vs physical sizes for paths"); os.exit(0) end
+if opts.test then
+	local test = script_dir .. "/test/sizes_test"
+	local ok, _, code = os.execute("'" .. test:gsub("'", "'\\''") .. "' >/dev/null")
+	if type(ok) == "number" then os.exit(ok >= 256 and math.floor(ok / 256) or ok) end
+	os.exit(code or (ok and 0 or 1))
+end
+if #problems > 0 then usage_error(problems[1]) end
+if #paths == 0 then usage_error("no paths specified") end
+if not scan.supported then
+	io.stderr:write("sizes: unsupported platform " .. scan.platform .. "\n")
+	os.exit(1)
+end
 
-process_path() {
-	local path="$1"
-	if [[ ! -e "$path" ]]; then
-		echo "sizes: $path: No such file or directory" >&2
-		return 1
-	fi
+local format = opts.bytes and graph.bytes or graph.human
+local status = 0
 
-	local display_path logical_size physical_size stripped
-	if [[ -d "$path" ]]; then
-		stripped=$(trim_directory_path "$path")
-		display_path="${stripped}/"
+-- Progress on stderr: only on a terminal, only once a run has taken a fifth of a second, then ten times a second.
+local progress = ffi.C.isatty(2) == 1
+local progress_width = terminal_columns(2) or 80
+local started, last_shown, showing, seen = now(), 0, false, 0
+local function clear_progress()
+	if showing then io.stderr:write("\r\27[K"); showing = false end
+end
+local function maybe_progress(index, name, entries)
+	local t = now()
+	if t - started < 0.2 or t - last_shown < 0.1 then return end
+	io.stderr:write("\r\27[K" .. graph.progress_line(index, #paths, name, entries, progress_width))
+	showing, last_shown = true, t
+end
+local function report(message)
+	clear_progress()
+	io.stderr:write("sizes: " .. message .. "\n")
+	status = 1
+end
+
+local items = {}
+for index, path in ipairs(paths) do
+	if progress then maybe_progress(index, path, 0) end
+	local top, apparent, disk = scan.measure(path, function(count)
+		seen = seen + 1
+		if progress and seen % 256 == 0 then maybe_progress(index, path, count) end
+	end, report)
+	if not top then
+		report(path .. ": " .. apparent)
 	else
-		display_path="$path"
-	fi
+		local name = path
+		if top.directory then name = path:gsub("/+$", "") .. "/" end
+		if opts.scale then
+			items[#items + 1] = { name = name, apparent = apparent, disk = disk }
+		else
+			clear_progress()
+			io.write(name, "\t", format(apparent), " -> ", format(disk), "\n")
+			io.flush()
+		end
+	end
+end
+clear_progress()
 
-	logical_size=$(du -sh --apparent-size -- "$path" | awk '{print $1}')
-	physical_size=$(du -sh -- "$path" | awk '{print $1}')
-
-	logical_size=$(normalize_size "$logical_size")
-	physical_size=$(normalize_size "$physical_size")
-
-	printf '%s\t%s -> %s\n' "$display_path" "$logical_size" "$physical_size"
-	return 0
-}
-
-main() {
-	local -a paths=()
-	while [[ $# -gt 0 ]]; do
-		case "$1" in
-			-h|--help)
-				usage
-				return 0
-				;;
-			--about)
-				about
-				return 0
-				;;
-			--test)
-				run_tests
-				return $?
-				;;
-			-*)
-				echo "sizes: unknown option: $1" >&2
-				echo "Try 'sizes --help' for usage." >&2
-				return 1
-				;;
-			*)
-				paths+=("$1")
-				;;
-		esac
-		shift
-	done
-
-	if [[ ${#paths[@]} -eq 0 ]]; then
-		echo "sizes: no paths specified" >&2
-		echo "Try 'sizes --help' for usage." >&2
-		return 1
-	fi
-
-	local exit_code=0
-	for path in "${paths[@]}"; do
-		if ! process_path "$path"; then
-			exit_code=1
-		fi
-	done
-
-	return "$exit_code"
-}
-
-main "$@"
+if opts.scale and #items > 0 then
+	local fancy = opts.force_ansi or ffi.C.isatty(1) == 1
+	local style = (not fancy and "ascii") or ((os.getenv("NO_COLOR") or "") ~= "" and "unicode") or "color"
+	local columns = tonumber((os.getenv("COLUMNS") or ""):match("^%d+$") or "")
+	local width = opts.width or terminal_columns(1) or (columns and columns >= 20 and columns) or 80
+	io.write(graph.render(items, { width = width, scale = opts.scale, style = style, format = format }))
+end
+os.exit(status)
