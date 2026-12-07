@@ -46,6 +46,8 @@ cp "$fixture/foreign/rm" "$fixture/other/bin/rm"
 MODE=foreign
 CASE_ENV=()
 CASE_CWD=   # the session cwd the hook input reports; empty leaves it out
+CASE_RC=    # when set, a BLOCKED case must exit with exactly this status
+CASE_ROUNDTRIP=  # when set, a BLOCKED case's suggested rewrite must pass the hook
 
 run_case() {
   local label="$1"; local cmd="$2"; local expect="$3"; local want_text="${4-}"
@@ -57,6 +59,18 @@ run_case() {
   rc=$?
   got=ALLOWED
   [[ $rc -ne 0 ]] && got=BLOCKED
+  [[ $got == BLOCKED && -n $CASE_RC && $rc != "$CASE_RC" ]] && got="BLOCKED with status $rc"
+  # A suggested rewrite must itself pass: feed the hint back as a command.
+  if [[ $got == BLOCKED && -n $CASE_ROUNDTRIP ]]; then
+    local hint=${out#*for example: } hint_out
+    hint=${hint%%. Or use a literal path.*}
+    if [[ $hint == "$out" ]]; then
+      got="BLOCKED without a rewrite hint"
+    elif ! hint_out=$(printf '%s' "$hint" | jq -Rs '{tool_input: {command: .}}' |
+      env -u OBLITERATE -u RM_SAFE_BIN HOME="$fixture/home" PATH="$fixture/$MODE:$base_path" "$HOOK" 2>&1); then
+      got="BLOCKED, and so is its hint ($hint): $hint_out"
+    fi
+  fi
   if [[ "$got" == "$expect" && ( -z $want_text || $out == *"$want_text"* ) ]]; then
     printf '✓  %-10s %-50s → %s\n' "$MODE" "$label" "$got"
   else
@@ -307,6 +321,70 @@ run_case "relative rm path, no cwd"           'bin/rm x'                        
 CASE_ENV=(OBLITERATE=1)
 run_case "OBLITERATE env, reading the shim"   'cat ~/bin/rm'                                                ALLOWED
 CASE_ENV=()
+
+# ════ rm operands that can expand to nothing (owner request 2026-12-07) ════
+# An empty or unset variable silently changes the path: with h and l empty,
+# rm $h/$l.tmp removes /.tmp. Quotes do not help ("$h/$l.tmp" is still /.tmp),
+# and neither does rm-safe. Even with the shim, such an rm is refused at once
+# (exit 2, no approval prompt) with the operand rewritten using :? guards.
+MODE=shim
+CASE_RC=2 CASE_ROUNDTRIP=1
+run_case "unguarded compound path"            'rm $h/$l.tmp'                    BLOCKED 'rm -- "${h:?}"/"${l:?}".tmp'
+run_case "double-quoted compound path"        'rm "$h/$l.tmp"'                  BLOCKED 'rm -- "${h:?}/${l:?}.tmp"'
+run_case "braces without a guard"             'rm ${h}/x'                       BLOCKED 'rm -- "${h:?}"/x'
+run_case "after options and --"               'rm -rf -- $dir'                  BLOCKED 'rm -rf -- "${dir:?}"'
+run_case "after an option, no --"             'rm -f $x'                        BLOCKED 'rm -f -- "${x:?}"'
+run_case "a later operand"                    'rm a.txt "$x"'                   BLOCKED 'rm -- a.txt "${x:?}"'
+run_case "the hint asks for quotes and guards" 'rm $h/$l.tmp'                   BLOCKED 'Quoting alone does not'
+run_case "the hint rules out rm-safe alone"   'rm $h/$l.tmp'                    BLOCKED 'rm-safe alone does not'
+run_case "? without a colon permits empty"    'rm "${t?}"/x'                    BLOCKED 'rm -- "${t:?}"/x'
+run_case "an empty default"                   'rm "${h:-}/x"'                   BLOCKED 'rm_arg1=${h:-}; rm -- "${rm_arg1:?}/x"'
+run_case "an operator expansion"              'rm "${f%.tmp}"'                  BLOCKED 'rm_arg1=${f%.tmp}; rm -- "${rm_arg1:?}"'
+run_case "which goes through a variable"      'rm "${f%.tmp}"'                  BLOCKED 'it is assigned to a variable first'
+run_case "two of them, numbered"              'rm ${a#x} "${b/y/z}.d"'          BLOCKED 'rm_arg1=${a#x}; rm_arg2=${b/y/z}; rm -- "${rm_arg1:?}" "${rm_arg2:?}.d"'
+run_case "a default naming a variable"        'rm "${h:-$d}/x"'                 BLOCKED 'rm_arg1=${h:-$d}; rm -- "${rm_arg1:?}/x"'
+run_case "a simple one gets no such caveat"   'rm $x'                           BLOCKED 'rm -- "${x:?}". Or use'
+run_case "a positional parameter"             'rm "$1"'                         BLOCKED 'rm -- "${1:?}"'
+run_case "\$0 can be empty"                   'rm "$0.bak"'                     BLOCKED 'rm -- "${0:?}.bak"'
+run_case "\$! is empty before any job"        'rm /tmp/job.$!'                  BLOCKED 'rm -- /tmp/job."${!:?}"'
+run_case "\$! quoted"                         'rm "$!"'                         BLOCKED 'rm -- "${!:?}"'
+run_case "\$@ can be empty"                   'rm $@'                           BLOCKED 'rm -- "${@:?}"'
+run_case "braced ? without a colon"           'rm "${target?}"'                 BLOCKED 'rm -- "${target:?}"'
+run_case "\$HOME is a variable too"           'rm -r $HOME/.cache/x'            BLOCKED 'rm -r -- "${HOME:?}"/.cache/x'
+run_case "rm in a later command"              'cd /tmp && rm $f'                BLOCKED 'rm -- "${f:?}"'
+run_case "rm after a wrapper"                 'nice rm $f'                      BLOCKED 'rm -- "${f:?}"'
+run_case "rm-safe is checked too"             'rm-safe $h/x'                    BLOCKED 'rm-safe -- "${h:?}"/x'
+run_case "rm named by the shim path"          "$fixture/shim/rm \$x"            BLOCKED '"${x:?}"'
+run_case "quoted separator text still splits" 'echo "a; rm $x"'                 BLOCKED 'rm -- "${x:?}"'
+run_case "an operand after a spaced redirect" 'rm > "$log" -- "$target"'        BLOCKED 'rm > "$log" -- "${target:?}"'
+run_case "an operand after 2>> and a target"  'rm -f 2>> "$log" $x'             BLOCKED 'rm -f 2>> "$log" -- "${x:?}"'
+CASE_RC= CASE_ROUNDTRIP=
+run_case "guarded and quoted"                 'rm -- "${h:?}"/"${l:?}".tmp'     ALLOWED
+run_case "a guard with a message"             'rm -- "${h:?h is unset}/x"'      ALLOWED
+run_case "a nonempty literal default"         'rm -- "${h:-/tmp/fallback}/x"'   ALLOWED
+run_case "guarded special parameters"         'rm -- "${!:?}" "${@:?}" "${0:?}"' ALLOWED
+run_case "\${#x}, \${#} and \${\$} are never empty" 'rm -- "/tmp/a${#x}" "/tmp/b${#}" "/tmp/c${$}"' ALLOWED
+run_case "\$\$, \$# and \$? are never empty"  'rm /tmp/f.$$ /tmp/g.$# /tmp/h.$?' ALLOWED
+run_case "a literal path"                     'rm -rf /tmp/build'               ALLOWED
+run_case "a single-quoted dollar"             "rm 'cost\$5.txt'"                ALLOWED
+run_case "an escaped dollar"                  'rm \$x'                          ALLOWED
+run_case "an escaped dollar in double quotes" 'rm "\$x"'                        ALLOWED
+run_case "ANSI-C quoting"                     "rm \$'a\\tb'"                    ALLOWED
+run_case "a dollar in a comment"              'rm a.txt # not $x'               ALLOWED
+run_case "heredoc data"                       $'cat <<EOF\nrm $h/$l.tmp\nEOF'   ALLOWED
+run_case "printing the command"               "printf '%s\\n' 'rm \$h/\$l.tmp'" ALLOWED
+run_case "rm as an argument"                  'echo rm $x'                      ALLOWED
+run_case "a redirection target"               'rm a.txt 2>$log'                 ALLOWED
+run_case "a spaced redirection target"        'rm -- ./literal.tmp > "$log"'    ALLOWED
+run_case "a spaced fd redirection target"     'rm -- ./literal.tmp 2> "$log"'   ALLOWED
+run_case "appending, and both streams"        'rm a >> $log &> $all'            ALLOWED
+run_case "\$\$ and \$? before more text"      'rm /tmp/f.$$suffix /tmp/g.$?x'   ALLOWED
+run_case "git rm stays git rm"                'git rm "$f"'                     ALLOWED
+# Where rm is not the shim, the variable problem is reported alongside.
+MODE=foreign
+CASE_RC=2
+run_case "not the shim, and unguarded"        'rm $x'                           BLOCKED 'rm -- "${x:?}"'
+CASE_RC=
 
 # ════ Look-alikes are not the shim; a failed parse fails closed ════
 MODE=headerless
