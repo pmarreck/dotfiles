@@ -10,10 +10,9 @@ if [[ ${here##*/} == src ]]; then here=${here%/src}; fi
 . "$here/src/wrapper_depth.bash"
 dotfiles_wrapper_depth "git" || exit
 export DOTFILES_WRAPPER_DEPTH=$_dotfiles_wrapper_next
-# Another copy of this launcher earlier on PATH (a second checkout's bin, a test
-# fixture home) would look like the real Git, and the two copies would run each
-# other forever. Each launcher therefore records itself in an inherited list,
-# and no launcher ever selects one already on it.
+# Record launchers already visited to guard against cycles. Also skip a
+# checkout's published git link before entering its budget runner, so a
+# second copy on PATH cannot wrap the same invocation in another hook adapter.
 export DOTFILES_GIT_LAUNCHERS="${DOTFILES_GIT_LAUNCHERS:+$DOTFILES_GIT_LAUNCHERS:}$here/git"
 IFS=: read -r -a launchers <<< "$DOTFILES_GIT_LAUNCHERS"
 real=''
@@ -21,6 +20,7 @@ IFS=: read -r -a directories <<< "$PATH"
 for directory in "${directories[@]}"; do
 	candidate="${directory:-.}/git"
 	[[ -f $candidate && -x $candidate && ! $candidate -ef ${BASH_SOURCE[0]} ]] || continue
+	[[ ! $candidate -ef ${candidate%/*}/src/git-budget-launcher ]] || continue
 	for launcher in "${launchers[@]}"; do
 		[[ $candidate -ef $launcher ]] && continue 2
 	done

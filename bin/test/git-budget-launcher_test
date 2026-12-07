@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# The git launcher runs "the first other git on PATH". When a second copy of
-# the launcher precedes the real Git (another checkout's bin on PATH, or a
-# test fixture home), each copy used to pick the other and the two exec'd
-# each other forever. Every copy must reach the real Git.
+# Multiple installed launchers must reach native Git through one budget layer.
 
 set -u
 
@@ -18,7 +15,8 @@ real_tool() {
 	for dir in "${path_dirs[@]}"; do
 		candidate="${dir:-.}/$1"
 		[[ -f "$candidate" && -x "$candidate" ]] || continue
-		[[ "$candidate" -ef "$repo_root/bin/$1" || "$candidate" -ef "$HOME/dotfiles/bin/$1" ]] && continue
+		[[ "$candidate" -ef "$repo_root/bin/$1" || "$candidate" -ef "$HOME/dotfiles/bin/$1" ||
+			"$candidate" -ef "$HOME/bin/$1" ]] && continue
 		printf '%s\n' "$candidate"
 		return 0
 	done
@@ -26,11 +24,11 @@ real_tool() {
 }
 real_git=$(real_tool git) || { printf 'FAIL: no git other than the launcher is on PATH\n' >&2; exit 1; }
 timeout_bin=$(real_tool timeout || real_tool gtimeout) || { printf 'FAIL: no timeout on PATH\n' >&2; exit 1; }
-# The launcher and budget runner need only bash, luajit, and dirname from PATH. A
+# Keep launcher, budget runner and hook dependencies on a fixture PATH. A
 # private directory keeps any system git (NixOS keeps git beside luajit; macOS
 # has a /usr/bin shim) out of the no-Git case.
 mkdir -p "$work/tools"
-for tool in bash luajit dirname; do
+for tool in bash luajit dirname cat; do
 	tool_path=$(command -v "$tool") || { printf 'FAIL: %s is not on PATH\n' "$tool" >&2; exit 1; }
 	ln -s "$tool_path" "$work/tools/$tool"
 done
@@ -42,6 +40,9 @@ for copy in first second; do
 	mkdir -p "$work/$copy/bin/src"
 	cp "$repo_root/bin/src/git-budget-launcher" "$repo_root/bin/src/wrapper_depth.bash" "$work/$copy/bin/src/"
 	cp "$repo_root/bin/git-repository-budget" "$work/$copy/bin/"
+	cp -R "$repo_root/.repository-budget-hooks" "$work/$copy/"
+	printf '#!%s\nexit 0\n' "$(command -v bash)" > "$work/$copy/bin/repo-awareness"
+	chmod +x "$work/$copy/bin/repo-awareness"
 	ln -s src/git-budget-launcher "$work/$copy/bin/git"
 done
 mkdir -p "$work/real"
@@ -78,6 +79,53 @@ if ((status == 127)) && [[ "$out" == *"underlying Git executable not found"* ]];
 	pass 'launcher copies with no real Git report it instead of looping'
 else
 	fail "launchers without a real Git: status $status: $out"
+fi
+
+(
+	export HOME="$work/home" GIT_CONFIG_GLOBAL="$work/global-config" GIT_CONFIG_NOSYSTEM=1
+	export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+	export XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache"
+	export DOTFILES_WRAPPER_DEPTH=0
+	unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+	unset GIT_REPOSITORY_BUDGET_LOCK GIT_REPOSITORY_BUDGET_GIT GIT_REPOSITORY_BUDGET_DELEGATE
+	unset DOTFILES_GIT_LAUNCHERS
+	repo="$work/repo"
+	hooks="$work/local hooks"
+	mkdir -p "$HOME" "$hooks" || exit 1
+	"$real_git" init -qb main "$repo" || exit 1
+	"$real_git" -C "$repo" config user.name 'Launcher Test' || exit 1
+	"$real_git" -C "$repo" config user.email launcher@example.invalid || exit 1
+	"$real_git" -C "$repo" config core.hooksPath "$hooks" || exit 1
+	"$real_git" -C "$repo" config agentLimits.maxBranches 1 || exit 1
+	# shellcheck disable=SC2016 # The hook observes depth in Git's child process.
+	printf '#!%s\n%s\n' "$(command -v bash)" 'printf "%s\n" "$DOTFILES_WRAPPER_DEPTH" >> hook-calls' > "$hooks/pre-commit"
+	chmod +x "$hooks/pre-commit" || exit 1
+	: > "$repo/hook-calls"
+
+	out=$(PATH="$path" "$timeout_bin" --kill-after=2 10 \
+		"$work/first/bin/git" -C "$repo" commit -qm 'fixture commit' --allow-empty 2>&1)
+	status=$?
+	if ((status != 0)) || [[ "$(<"$repo/hook-calls")" != 1 ]]; then
+		printf 'Fixture commit status %s, hook calls %q: %s\n' "$status" "$(<"$repo/hook-calls")" "$out" >&2
+		exit 1
+	fi
+	[[ "$("$real_git" -C "$repo" log -1 --format=%s)" == 'fixture commit' ]] || exit 1
+
+	out=$(PATH="$path" "$timeout_bin" --kill-after=2 10 \
+		"$work/first/bin/git" -C "$repo" branch over-limit 2>&1)
+	status=$?
+	if ((status == 0)) || [[ "$out" != *'Wrap up'* ||
+		"$("$real_git" -C "$repo" for-each-ref --format='%(refname)' refs/heads)" != refs/heads/main ]]; then
+		printf 'Fixture branch limit status %s: %s\n' "$status" "$out" >&2
+		exit 1
+	fi
+)
+status=$?
+((tests++))
+if ((status == 0)); then
+	pass 'two launchers commit through one budget wrapper, run the local hook once and enforce the branch limit'
+else
+	fail "two-launcher commit and branch-limit fixture failed (status $status)"
 fi
 
 if ((fails == 0)); then
