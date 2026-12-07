@@ -28,6 +28,8 @@ No declaration or no successful cached outputs means refusal.
 A third-party fork's clone may name its upstream (git config pushEvidence.fork URL),
 and a repository with no code to build may give the reason (git config pushEvidence.noCode REASON):
 a pushed tip with no flake.nix is then exempt, and the exemption is printed.
+A fork's tip is also exempt when it keeps its upstream's own flake.nix, the one where it branched
+from a remote that fetches URL, and nothing declares checks; any declaration keeps the full rule.
 A repository whose flake lives in a subdirectory names it (git config pushEvidence.flakeDir DIR):
 checks are then read from DIR/flake.nix, while .push-checks stays at the repository root.]])
 	os.exit(0)
@@ -132,7 +134,8 @@ local url='git+file://'..root:gsub('[^%w/_.~-]',function(c) return string.format
 local configured,status=git('config --get-all pushEvidence.check')
 if status~=0 and status~=1 then fail('cannot read required-check configuration') end
 -- A third-party fork sets its own upstream's standard (SCS 2026-11-13): its clone names the upstream it forks, and a
--- tip with no flake.nix is then exempt. A tip with a flake keeps the full rule even when marked.
+-- tip with no flake.nix is then exempt. A tip with a flake keeps the full rule even when marked, unless the flake is
+-- the upstream's own and nothing declares checks (keeps_upstream_flake below).
 local fork,forkrc=git('config --get pushEvidence.fork'); fork=trim(fork)
 if forkrc~=0 and forkrc~=1 then fail('cannot read pushEvidence.fork') end
 if forkrc~=0 or fork=='' then fork=nil end
@@ -236,11 +239,54 @@ if arg[1]=='--evidence-commit' then
 	if src~=0 then fail('revision does not resolve to a commit: '..arg[2]) end
 	print(evidence_commit(trim(sha))); os.exit(0)
 end
-local installables,seen,exempt={},{},0
+-- A fork may keep its upstream's own flake.nix, which declares no checks this gate can read, such as a flake that only
+-- offers a development shell (owner 2026-12-07). Such a tip follows its upstream's standard like a tip with no flake.
+-- It is exempt only when a remote of this clone has the URL that pushEvidence.fork names, the tip's flake.nix is the
+-- same blob as at a point where the tip branched from that remote's branches, and nothing declares checks. Any
+-- declaration (pushEvidence.check, .push-checks or .mechatron-prime/targets), or a flake the fork changed, keeps the
+-- full rule. Returns the remote's name.
+local function blob_id(sha,path)
+	local id,irc=git('rev-parse --verify --quiet '..quote(sha..':'..path))
+	return irc==0 and trim(id) or nil
+end
+local fork_branches
+local function upstream_branches()
+	if fork_branches then return fork_branches end
+	fork_branches={}
+	local listed,lrc=git('config -z --get-regexp '..quote('^remote\\..*\\.url$'))
+	if lrc~=0 and lrc~=1 then fail('cannot read remote URLs') end
+	local wanted=remote_identity(fork)
+	for record in listed:gmatch('([^%z]*)%z') do
+		local name,value=record:match('^remote%.(.*)%.url\n(.*)$')
+		if name and remote_identity(value)==wanted then
+			local refs,rrc=git('for-each-ref '..quote('--format=%(objectname)')..' '..quote('refs/remotes/'..name..'/'))
+			if rrc~=0 then fail('cannot list the branches of remote '..name) end
+			local shas={}
+			for ref in refs:gmatch('%x+') do shas[#shas+1]=quote(ref) end
+			if #shas>0 then fork_branches[#fork_branches+1]={name=name,shas=shas} end
+		end
+	end
+	return fork_branches
+end
+local function keeps_upstream_flake(sha)
+	if not fork or status==0 or blob(sha,'.push-checks') or blob(sha,'.mechatron-prime/targets') then return nil end
+	local mine=blob_id(sha,flake_path)
+	if not mine then return nil end
+	for _,remote in ipairs(upstream_branches()) do
+		local bases,brc=git('merge-base --all '..quote(sha)..' '..table.concat(remote.shas,' '))
+		if brc~=0 and brc~=1 then fail('cannot find where '..sha..' branched from remote '..remote.name) end
+		for base in bases:gmatch('%x+') do
+			if blob_id(base,flake_path)==mine then return remote.name end
+		end
+	end
+	return nil
+end
+local installables,seen,exempt,kept,kept_remote={},{},0,0,nil
 for _,revision in ipairs(revisions) do
 	local sha,src=git('rev-parse --verify --end-of-options '..quote(revision..'^{commit}'))
 	if src~=0 then fail('revision does not resolve to a commit: '..revision) end
 	sha=trim(sha)
+	local kept_by=not seen[sha] and fork and blob(sha,flake_path) and keeps_upstream_flake(sha)
 	if not seen[sha] and exemption and not blob(sha,flake_path) then
 		if nocode and not fork then
 			local found=not_notes(sha)
@@ -252,6 +298,8 @@ for _,revision in ipairs(revisions) do
 			end
 		end
 		seen[sha]=true; exempt=exempt+1
+	elseif kept_by then
+		seen[sha]=true; kept=kept+1; kept_remote=kept_remote or kept_by
 	elseif not seen[sha] then
 		seen[sha]=true
 		local base=evidence_commit(sha)
@@ -280,8 +328,16 @@ for _,revision in ipairs(revisions) do
 				end
 			end
 		end
-		if count==0 then fail('no required checks declared for '..sha..'; add committed .push-checks or configure pushEvidence.check') end
+		if count==0 then
+			local hint=fork and ('; a fork that keeps the upstream flake.nix is exempt once a remote fetches '..fork) or ''
+			fail('no required checks declared for '..sha..'; add committed .push-checks or configure pushEvidence.check'..hint)
+		end
 	end
+end
+if kept>0 then
+	io.stderr:write('Push evidence: exempt as a fork of '..fork..' keeping the flake.nix of remote '..kept_remote..
+		', with no declared checks; no checks verified for '..kept..' commit tip(s).\n')
+	if exempt==0 and #installables==0 then os.exit(0) end
 end
 if exempt>0 then
 	io.stderr:write('Push evidence: exempt as '..exemption..'; no checks verified for '..exempt..' commit tip(s).\n')

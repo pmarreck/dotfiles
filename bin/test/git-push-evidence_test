@@ -147,6 +147,69 @@ check test "${output#*exempt as a fork of https://example.invalid/upstream/proje
 check test ! -s "$EVIDENCE_CALLS"
 output=$(printf 'refs/heads/fix %s refs/heads/fix %s\n' "$forked" "$zero" | (cd "$fork" && "$root/bin/git-push-evidence") 2>&1); rc=$?
 check test "$rc" = 0
+# A fork may keep its upstream's own flake.nix, which declares no checks. Its tip is exempt only when a remote
+# fetches the upstream named by pushEvidence.fork, the tip's flake.nix is the one where it branched from that
+# remote, and nothing declares checks. A flake the fork changed, or any declaration, keeps the full rule.
+upstream="$work/upstream"
+git init -q "$upstream"
+git -C "$upstream" config core.hooksPath /dev/null
+git -C "$upstream" config user.name Test
+git -C "$upstream" config user.email test@example.invalid
+printf '{ outputs = _: { devShells = {}; }; }\n' > "$upstream/flake.nix"
+printf 'upstream code\n' > "$upstream/source"
+git -C "$upstream" add .
+git -C "$upstream" commit -qm upstream > "$work/commit.log" 2>&1 || exit 1
+contrib="$work/contrib"
+git clone -q "$upstream" "$contrib" > "$work/clone.log" 2>&1 || exit 1
+git -C "$contrib" config core.hooksPath /dev/null
+git -C "$contrib" config user.name Test
+git -C "$contrib" config user.email test@example.invalid
+git -C "$contrib" remote rename origin upstream
+git -C "$contrib" remote set-url upstream https://example.invalid/upstream/project.git
+printf 'contributed fix\n' > "$contrib/source"
+git -C "$contrib" commit -qam fix > "$work/commit.log" 2>&1 || exit 1
+contributed=$(git -C "$contrib" rev-parse HEAD)
+contrib_gate() { output=$(cd "$contrib" && "$root/bin/git-push-evidence" "$@" 2>&1); rc=$?; }
+contrib_gate --check "$contributed"; check test "$rc" != 0
+git -C "$contrib" config pushEvidence.fork https://example.invalid/upstream/project
+: > "$EVIDENCE_CALLS"
+contrib_gate --check "$contributed"; check test "$rc" = 0
+check test "${output#*exempt as a fork of https://example.invalid/upstream/project keeping the flake.nix of remote upstream, with no declared checks; no checks verified for 1 commit tip}" != "$output"
+check test ! -s "$EVIDENCE_CALLS"
+output=$(printf 'refs/heads/fix %s refs/heads/fix %s\n' "$contributed" "$zero" | (cd "$contrib" && "$root/bin/git-push-evidence") 2>&1); rc=$?
+check test "$rc" = 0
+# The remote must fetch the upstream that pushEvidence.fork names.
+git -C "$contrib" remote set-url upstream https://example.invalid/other/project.git
+contrib_gate --check "$contributed"; check test "$rc" != 0
+check test "${output#*a fork that keeps the upstream flake.nix is exempt once a remote fetches https://example.invalid/upstream/project}" != "$output"
+git -C "$contrib" remote set-url upstream https://example.invalid/upstream/project.git
+# A flake the fork changed keeps the full rule.
+git -C "$contrib" checkout -q -b own-flake "$contributed"
+printf '{ outputs = _: { checks = {}; }; }\n' > "$contrib/flake.nix"
+git -C "$contrib" commit -qam 'own flake' > "$work/commit.log" 2>&1 || exit 1
+contrib_gate --check "$(git -C "$contrib" rev-parse HEAD)"; check test "$rc" != 0
+check test "${output#*no required checks declared}" != "$output"
+# Declared checks keep the full rule: a committed .push-checks, a CI manifest, or configured checks.
+git -C "$contrib" checkout -q -b declared "$contributed"
+printf 'checks.x86_64-linux.test\n' > "$contrib/.push-checks"
+git -C "$contrib" add .push-checks
+git -C "$contrib" commit -qm declared > "$work/commit.log" 2>&1 || exit 1
+: > "$EVIDENCE_CALLS"
+contrib_gate --check "$(git -C "$contrib" rev-parse HEAD)"; check test "$rc" != 0
+check test -s "$EVIDENCE_CALLS"
+git -C "$contrib" checkout -q -b manifest "$contributed"
+mkdir -p "$contrib/.mechatron-prime"
+printf '%s\n' "$EVIDENCE_CHECK" > "$contrib/.mechatron-prime/targets"
+git -C "$contrib" add .mechatron-prime
+git -C "$contrib" commit -qm manifest > "$work/commit.log" 2>&1 || exit 1
+: > "$EVIDENCE_CALLS"
+contrib_gate --check "$(git -C "$contrib" rev-parse HEAD)"; check test "$rc" != 0
+check test -s "$EVIDENCE_CALLS"
+git -C "$contrib" config pushEvidence.check "$EVIDENCE_CHECK"
+: > "$EVIDENCE_CALLS"
+contrib_gate --check "$contributed"; check test "$rc" != 0
+check test -s "$EVIDENCE_CALLS"
+git -C "$contrib" config --unset pushEvidence.check
 # A repository with no code to build, such as notes, is exempt only with a stated reason and only for a tip
 # with no flake.nix; a repository with a flake keeps the full rule even when marked.
 git -C "$repo" config pushEvidence.noCode 'notes only'
