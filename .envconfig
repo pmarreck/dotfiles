@@ -182,10 +182,13 @@ export TXTRST="$SGR"          # Text Reset
 export LESS="-EQRFX -x2"
 
 # pretty man pages via bat
-# The sed strips groff's own styling (SGR colors, overstrikes) and its OSC 8 hyperlinks
-# (ESC ]8;;URL ESC \), which groff 1.23+ emits for pages such as coreutils'. bat's man
-# highlighting splits those links apart and prints "]8;;" after options like --format=FORMAT.
-needs bat "please install bat for fancier man pages" && export MANPAGER="sh -c 'sed -u -e \"s/\\x1B\[[0-9;]*m//g; s/\\x1B]8;[^\\x1B]*\\x1B.//g; s/.\\x08//g\" | bat -p -lman'"
+# --strip-ansi=auto removes groff's styling and its OSC 8 hyperlinks (groff 1.23+ emits them;
+# coreutils' pages link every option) before bat colors the page, and bat drops overstrikes
+# (macOS mandoc) for the Manpage syntax itself. Without it, bat's man highlighting splits those
+# sequences and prints fragments such as "]8;;" or "22m" (sharkdp/bat#3724). Stock bat then
+# shows the page without links; the pmarreck/bat fork re-applies man's own bold, underline and
+# hyperlinks on top of its colors.
+needs bat "please install bat for fancier man pages" && export MANPAGER="bat -plman --strip-ansi=auto"
 
 # Color terminals, default to truecolor unless otherwise set
 export COLORTERM=${COLORTERM:-truecolor}
