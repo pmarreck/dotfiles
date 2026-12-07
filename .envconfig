@@ -182,7 +182,10 @@ export TXTRST="$SGR"          # Text Reset
 export LESS="-EQRFX -x2"
 
 # pretty man pages via bat
-needs bat "please install bat for fancier man pages" && export MANPAGER="sh -c 'sed -u -e \"s/\\x1B\[[0-9;]*m//g; s/.\\x08//g\" | bat -p -lman'"
+# The sed strips groff's own styling (SGR colors, overstrikes) and its OSC 8 hyperlinks
+# (ESC ]8;;URL ESC \), which groff 1.23+ emits for pages such as coreutils'. bat's man
+# highlighting splits those links apart and prints "]8;;" after options like --format=FORMAT.
+needs bat "please install bat for fancier man pages" && export MANPAGER="sh -c 'sed -u -e \"s/\\x1B\[[0-9;]*m//g; s/\\x1B]8;[^\\x1B]*\\x1B.//g; s/.\\x08//g\" | bat -p -lman'"
 
 # Color terminals, default to truecolor unless otherwise set
 export COLORTERM=${COLORTERM:-truecolor}
