@@ -310,10 +310,14 @@ analysis=$(printf '%s\n' "$COMMAND" | awk '
 
   # Split into logical commands on shell separators regardless of quoting.
   {
+    # >| is a redirection (write even with noclobber), not a pipe: keep it
+    # whole so the operands after it stay with their command.
+    gsub(/>\|/, ">\002", raw)
     gsub(/&&|\|\||[;|()]/, "\001", raw)
     n = split(raw, parts, "\001")
     for (i = 1; i <= n; i++) {
       cmd = parts[i]
+      gsub(/\002/, "|", cmd)
       sub(/^[[:space:]]+/, "", cmd)
       sub(/[[:space:]]+$/, "", cmd)
       if (cmd == "") continue

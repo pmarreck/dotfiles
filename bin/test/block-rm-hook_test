@@ -358,6 +358,8 @@ run_case "rm named by the shim path"          "$fixture/shim/rm \$x"            
 run_case "quoted separator text still splits" 'echo "a; rm $x"'                 BLOCKED 'rm -- "${x:?}"'
 run_case "an operand after a spaced redirect" 'rm > "$log" -- "$target"'        BLOCKED 'rm > "$log" -- "${target:?}"'
 run_case "an operand after 2>> and a target"  'rm -f 2>> "$log" $x'             BLOCKED 'rm -f 2>> "$log" -- "${x:?}"'
+run_case "an operand after a >| redirect"     'rm >| "$log" -- "$target"'       BLOCKED 'rm >| "$log" -- "${target:?}"'
+run_case "after an attached >| redirect"      'rm >|"$log" $target'             BLOCKED 'rm >|"$log" -- "${target:?}"'
 CASE_RC= CASE_ROUNDTRIP=
 run_case "guarded and quoted"                 'rm -- "${h:?}"/"${l:?}".tmp'     ALLOWED
 run_case "a guard with a message"             'rm -- "${h:?h is unset}/x"'      ALLOWED
@@ -377,6 +379,8 @@ run_case "rm as an argument"                  'echo rm $x'                      
 run_case "a redirection target"               'rm a.txt 2>$log'                 ALLOWED
 run_case "a spaced redirection target"        'rm -- ./literal.tmp > "$log"'    ALLOWED
 run_case "a spaced fd redirection target"     'rm -- ./literal.tmp 2> "$log"'   ALLOWED
+run_case "a >| redirection target"            'rm -- ./literal.tmp >| "$log"'   ALLOWED
+run_case "a real pipe after rm still splits"  'rm -- ./a.tmp | tee $log'        ALLOWED
 run_case "appending, and both streams"        'rm a >> $log &> $all'            ALLOWED
 run_case "\$\$ and \$? before more text"      'rm /tmp/f.$$suffix /tmp/g.$?x'   ALLOWED
 run_case "git rm stays git rm"                'git rm "$f"'                     ALLOWED
