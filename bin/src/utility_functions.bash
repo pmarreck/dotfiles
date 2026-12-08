@@ -1,9 +1,10 @@
+#!/usr/bin/env bash
 source_relative_once truthy.bash
 
 # graceful dependency enforcement
 # Usage: needs <executable> [provided by <packagename>]
 # only redefines it here if it's not already defined
->/dev/null declare -F needs || \
+declare -F needs >/dev/null || \
 needs() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
   local bin=$1
@@ -155,7 +156,8 @@ if truthy RUN_DOTFILE_TESTS; then
   test_trim_leading_heredoc() {
     assert "$(echo -e "  This\n  is a\n    multiline\n  string." | trim_leading_heredoc_whitespace)" == "This\nis a\n  multiline\nstring."
   }
-  run_test_suite "trim_leading_heredoc" : test_trim_leading_heredoc :fi
+  run_test_suite "trim_leading_heredoc" : test_trim_leading_heredoc :
+fi
 
 
 if truthy RUN_DOTFILE_TESTS; then

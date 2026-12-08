@@ -1,7 +1,8 @@
+#!/usr/bin/env bash
 # graceful dependency enforcement
 # Usage: needs <executable> [provided by <packagename>]
 # only redefines it here if it's not already defined
->/dev/null declare -F needs || \
+declare -F needs >/dev/null || \
 needs() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
 	local bin=$1
