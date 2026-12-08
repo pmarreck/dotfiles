@@ -27,8 +27,10 @@
 -- or a script with the (return 0 2>/dev/null) guard that lets it be sourced)
 -- must not change that shell's globbing: a setting there counts only inside a
 -- subshell, after local - in its function, between a saved $(shopt -po
--- noglob) and the eval that restores it, or with the opposite setting in the
--- same scope to restore it. It covers only globs in its own scope. Bash's
+-- noglob) and the eval that restores it, or paired in the same scope with an
+-- opposite setting that runs only on a condition ("$was_off" && set -f); an
+-- unconditional opposite set would force a state, not restore the caller's.
+-- It covers only globs in its own scope. Bash's
 -- startup files (.bashrc, .bash_profile, .bash_login, .profile) set the
 -- shell's own globbing and follow the script rule.
 
@@ -46,8 +48,9 @@ shfmt cannot parse must set globbing before any other command.
 Code that runs in the shell that sources it (a file that is not executable,
 or a script with the (return 0 2>/dev/null) guard) must keep that shell's
 setting: set globbing in a function after local -, in a subshell, between a
-saved $(shopt -po noglob) and the eval that restores it, or restore it with
-the opposite set later in the same scope. Bash's startup files are exempt.
+saved $(shopt -po noglob) and the eval that restores it, or restore it later
+in the same scope with a conditional set ("$was_off" && set -f). Bash's
+startup files are exempt.
 
 With no PATH, check every tracked file in the current Git repository (or every
 file below the current directory outside Git) whose shebang runs bash, sh or
@@ -180,9 +183,11 @@ local function collect(tree)
 			found[#found + 1] = { offset = from.Offset, line = from.Line, col = from.Col, stop = to.Offset, scope = scope }
 		end
 	end
-	local function walk(node, scope)
+	-- conditional: the node runs only when a condition holds (the right side
+	-- of && or ||, or an if or case branch), as a restore of a saved state does.
+	local function walk(node, scope, conditional)
 		local kind = (node.Type == "FuncDecl" and "function") or (SUBSHELL[node.Type] and "subshell")
-		if kind then scope = { kind = kind, parent = scope } end
+		if kind then scope, conditional = { kind = kind, parent = scope }, false end
 		if node.Type == "CallExpr" then
 			local args = node.Args or {}
 			local here = args[1] and args[1].Parts and args[1].Parts[1].Pos and args[1].Parts[1].Pos.Offset
@@ -199,7 +204,7 @@ local function collect(tree)
 					local pos, words = args[1].Parts[1].Pos, {}
 					for _, word in ipairs(args) do words[#words + 1] = literal(word) or "..." end
 					settings[#settings + 1] = { offset = pos.Offset, line = pos.Line, col = pos.Col, on = effect,
-						scope = scope, text = table.concat(words, " ") }
+						scope = scope, conditional = conditional, text = table.concat(words, " ") }
 				end
 			end
 			for _, word in ipairs(args) do consider(word, scope) end
@@ -216,18 +221,22 @@ local function collect(tree)
 		if node.Array and node.Array.Elems then
 			for _, elem in ipairs(node.Array.Elems) do consider(elem.Value, scope) end
 		end
-		for _, child in pairs(node) do
-			if type(child) == "table" then walk(child, scope) end
+		local branches = (node.Type == "BinaryCmd" and { Y = true })
+			or (node.Type == "IfClause" and { Then = true, Else = true })
+			or (node.Type == "CaseClause" and { Items = true }) or {}
+		for key, child in pairs(node) do
+			if type(child) == "table" then walk(child, scope, conditional or branches[key] == true) end
 		end
 	end
-	walk(tree, { kind = "top" })
+	walk(tree, { kind = "top" }, false)
 	return found, settings
 end
 
 -- A setting in code that runs in the caller's shell leaves the caller's
 -- globbing alone: it is inside a subshell, comes after local - in its
 -- function, sits between a save of the options and an eval that restores
--- them, or its scope also has the opposite setting that restores it.
+-- them, or is paired in its scope with an opposite setting that runs only on a
+-- condition, which is how a restore of a saved state looks.
 local function contained(setting, settings)
 	local scope = setting.scope
 	while scope do
@@ -237,8 +246,15 @@ local function contained(setting, settings)
 	scope = setting.scope
 	if (scope.local_dash or math.huge) < setting.offset then return true end
 	if (scope.saved or math.huge) < setting.offset and (scope.last_eval or -1) > setting.offset then return true end
+	-- A restore is conditional ("$was_off" && set -f); an unconditional opposite
+	-- set forces a state instead of restoring the caller's.
 	for _, other in ipairs(settings) do
-		if other.scope == scope and other.on ~= setting.on then return true end
+		if other.scope == scope and other.on ~= setting.on then
+			if (other.offset > setting.offset and other.conditional)
+				or (other.offset < setting.offset and setting.conditional) then
+				return true
+			end
+		end
 	end
 	return false
 end
