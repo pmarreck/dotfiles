@@ -5,7 +5,9 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     glob = {
-      url = "github:pmarreck/glob";
+      # A git fetch, not github:, so the build gets the commit count it stamps
+      # into `glob --version` (rN-abcdef); a GitHub archive has none.
+      url = "git+https://github.com/pmarreck/glob?ref=yolo";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     jumpscript.url = "github:pmarreck/jumpscript/88486ae0278fa8a702314bf11d6826a21d081bac";
