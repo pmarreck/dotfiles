@@ -331,6 +331,32 @@ run_gate
 check test "$rc" -eq 0
 restore_sample
 
+# The diagnostic and the staged check agree about long data and state files.
+mkdir -p tests/parser
+awk 'BEGIN { for (i = 1; i <= 501; i++) print "tests/parser/cases/example-" i ".exs" }' > tests/parser/matching-plain.txt
+awk 'BEGIN { for (i = 1; i <= 501; i++) print "src/example-" i ".rs\tReview notes" }' > .dirtree-state
+git add -- tests/parser/matching-plain.txt .dirtree-state
+diagnostic=$("$gate" --count tests/parser/matching-plain.txt .dirtree-state)
+check test "$diagnostic" = $'exempt\t\t\ttests/parser/matching-plain.txt\nexempt\t\t\t.dirtree-state'
+run_gate
+check test "$rc" -eq 0
+check test -z "$output"
+run_default_gate
+check test "$rc" -eq 0
+check test -z "$output"
+
+# An over-limit source file alongside the data still appears after the advice.
+stage_lines 501
+run_default_gate
+check test "$rc" -eq 0
+check test "${output#*'strongly recommends'*\"sample.lua\"}" != "$output"
+check test "${output#*'matching-plain.txt'}" = "$output"
+check test "${output#*'".dirtree-state"'}" = "$output"
+restore_sample
+diagnostic=$("$gate" --count missing.txt 2>&1); rc=$?
+check test "$rc" -eq 2
+check test "${diagnostic#*'cannot read'}" != "$diagnostic"
+
 # Documents, configuration, binary blobs and symlinks are not source-file violations.
 stage_lines 501 notes.md
 stage_lines 501 settings.toml
@@ -344,6 +370,14 @@ git add payload.bin source-link
 run_gate
 check test "$rc" -eq 0
 git -c core.hooksPath=/dev/null commit -qm exempt-fixtures || exit 1
+
+# The state exemption is for the basename, never a suffix on other files.
+stage_lines 501 notes.dirtree-state
+run_gate
+check test "$rc" -eq 1
+check test "${output#*'notes.dirtree-state'}" != "$output"
+git rm -q -f --cached -- notes.dirtree-state
+command rm -f -- notes.dirtree-state
 
 # Components that carry script logic are source, not markup.
 stage_lines 501 Widget.svelte

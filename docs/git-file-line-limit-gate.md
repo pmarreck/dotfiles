@@ -4,9 +4,9 @@
 reports added or changed text source files with more than 500 code lines. The
 temporary default for all repositories is a strong advisory. It names each
 over-limit file and recommends splitting it into testable modules. A line-count
-advisory exits zero. Unchanged legacy files, documentation, configuration,
-markup, stylesheets, templates, binary blobs, symlinks, submodules and deletions
-are outside this source-file policy.
+advisory exits zero. Unchanged legacy files, documentation, plain-text lists,
+`.dirtree-state`, configuration, markup, stylesheets, templates, binary blobs,
+symlinks, submodules and deletions are outside this source-file policy.
 
 ## Only code lines count
 
@@ -20,7 +20,9 @@ excluded lines, for example:
 ```
 
 `git-file-line-limit-gate --count FILE...` prints the code, comment and blank
-counts for any file, tab-separated, followed by its path.
+counts for source files. An exempt or binary file has `exempt` or `binary` in
+the first column and two empty count columns. The path is always the fourth
+tab-separated field.
 
 The gate picks comment syntax from the file extension, or from the interpreter
 on a `#!` line for scripts without one. It tracks single-line comments, block
@@ -37,7 +39,8 @@ count.
 
 ## Exempt files
 
-Documents (Markdown, text, reStructuredText and similar), configuration (Nix,
+Documents (Markdown, plain text, reStructuredText and similar), `.dirtree-state`
+(dirtree's saved state and notes), configuration (Nix,
 TOML, YAML, JSON, XML and similar, including `configuration.nix` and
 `flake.nix`), and markup, stylesheets and templates (HTML, SVG, CSS, Sass,
 Less, Phoenix `.heex`/`.eex`/`.leex`, ERB, Haml, Slim, Handlebars, Mustache,

@@ -12,17 +12,17 @@ local ADVISORY_GITHUB_REPOSITORIES = {
 }
 
 local function help()
-	io.write([[Usage: git-file-line-limit-gate [--help | --about | --count FILE...]
+	io.write([=[Usage: git-file-line-limit-gate [--help | --about | --count FILE...]
 
 Report staged text source files with more than 500 code lines. Blank lines and
 comment-only lines (including doc comments and docstrings) are not counted, so
 comments and spacing never push a file over the limit. Unchanged files,
-documents, configuration files (including Nix files), markup, stylesheets and
-templates are exempt.
+documents, plain-text lists, .dirtree-state, configuration files (including
+Nix files), markup, stylesheets and templates are exempt.
 
-  --count FILE...  Print code, comment and blank line counts for each file,
-                   tab-separated, followed by its path.
-]])
+  --count FILE...  Print code, comment and blank line counts, or mark the file
+                   exempt or binary. The fourth tab-separated field is the path.
+]=])
 	if ENFORCE_BY_DEFAULT then
 		io.write("Over-limit files block commits except in owner-approved advisory repositories.\n")
 	else
@@ -286,13 +286,63 @@ local function classify(text, spec)
 	return code, comment, blank
 end
 
-local function count_file(path)
+local documentation_extensions = {
+	md = true, markdown = true, mdx = true, txt = true, rst = true,
+	adoc = true, asciidoc = true, org = true, tex = true,
+}
+local configuration_extensions = {
+	nix = true, toml = true, ini = true, yaml = true, yml = true,
+	json = true, jsonc = true, json5 = true, xml = true, conf = true,
+	cfg = true, properties = true, env = true, lock = true,
+}
+-- Markup, stylesheets and templates (including Phoenix's) are long by nature
+-- and are not split into modules the way program source is.
+local markup_extensions = {
+	html = true, htm = true, xhtml = true, svg = true,
+	css = true, scss = true, sass = true, less = true, styl = true,
+	heex = true, eex = true, leex = true, erb = true, haml = true, slim = true,
+	hbs = true, handlebars = true, mustache = true, ejs = true, jinja = true,
+	jinja2 = true, j2 = true, liquid = true, njk = true, twig = true,
+}
+local known_documents = {
+	readme = true, license = true, copying = true, notice = true,
+	changelog = true, contributing = true, authors = true, credits = true,
+}
+local known_configuration = {
+	[".gitignore"] = true, [".gitattributes"] = true, [".gitmodules"] = true,
+	[".editorconfig"] = true, [".dockerignore"] = true, [".npmrc"] = true,
+	[".envrc"] = true, makefile = true, gnumakefile = true, justfile = true,
+	dockerfile = true, containerfile = true,
+}
+
+local function is_exempt(path)
+	if path:match("[^/]+$") == ".dirtree-state" then return true end
+	local lower = path:lower()
+	local basename = lower:match("[^/\\]+$") or lower
+	if known_documents[basename] or known_configuration[basename] then return true end
+	if basename:match("^%.env%.") then return true end
+	local extension = basename:match("%.([^.]*)$")
+	return extension ~= nil and (documentation_extensions[extension] == true or
+		configuration_extensions[extension] == true or markup_extensions[extension] == true)
+end
+
+local function print_file_count(path)
 	local file = io.open(path, "rb")
 	if not file then fail("cannot read " .. string.format("%q", path)) end
+	if is_exempt(path) then
+		file:close()
+		io.write(string.format("exempt\t\t\t%s\n", path))
+		return
+	end
 	local text = file:read("*a")
 	file:close()
-	if text:find("\0", 1, true) then return nil end
-	return classify(text, syntax_for(path, text))
+	if not text then fail("cannot read " .. string.format("%q", path)) end
+	if text:find("\0", 1, true) then
+		io.write(string.format("binary\t\t\t%s\n", path))
+	else
+		local code, comment, blank = classify(text, syntax_for(path, text))
+		io.write(string.format("%d\t%d\t%d\t%s\n", code, comment, blank, path))
+	end
 end
 
 if #arg > 0 then
@@ -303,14 +353,7 @@ if #arg > 0 then
 		io.write(PROGRAM .. " 0.4.0 - Check the 500-line limit on staged source files, counting code lines only\n")
 		os.exit(0)
 	elseif arg[1] == "--count" and #arg > 1 then
-		for index = 2, #arg do
-			local code, comment, blank = count_file(arg[index])
-			if code then
-				io.write(string.format("%d\t%d\t%d\t%s\n", code, comment, blank, arg[index]))
-			else
-				io.write(string.format("binary\t\t\t%s\n", arg[index]))
-			end
-		end
+		for index = 2, #arg do print_file_count(arg[index]) end
 		os.exit(0)
 	end
 	fail("unknown option; use --help", 2)
@@ -379,45 +422,6 @@ if not changed_data then fail("cannot enumerate staged changes: " .. changed_err
 local changed_paths = nul_list(changed_data)
 if #changed_paths == 0 then os.exit(0) end
 
-local documentation_extensions = {
-	md = true, markdown = true, mdx = true, txt = true, rst = true,
-	adoc = true, asciidoc = true, org = true, tex = true,
-}
-local configuration_extensions = {
-	nix = true, toml = true, ini = true, yaml = true, yml = true,
-	json = true, jsonc = true, json5 = true, xml = true, conf = true,
-	cfg = true, properties = true, env = true, lock = true,
-}
--- Markup, stylesheets and templates (including Phoenix's) are long by nature
--- and are not split into modules the way program source is.
-local markup_extensions = {
-	html = true, htm = true, xhtml = true, svg = true,
-	css = true, scss = true, sass = true, less = true, styl = true,
-	heex = true, eex = true, leex = true, erb = true, haml = true, slim = true,
-	hbs = true, handlebars = true, mustache = true, ejs = true, jinja = true,
-	jinja2 = true, j2 = true, liquid = true, njk = true, twig = true,
-}
-local known_documents = {
-	readme = true, license = true, copying = true, notice = true,
-	changelog = true, contributing = true, authors = true, credits = true,
-}
-local known_configuration = {
-	[".gitignore"] = true, [".gitattributes"] = true, [".gitmodules"] = true,
-	[".editorconfig"] = true, [".dockerignore"] = true, [".npmrc"] = true,
-	[".envrc"] = true, makefile = true, gnumakefile = true, justfile = true,
-	dockerfile = true, containerfile = true,
-}
-
-local function is_exempt(path)
-	local lower = path:lower()
-	local basename = lower:match("[^/\\]+$") or lower
-	if known_documents[basename] or known_configuration[basename] then return true end
-	if basename:match("^%.env%.") then return true end
-	local extension = basename:match("%.([^.]*)$")
-	return extension ~= nil and (documentation_extensions[extension] == true or
-		configuration_extensions[extension] == true or markup_extensions[extension] == true)
-end
-
 local function index_entry(path)
 	local output, err = command_output(
 		"git --literal-pathspecs ls-files --stage -z -- " .. shell_quote(path)
@@ -482,11 +486,6 @@ for _, path in ipairs(changed_paths) do
 end
 
 if #violations > 0 then
-	table.sort(violations, function(a, b) return a.path < b.path end)
-	for _, violation in ipairs(violations) do
-		io.stderr:write(string.format("  %q: %d code lines (limit %d); %d comment and %d blank lines not counted\n",
-			violation.path, violation.code, LIMIT, violation.comment, violation.blank))
-	end
 	local advisory_repo = ENFORCE_BY_DEFAULT and advisory_repository()
 	local advisory = not ENFORCE_BY_DEFAULT or advisory_repo ~= nil
 	if advisory then
@@ -494,25 +493,31 @@ if #violations > 0 then
 	else
 		io.stderr:write("\nERROR: commit blocked because changed source files exceed 500 code lines.\n")
 	end
-	io.stderr:write([[
+	io.stderr:write([=[
 Break each source file into coherent, independently testable, self-contained
 modules where the language and project structure make that practical. This
 usually reduces maintenance cost and makes omissions easier to catch.
 
-Blank lines and comments are never counted. Documents, configuration, markup,
-stylesheets and templates are exempt.
-]])
+Blank lines and comments are never counted. Documents, plain-text lists,
+.dirtree-state, configuration, markup, stylesheets and templates are exempt.
+]=])
 	if advisory then
 		if advisory_repo then
 			io.stderr:write(string.format("Owner-approved advisory for %s.\n", advisory_repo))
 		end
 		io.stderr:write("This gate strongly recommends splitting these files. The commit is allowed by the line-limit check.\n")
-		os.exit(0)
-	end
-	io.stderr:write([[A genuinely intentional single-file design, a language without a useful
+	else
+		io.stderr:write([=[A genuinely intentional single-file design, a language without a useful
 include/module mechanism, or a split with prohibitive maintenance cost may use
 the explicit per-commit bypass printed by --help. Keep the reason in the commit
 or review.
-]])
-	os.exit(1)
+]=])
+	end
+	table.sort(violations, function(a, b) return a.path < b.path end)
+	io.stderr:write("\nFiles over the code-line limit:\n")
+	for _, violation in ipairs(violations) do
+		io.stderr:write(string.format("  %q: %d code lines (limit %d); %d comment and %d blank lines not counted\n",
+			violation.path, violation.code, LIMIT, violation.comment, violation.blank))
+	end
+	os.exit(advisory and 0 or 1)
 end
