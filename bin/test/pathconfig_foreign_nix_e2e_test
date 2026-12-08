@@ -24,10 +24,10 @@ if [[ "$got" != "$marker" ]]; then
 	exit 1
 fi
 
-# The derivation name is run-unique, so this output belongs to this test. Its
-# cleanup is best-effort and never changes the assertion above.
-probe_output=$(nix build --offline --impure --no-link --print-out-paths \
-	--expr "$expression" 2>/dev/null)
-[[ -z "$probe_output" ]] || nix store delete "$probe_output" >/dev/null 2>&1 || :
+# The probe output stays in the store as unreferenced garbage (a few KB) for
+# the regular garbage collection. Deleting it here made this test's duration
+# depend on the machine: nix store delete takes the store's global GC lock and
+# scans every process for runtime roots, which took 19 s under moderate build
+# load and more than the runner's 300 s while other projects were building.
 
 printf 'PASS: freshly realized Nix package survives the interactive PATH rebuild\n'
