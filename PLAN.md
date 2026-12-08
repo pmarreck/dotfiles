@@ -27,6 +27,7 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 - [ ] Verify hourly and after-commit PLAN reminders from real WSL Claude transcripts when a Claude executable is available; registrations are installed, but no executable was on PATH on 2026-12-06; Codex live receipts for both reminders pass. (id: 01a22e742b9870008004c121215c4bc4)
 - [x] Make the store search guard check the glob command: no glob walk may list /nix/store, exceed the two-level home/~/Code cap, or recurse without limit from / or a top-level directory; let a crashed analysis proceed with a notice; drop the stale expand advice from the bare glob warning (id: 01a2560342fd701993d52911f4d028af, done: 2026-12-08T09:16:24.241174969-05:00, commit: 3e97efc)
 - [ ] Owner decision: should agent bash -c start with globbing off too? BASH_ENV pointing at a file that runs set -f when BASH_EXECUTION_STRING is set does it (verified: bash -c gets f, scripts and sh -c do not, set +f restores); risk: make recipes, xargs/find -exec bash -c snippets and git tooling run under it would silently stop expanding (rm -f build/*.o removes nothing); scope options: agent sessions only, or everywhere (blocker: owner decision, id: 01a25603440f7ea39456b88871d3fb50)
+- [ ] Narrow bin/src/glob_plan.lua to read glob options only before the command (and up to --) once glob ships the owner rule of 2026-12-08; until then -i anywhere stays the fail-closed reading (blocker: glob agent, id: 01a2567cd5047b6fa353781f2454fabc)
 
 ## Dotfiles cleanup (owner request 2026-11-28)
 
