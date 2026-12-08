@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # get current weather, output as big ASCII art
 weather() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return

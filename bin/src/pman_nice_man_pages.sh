@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Sexy man pages. Opens a postscript version in Preview.app on OS X or evince on Linux
 if [ "$OS" = "macos" ]; then
   pman() { 

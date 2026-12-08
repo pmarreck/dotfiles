@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 latest-nix-unstable-hash() {
 	curl -s https://api.github.com/repos/nixos/nixpkgs/branches/nixpkgs-unstable | jq -r '.commit.sha'
 }

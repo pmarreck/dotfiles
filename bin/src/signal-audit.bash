@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # shellcheck source=destructive-audit.bash
 . "${BASH_SOURCE[0]%/*}/destructive-audit.bash"
 # shellcheck source-path=SCRIPTDIR source=wrapper_depth.bash

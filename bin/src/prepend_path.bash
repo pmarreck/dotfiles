@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # function to find necessary binaries in common locations in case PATH is borked
 find_binary() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return

@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 whatismyip() {
 	[ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
 	needs awk "Please install awk"

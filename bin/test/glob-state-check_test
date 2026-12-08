@@ -69,6 +69,26 @@ expect "set -o noglob sets it"             0 '' "${bash_head}set -o noglob"$'\n'
 expect "a file that is not a shell script" 0 '' $'#!/usr/bin/env python3\nprint(*args)\n'
 expect "a zsh script is not checked"       0 '' $'#!/usr/bin/env zsh\nls *.md\n'
 
+# --- Shell code named .sh or .bash needs a shebang, so the check can see it ---
+for name in lib.bash lib.sh; do
+	printf 'ls *.md\n' >"$scratch/$name"
+	out=$("$CHECK" "$scratch/$name" 2>&1)
+	rc=$?
+	if [[ $rc == 1 && $out == *"$name: no shebang"* ]]; then
+		printf '✓  %-55s → %s\n' "$name without a shebang fails" "$rc"
+	else
+		printf '✗  %-55s → got %s | %s\n' "$name without a shebang fails" "$rc" "$out"
+		fail=1
+	fi
+done
+printf 'ls *.md\n' >"$scratch/notes.txt"
+if "$CHECK" "$scratch/notes.txt" >/dev/null 2>&1; then
+	printf '✓  %-55s → 0\n' "other files without a shebang are skipped"
+else
+	printf '✗  %-55s → nonzero\n' "other files without a shebang are skipped"
+	fail=1
+fi
+
 # --- A script shfmt cannot parse must set globbing before any other command ---
 expect "unparseable script"                1 'cannot parse' "${bash_head}if then fi"$'\n'
 expect "unparseable, set late"             1 'cannot parse' "${bash_head}echo hi"$'\n'"set +f"$'\n'"if then fi"$'\n'

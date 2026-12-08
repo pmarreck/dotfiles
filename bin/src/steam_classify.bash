@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # steam_classify.bash — decide whether a process belongs to Steam/Proton/Wine.
 #
 # PURE by construction: the only inputs are (comm, exe, argv). No /proc reads, no

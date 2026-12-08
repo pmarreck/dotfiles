@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Lets you time different parts of your bash code consecutively to see where slowdowns are occurring.
 # Usage example:
 # note_time_diff --start

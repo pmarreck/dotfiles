@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # shellcheck shell=bash
 # hook_init_cached NAME VAR: load into _hook_init_text the init script the
 # startup engine cached for NAME (.pathconfig; lib/shell_startup/hook_init.lua),

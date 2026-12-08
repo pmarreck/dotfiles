@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Resolve an exact conversation while the caller holds the per-project launch lock.
 _eas_latest_launch() {
  local discovery discovery_rc=0

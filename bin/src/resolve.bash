@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 resolve() {
 	local unsafe=0 about=0 raw=0
 	local -a pos=()

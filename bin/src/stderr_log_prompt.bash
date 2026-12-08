@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # shellcheck shell=bash
 # __stderr_log_prompt: the precmd hook behind stderr-log's prompt count.
 #

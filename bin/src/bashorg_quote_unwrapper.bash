@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 gawk -F'\t' -v OFS='\t' 'function is_username(line) {
   # Match <username>, username> (with space after), (username), [username], username: (word with colon+space), * , *** or a bracketed timestamp
   return line ~ /^((<[^>]{1,30}>)|([^>]{1,30}> )|(\([^\)]{1,30}\))|(\[[^\]]{1,30}\])|([A-Za-z_^\|\[\]`\\\-][A-Za-z0-9_^\|\[\]`\\\-]{1,30} ?: )|(\* )|(\*\*\*)|\[[0-9]{1,2}:[0-9]{1,2}(:[0-9]{1,2})?:?((a|p)m?)?\])/

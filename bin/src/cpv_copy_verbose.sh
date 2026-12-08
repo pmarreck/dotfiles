@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # "copy verbose" - copy a file or directory, showing progress
 # example: cpv ~/Documents /mnt/Backup
 # This copies the entire ~/Documents directory to /mnt/Backup/Documents, showing progress

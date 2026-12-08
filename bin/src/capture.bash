@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # capture.bash — Simultaneous stdout/stderr/exit-code capture for Bash
 # shellcheck disable=SC1090,SC2030,SC2031,SC2034
 # State crosses process substitutions through sourced declare -p output and

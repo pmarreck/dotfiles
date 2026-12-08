@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 fsattr() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return
   needs attr "The 'attr' binary must be available to this OS for this function to work."

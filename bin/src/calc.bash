@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # do simple math in the shell
 # example: calc 2+2
 # note that 'calc 4 * 23' will fail due to globbing, but 'calc 4*23' or 'calc "4 * 23"' will work
@@ -43,10 +44,16 @@ if needs bc ; then
   }
 
   if ${RUN_DOTFILE_TESTS:-false}; then
+    # These expressions must reach calc unexpanded, so turn globbing off here
+    # rather than rely on the caller's setting, and restore it afterward.
+    case $- in *f*) calc_test_glob_was_off=true ;; *) calc_test_glob_was_off=false ;; esac
+    set -f
     assert "$(calc 2*4)" == 8 "simple calculations with calc should work"
     assert "$(calc 4 * 23)" == 92 "simple calculations with calc should not glob (requires globbing to be off)"
     assert "$(calc "define fac(x) { if (x == 0) return (1); return (fac(x-1) * x); }; fac(5)")" == 120 "recursive functions with calc should work"
     assert "$(puts "define fac(x) { if (x == 0) return (1); return (fac(x-1) * x); }; fac(5)" | calc)" == 120 "piping into calc should work"
+    "$calc_test_glob_was_off" || set +f
+    unset calc_test_glob_was_off
   fi
 else
   fail "bc is not installed; can't define calc function." 0

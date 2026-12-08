@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Who is holding open this damn port or file??
 # usage: portopen 3000
 # May only work on OS X and need tweaking for Linux!

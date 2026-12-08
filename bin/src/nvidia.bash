@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # get nvidia driver version on linux
 if [ "$OS" = "linux" ]; then
   nvidia() {

@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Private, temporary journal shared by the destructive command shadows.
 
 audit_error() {

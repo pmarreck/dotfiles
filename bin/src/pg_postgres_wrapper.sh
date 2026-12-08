@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Postgres wrapper stuff
 pg() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return

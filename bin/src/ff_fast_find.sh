@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # my version of find file
 # ff [[<start path, defaults to .>] <searchterm>] (ff with no arguments lists all files recursively from $PWD)
 # so fd on linux when installed via apt has the name fdfind, complicating matters

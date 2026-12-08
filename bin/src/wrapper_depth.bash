@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # shellcheck shell=bash
 # Nesting guard for the wrappers that shadow a tool on PATH and hand off to
 # the next one (chmod, cp, git, sed, ...). Each hand-off gives the native tool

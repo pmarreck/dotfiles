@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # export_gnu_tool — resolve a GNU-preferred tool ONCE per shell and export
 # its full path as an env var, so hot paths can call "$DATE" / "$TAC" /
 # "$SHUF" / "$SED" / etc. without paying the wrapper-script fork cost per

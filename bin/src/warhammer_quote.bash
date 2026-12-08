@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Many of these are taken from the game "Warhammer: Darktide"; will probably add more in the future
 warhammer_quote() {
   [ -n "${EDIT:-}" ] && unset EDIT && edit_function "${FUNCNAME[0]}" "$BASH_SOURCE" && return

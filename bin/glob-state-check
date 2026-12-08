@@ -36,7 +36,8 @@ shfmt cannot parse must set globbing before any other command.
 
 With no PATH, check every tracked file in the current Git repository (or every
 file below the current directory outside Git) whose shebang runs bash, sh or
-dash. Other files are skipped.
+dash. A file named *.sh or *.bash without a shebang fails, since it cannot be
+told apart from text otherwise. Other files are skipped.
 
 Exit status: 0 when every glob is declared, 1 when one is not, 2 when shfmt is
 missing or a file cannot be read.
@@ -263,7 +264,14 @@ local function main(argv)
 	for _, path in ipairs(paths) do
 		local source = read_file(path)
 		local lang = source and dialect(source:match("^[^\n]*"))
-		if lang then check_script(path, lang, source, out) end
+		if lang then
+			check_script(path, lang, source, out)
+		elseif source and source:sub(1, 2) ~= "#!" and (path:match("%.sh$") or path:match("%.bash$")) then
+			-- Shell code named as such must say what runs it, or this check
+			-- (and file(1)) cannot tell it is shell code at all.
+			out.globs, out.scripts = out.globs + 1, out.scripts + 1
+			print(("%s: no shebang, so its globs go unchecked; add #!/usr/bin/env bash (or sh)"):format(path))
+		end
 	end
 	if out.globs > 0 then
 		print(("glob-state-check: %d glob(s) in %d script(s) depend on the caller's glob setting. "
