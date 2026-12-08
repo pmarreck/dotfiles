@@ -20,7 +20,7 @@
 #   - arithmetic  $(( a * b ))      (multiplication, never a glob)
 #   - comments / heredoc bodies      (not executed / passed as data)
 #   - `case` patterns                (matched against the word, not the FS)
-#   - a segment whose first word is `glob`/`expand` (globbing accounted for —
+#   - a segment whose first word is `glob` (globbing accounted for —
 #     a quoting bug there is a DIFFERENT failure mode than "forgot globbing off")
 #
 # The long explanation is rate-limited per session; compact reminders still
@@ -88,8 +88,9 @@ END {
 			if (cmd == "") continue
 			if (!match(cmd, /^[^ \t]+/)) continue
 			w1 = substr(cmd, 1, RLENGTH)
-			# glob/expand wrappers re-enable globbing -> not a failure
-			if (w1 == "glob" || w1 == "expand") continue
+			# glob expands its own patterns -> not a failure. (expand is
+			# coreutils' tab converter; the old expand function is now glob.)
+			if (w1 == "glob") continue
 			# bare unquoted '*' that survived the strips
 			if (cmd ~ /\*/) { found = 1 }
 		}
@@ -147,8 +148,8 @@ if [ "$flagged" = "1" ] || [ "$reparsed" = "1" ]; then
 		long_base="⚠️ Possible glob re-expansion detected. This command passes '*' through eval or a child shell (\`bash -c\`/\`sh -c\` style). The parent shell has globbing disabled, but the child shell may re-enable normal glob expansion. Quote intentionally, or use \`glob\` inside the child command when filesystem expansion is intended."
 		short_base="⚠️ Glob reminder: '*' inside eval/bash -c may be re-expanded by the child shell; quote intentionally or use \`glob\` inside the child when needed."
 	else
-		long_base="⚠️ Bare glob detected. This shell has globbing GLOBALLY DISABLED, so an unquoted '*' will NOT expand — the command will likely fail (e.g. \"No such file or directory: *.md\"). The 'glob' wrapper enables expansion for one command, 'expand' handles brace/recursive patterns, and quoting makes '*' literal. See \`glob --help\`."
-		short_base="⚠️ Glob reminder: unquoted '*' will NOT expand in this shell. Use \`glob <cmd>\` for shell-style expansion, \`expand\` for recursive/brace patterns, or quote '*' when literal."
+		long_base="⚠️ Bare glob detected. This shell has globbing GLOBALLY DISABLED, so an unquoted '*' will NOT expand — the command will likely fail (e.g. \"No such file or directory: *.md\"). The 'glob' command expands patterns for one command, including braces and ** recursion, and quoting makes '*' literal. See \`glob --help\`."
+		short_base="⚠️ Glob reminder: unquoted '*' will NOT expand in this shell. Use \`glob <cmd>\` for expansion (braces and ** included), or quote '*' when literal."
 	fi
 
 	# Build a CONCRETE fix only when it would be correct: a SIMPLE single command
@@ -160,7 +161,7 @@ if [ "$flagged" = "1" ] || [ "$reparsed" = "1" ]; then
 		&& ! printf '%s' "$COMMAND" | grep -q '[$]('; then
 		first=$(printf '%s' "$COMMAND" | awk '{print $1}')
 		case "$first" in
-			for|while|until|if|then|else|elif|fi|do|done|case|esac|select|function|time|glob|expand|"{"|"}"|"!"|"["|"[[") : ;;
+			for|while|until|if|then|else|elif|fi|do|done|case|esac|select|function|time|glob|"{"|"}"|"!"|"["|"[[") : ;;
 			*)
 				if printf '%s' "$first" | grep -qE '^[A-Za-z0-9_./-]+$'; then
 					[ "$(printf '%s\n' "$COMMAND" | awk "$AWK2")" = "1" ] && suggest="glob $COMMAND"
