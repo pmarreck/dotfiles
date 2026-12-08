@@ -123,5 +123,24 @@ git -c core.hooksPath="$root/.global-githooks" commit -qm 'should be refused' >/
 check test $? -ne 0
 check grep -q 'Hulk delivered bug fixes' "$T/err"
 
+# A metadata patch leaves a linked worktree clean, and the gate can apply
+# and retire it using the shared Git directory.
+new_repo
+metadata="$R/.git/hulk-patches"
+mkdir "$metadata"
+mv bugfix1.diff "$metadata/"
+linked="$T/linked checkout"
+g switch -q --detach
+g worktree add -q "$linked" yolo
+cd "$linked" || exit 1
+check refuses "$gate" 2>"$T/err"
+am_command=$(sed -n 's/.*(or: \(git am .*\))$/\1/p' "$T/err")
+check test "$am_command" = "git am -3 -- $metadata/bugfix1.diff"
+check bash -c "$am_command" >/dev/null
+check test -z "$(g status --porcelain --untracked-files=normal)"
+check "$gate" 2>/dev/null
+check test "$(pending_refs)" = 0
+check test ! -e "$metadata/bugfix1.diff"
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

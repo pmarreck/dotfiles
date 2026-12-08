@@ -2,7 +2,7 @@
 # Refuse a commit while a delivered bug fix is pending on this branch and not yet in the
 # code. Hulk (the fleet's bug fixer) records each fix it hands to a busy project as
 #   refs/hulk/pending/<branch>/<N>  ->  its fix commit
-# and drops a bugfix<N>.diff beside it for convenience. The file is not the check:
+# and saves a convenience patch in Git's shared hulk-patches directory. The file is not the check:
 # deleting it changes nothing. Git decides whether the fix is in:
 #   - the fix commit is in HEAD's history, or a patch-identical commit is
 #     (git cherry: `git am` and `git cherry-pick` both count), or
@@ -18,10 +18,21 @@ branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || exit 0 # detached
 head=$(git rev-parse --verify --quiet HEAD) || exit 0 # first commit: nothing can be pending
 
 top=$(git rev-parse --show-toplevel 2>/dev/null) || top=''
-retire() { # ref N: the fix is in HEAD's history
-	git update-ref -d "$1" 2>/dev/null || return 0
-	local file="$top/bugfix$2.diff" note=''
-	if [[ -n $top && -f $file ]]; then
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=''
+patch_file() { # N; include the legacy worktree location for existing deliveries
+	local name="bugfix$1.diff"
+	if [[ -n $common && -f $common/hulk-patches/$name ]]; then
+		printf '%s\n' "$common/hulk-patches/$name"
+	elif [[ -n $top && -f $top/$name ]]; then
+		printf '%s\n' "$top/$name"
+	fi
+}
+
+retire() { # ref N fix: the fix is in HEAD's history
+	local file note=''
+	file=$(patch_file "$2")
+	git update-ref -d "$1" "$3" 2>/dev/null || return 0
+	if [[ -n $file ]]; then
 		if command -v rm-safe >/dev/null 2>&1 && rm-safe "$file" >/dev/null 2>&1; then note="; moved bugfix$2.diff to the Trash"
 		else note="; bugfix$2.diff can be deleted"; fi
 	fi
@@ -32,13 +43,13 @@ pending=()
 while IFS=' ' read -r ref fix; do
 	n=${ref#refs/hulk/pending/"$branch"/}
 	[[ $n =~ ^[0-9]+$ ]] || continue
-	if git merge-base --is-ancestor "$fix" "$head" 2>/dev/null; then retire "$ref" "$n"; continue; fi
+	if git merge-base --is-ancestor "$fix" "$head" 2>/dev/null; then retire "$ref" "$n" "$fix"; continue; fi
 	base=$(git merge-base "$head" "$fix" 2>/dev/null) || base=''
 	if [[ -n $base ]]; then
 		# Every commit of the fix has a patch-identical one in HEAD (lines "- sha"); a failed
 		# or empty listing proves nothing.
 		if cherry=$(git cherry "$head" "$fix" "$base" 2>/dev/null) && [[ -n $cherry && $'\n'$cherry != *$'\n+'* ]]; then
-			retire "$ref" "$n"; continue
+			retire "$ref" "$n" "$fix"; continue
 		fi
 		# Not committed yet, but this commit carries it: let it through; the next run retires it.
 		git diff --binary "$base" "$fix" | git apply --cached --reverse --check >/dev/null 2>&1 && continue
@@ -61,10 +72,16 @@ fi
 		if [[ -n $base ]] && (($(git rev-list --count "$base..$fix" 2>/dev/null || echo 1) > 1)); then
 			range="$(git rev-parse --short=12 "$base")..$range"
 		fi
-		printf '    apply: git cherry-pick %s   (or: git am -3 bugfix%s.diff)\n' "$range" "$n"
+		file=$(patch_file "$n")
+		if [[ -n $file ]]; then
+			printf '    apply: git cherry-pick %s   (or: git am -3 -- %q)\n' "$range" "$file"
+		else
+			printf '    apply: git cherry-pick %s\n' "$range"
+		fi
 	done
-	printf 'Then run the tests, delete the bugfix file and commit. Deleting the file alone does not\n'
-	printf 'unblock this; git checks whether the fix is in. If you applied it with deliberate changes or\n'
+	printf 'Then run the tests from the clean checkout. For an older patch placed in the worktree,\n'
+	printf 'move the patch to the Trash after applying it so the checkout is clean.\n'
+	printf 'Git checks whether the fix is in. If you applied it with deliberate changes or\n'
 	printf 'reject it, tell Hulk and commit once with ALLOW_PENDING_BUGFIX='"'"'reason'"'"'.\n'
 } >&2
 exit 1
