@@ -17,11 +17,20 @@
 -- that expand as globs are command arguments, for and select lists, and array
 -- elements, wherever they occur, including inside $( ). Unquoted variables
 -- ($x) and code in strings (bash -c '...', eval '...', trap '...') are not
--- analyzed; redirection targets are not either. "Nearest preceding" is file
--- order, which is how the script reads; sourced files without a shebang are
--- out of scope. A sh shebang over bash code is parsed again as bash. A script
--- shfmt cannot parse at all passes only when it sets globbing before any
--- other command, so the answer does not depend on parsing it.
+-- analyzed; redirection targets are not either. "Before" is file order, which
+-- is how the script reads. A sh shebang over bash code is parsed again as
+-- bash, and a *.sh or *.bash file without a shebang fails. A script shfmt
+-- cannot parse at all passes only when it sets globbing before any other
+-- command, so the answer does not depend on parsing it.
+--
+-- Code that runs in the shell that sources it (a file that is not executable,
+-- or a script with the (return 0 2>/dev/null) guard that lets it be sourced)
+-- must not change that shell's globbing: a setting there counts only inside a
+-- subshell, after local - in its function, between a saved $(shopt -po
+-- noglob) and the eval that restores it, or with the opposite setting in the
+-- same scope to restore it. It covers only globs in its own scope. Bash's
+-- startup files (.bashrc, .bash_profile, .bash_login, .profile) set the
+-- shell's own globbing and follow the script rule.
 
 local cjson = require("cjson")
 
@@ -33,6 +42,12 @@ that expands as a glob (an unquoted *, ? or [...], or an extglob) must come
 after the script sets globbing itself: set +f to expand it, or set -f to keep
 it literal (also set +o/-o noglob, or a cluster such as set -euf). A script
 shfmt cannot parse must set globbing before any other command.
+
+Code that runs in the shell that sources it (a file that is not executable,
+or a script with the (return 0 2>/dev/null) guard) must keep that shell's
+setting: set globbing in a function after local -, in a subshell, between a
+saved $(shopt -po noglob) and the eval that restores it, or restore it with
+the opposite set later in the same scope. Bash's startup files are exempt.
 
 With no PATH, check every tracked file in the current Git repository (or every
 file below the current directory outside Git) whose shebang runs bash, sh or
@@ -131,37 +146,122 @@ local function first_pos(word)
 	return part.Pos, word.Parts[#word.Parts].End
 end
 
--- The globs and glob settings in one parsed script, in no particular order.
-local function collect(tree)
-	local found, settings = {}, {}
-	local function consider(word)
-		if word and word.Parts and #word.Parts > 0 and globs(word) then
-			local from, to = first_pos(word)
-			found[#found + 1] = { offset = from.Offset, line = from.Line, col = from.Col, stop = to.Offset }
+-- Scopes nest: the top level, a function, or a subshell, which (...), $(...),
+-- <(...) and a function body in parentheses all run in.
+local SUBSHELL = { Subshell = true, CmdSubst = true, ProcSubst = true }
+
+-- The command prints set options for a later eval to restore them: the
+-- pre-local - idiom saved="$(shopt -po noglob)" ... eval "$saved", or set +o.
+local function saves_options(args)
+	local name = literal(args[1])
+	if name == "set" then return #args == 2 and literal(args[2]) == "+o" end
+	if name ~= "shopt" then return false end
+	local p, o, noglob = false, false, false
+	for i = 2, #args do
+		local w = literal(args[i]) or ""
+		if w:match("^%-%a+$") then
+			p = p or w:find("p", 1, true) ~= nil
+			o = o or w:find("o", 1, true) ~= nil
+		elseif w == "noglob" then
+			noglob = true
 		end
 	end
-	local function walk(node)
+	return p and o and noglob
+end
+
+-- The globs and glob settings in one parsed script, in no particular order,
+-- each with its innermost scope. A scope records where it first runs local -
+-- (functions only), where it first saves its options, and its last eval.
+local function collect(tree)
+	local found, settings = {}, {}
+	local function consider(word, scope)
+		if word and word.Parts and #word.Parts > 0 and globs(word) then
+			local from, to = first_pos(word)
+			found[#found + 1] = { offset = from.Offset, line = from.Line, col = from.Col, stop = to.Offset, scope = scope }
+		end
+	end
+	local function walk(node, scope)
+		local kind = (node.Type == "FuncDecl" and "function") or (SUBSHELL[node.Type] and "subshell")
+		if kind then scope = { kind = kind, parent = scope } end
 		if node.Type == "CallExpr" then
 			local args = node.Args or {}
+			local here = args[1] and args[1].Parts and args[1].Parts[1].Pos and args[1].Parts[1].Pos.Offset
+			if here and scope.kind == "subshell" and saves_options(args) then
+				local saver = scope
+				while saver.kind == "subshell" and saver.parent do saver = saver.parent end
+				saver.saved = math.min(saver.saved or math.huge, here)
+			elseif here and scope.kind ~= "subshell" and literal(args[1]) == "eval" then
+				scope.last_eval = math.max(scope.last_eval or -1, here)
+			end
 			if literal(args[1]) == "set" then
 				local effect = set_effect(args)
 				if effect ~= nil then
-					settings[#settings + 1] = { offset = args[1].Parts[1].Pos.Offset, on = effect }
+					local pos, words = args[1].Parts[1].Pos, {}
+					for _, word in ipairs(args) do words[#words + 1] = literal(word) or "..." end
+					settings[#settings + 1] = { offset = pos.Offset, line = pos.Line, col = pos.Col, on = effect,
+						scope = scope, text = table.concat(words, " ") }
 				end
 			end
-			for _, word in ipairs(args) do consider(word) end
+			for _, word in ipairs(args) do consider(word, scope) end
 		elseif node.Type == "WordIter" then
-			for _, word in ipairs(node.Items or {}) do consider(word) end
+			for _, word in ipairs(node.Items or {}) do consider(word, scope) end
+		elseif node.Type == "DeclClause" and scope and scope.kind == "function"
+			and node.Variant and node.Variant.Value == "local" then
+			for _, arg in ipairs(node.Args or {}) do
+				if arg.Naked and literal(arg.Value) == "-" then
+					scope.local_dash = math.min(scope.local_dash or math.huge, arg.Value.Parts[1].Pos.Offset)
+				end
+			end
 		end
 		if node.Array and node.Array.Elems then
-			for _, elem in ipairs(node.Array.Elems) do consider(elem.Value) end
+			for _, elem in ipairs(node.Array.Elems) do consider(elem.Value, scope) end
 		end
 		for _, child in pairs(node) do
-			if type(child) == "table" then walk(child) end
+			if type(child) == "table" then walk(child, scope) end
 		end
 	end
-	walk(tree)
+	walk(tree, { kind = "top" })
 	return found, settings
+end
+
+-- A setting in code that runs in the caller's shell leaves the caller's
+-- globbing alone: it is inside a subshell, comes after local - in its
+-- function, sits between a save of the options and an eval that restores
+-- them, or its scope also has the opposite setting that restores it.
+local function contained(setting, settings)
+	local scope = setting.scope
+	while scope do
+		if scope.kind == "subshell" then return true end
+		scope = scope.parent
+	end
+	scope = setting.scope
+	if (scope.local_dash or math.huge) < setting.offset then return true end
+	if (scope.saved or math.huge) < setting.offset and (scope.last_eval or -1) > setting.offset then return true end
+	for _, other in ipairs(settings) do
+		if other.scope == scope and other.on ~= setting.on then return true end
+	end
+	return false
+end
+
+-- The setting's scope is the glob's scope or encloses it.
+local function covers(setting, glob)
+	local scope = glob.scope
+	while true do
+		if scope == setting.scope then return true end
+		if not scope then return false end
+		scope = scope.parent
+	end
+end
+
+-- Bash's startup files exist to set up the shell that reads them.
+local STARTUP = { [".bashrc"] = true, [".bash_profile"] = true, [".bash_login"] = true, [".profile"] = true }
+
+-- Code that runs in the shell that sources it: a file that is not
+-- executable, or a script with the (return 0 2>/dev/null) guard that lets it
+-- be sourced too. Startup files are excluded.
+local function runs_in_caller(path, source, executable)
+	if STARTUP[path:match("([^/]+)$")] then return false end
+	return not executable or source:find("(return 0 2>/dev/null)", 1, true) ~= nil
 end
 
 -- The parsed syntax tree, or nil and shfmt's error.
@@ -174,10 +274,11 @@ local function parse(path, lang)
 	return nil, (json:gsub("%s+$", ""))
 end
 
--- For a script shfmt cannot parse: it sets globbing before any command other
--- than set and shopt, reading one command per line, or a comment there says
--- why it has no globs ("# glob-state-check: no globs (REASON)"), which a
--- reviewer, not this check, must confirm.
+-- For a script shfmt cannot parse: "set" when it sets globbing before any
+-- command other than set and shopt, reading one command per line, or
+-- "no globs" when a comment there says why it has none ("# glob-state-check:
+-- no globs (REASON)"), which a reviewer, not this check, must confirm. nil
+-- otherwise.
 local function sets_first(source)
 	local first = true
 	for line in (source .. "\n"):gmatch("([^\n]*)\n") do
@@ -185,12 +286,12 @@ local function sets_first(source)
 		if first then
 			first = false
 		elseif code:match("^#%s*glob%-state%-check:%s*no globs%s*%(%s*[^%s)][^)]*%)$") then
-			return true
+			return "no globs"
 		elseif code ~= "" and code:sub(1, 1) ~= "#" then
 			local args = {}
 			for word in code:gmatch("%S+") do args[#args + 1] = { Parts = { { Type = "Lit", Value = word } } } end
 			local name = args[1].Parts[1].Value
-			if name == "set" and set_effect(args) ~= nil then return true end
+			if name == "set" and set_effect(args) ~= nil then return "set" end
 			if name ~= "set" and name ~= "shopt" then return false end
 		end
 	end
@@ -198,28 +299,47 @@ local function sets_first(source)
 end
 
 -- Report each glob that comes before any glob setting.
-local function check_script(path, lang, source, out)
+local function check_script(path, lang, source, out, in_caller)
 	local tree, err = parse(path, lang)
 	if not tree and lang == "posix" then tree = parse(path, "bash") end
 	if not tree then
-		if not sets_first(source) then
+		local first = sets_first(source)
+		if not first or (in_caller and first == "set") then
 			out.globs, out.scripts = out.globs + 1, out.scripts + 1
-			print(("%s: cannot parse as %s (shfmt: %s), so it must set globbing before any other command")
-				:format(path, lang, err))
+			print(("%s: cannot parse as %s (shfmt: %s), so it must %s")
+				:format(path, lang, err, in_caller
+					and 'say why it has no globs in a leading "# glob-state-check: no globs (REASON)"'
+					or "set globbing before any other command"))
 		end
 		return
 	end
 	local found, settings = collect(tree)
-	local first_setting = math.huge
-	for _, setting in ipairs(settings) do first_setting = math.min(first_setting, setting.offset) end
-	table.sort(found, function(a, b) return a.offset < b.offset end)
 	local reported = false
+	local function report(line, col, message)
+		out.globs = out.globs + 1
+		reported = true
+		print(("%s:%d:%d: %s"):format(path, line, col, message))
+	end
+	-- In code that runs in the caller's shell, a setting must not leak, and it
+	-- covers only globs in its own scope or scopes nested in it.
+	table.sort(settings, function(a, b) return a.offset < b.offset end)
+	for _, setting in ipairs(settings) do
+		setting.counts = not in_caller or contained(setting, settings)
+		if not setting.counts then
+			report(setting.line, setting.col, setting.text .. " changes the globbing of the shell that sources this "
+				.. "file; set it in a function after local -, in a subshell, or restore it afterward")
+		end
+	end
+	table.sort(found, function(a, b) return a.offset < b.offset end)
 	for _, glob in ipairs(found) do
-		if glob.offset < first_setting then
-			out.globs = out.globs + 1
-			reported = true
-			print(("%s:%d:%d: %s expands as a glob, but nothing earlier sets globbing")
-				:format(path, glob.line, glob.col, source:sub(glob.offset + 1, glob.stop)))
+		local declared = false
+		for _, setting in ipairs(settings) do
+			if setting.offset >= glob.offset then break end
+			if setting.counts and (not in_caller or covers(setting, glob)) then declared = true end
+		end
+		if not declared then
+			report(glob.line, glob.col, source:sub(glob.offset + 1, glob.stop) .. " expands as a glob, but nothing earlier "
+				.. (in_caller and "in its scope sets globbing without changing the caller's" or "sets globbing"))
 		end
 	end
 	if reported then out.scripts = out.scripts + 1 end
@@ -235,18 +355,35 @@ local function lines_of(cmd)
 end
 
 -- Tracked regular files in Git (symlinks and submodules excluded), or every
--- file below the current directory outside Git.
+-- file below the current directory outside Git, and which are executable.
 local function default_paths()
+	local paths, executable = {}, {}
 	local inside = os.execute("git rev-parse --is-inside-work-tree >/dev/null 2>&1")
 	if inside == 0 or inside == true then
-		local paths = {}
 		for _, entry in ipairs(lines_of("git ls-files -s -z")) do
 			local mode, path = entry:match("^(%d+) %x+ %d+\t(.*)$")
-			if mode == "100755" or mode == "100644" then paths[#paths + 1] = path end
+			if mode == "100755" or mode == "100644" then
+				paths[#paths + 1] = path
+				executable[path] = mode == "100755"
+			end
 		end
-		return paths
+		return paths, executable
 	end
-	return lines_of("rg --files --hidden --no-require-git -g '!.git' -0")
+	paths = lines_of("rg --files --hidden --no-require-git -g '!.git' -0")
+	for _, path in ipairs(lines_of("find . -path ./.git -prune -o -type f -perm -u=x -print0")) do
+		executable[(path:gsub("^%./", ""))] = true
+	end
+	return paths, executable
+end
+
+-- Which of the given paths are executable.
+local function executable_paths(paths)
+	local executable = {}
+	for _, path in ipairs(paths) do
+		local status = os.execute("test -x " .. shell_quote(path))
+		executable[path] = status == 0 or status == true
+	end
+	return executable
 end
 
 local function main(argv)
@@ -259,13 +396,18 @@ local function main(argv)
 		io.stderr:write("glob-state-check: shfmt not found (the dotfiles flake's devShell and test suite provide it)\n")
 		return 2
 	end
-	local paths = #argv > 0 and argv or default_paths()
+	local paths, executable
+	if #argv > 0 then
+		paths, executable = argv, executable_paths(argv)
+	else
+		paths, executable = default_paths()
+	end
 	local out = { globs = 0, scripts = 0, errors = 0 }
 	for _, path in ipairs(paths) do
 		local source = read_file(path)
 		local lang = source and dialect(source:match("^[^\n]*"))
 		if lang then
-			check_script(path, lang, source, out)
+			check_script(path, lang, source, out, runs_in_caller(path, source, executable[path]))
 		elseif source and source:sub(1, 2) ~= "#!" and (path:match("%.sh$") or path:match("%.bash$")) then
 			-- Shell code named as such must say what runs it, or this check
 			-- (and file(1)) cannot tell it is shell code at all.
@@ -275,9 +417,10 @@ local function main(argv)
 	end
 	if out.globs > 0 then
 		print(("glob-state-check: %d glob(s) in %d script(s) depend on the caller's glob setting. "
-			.. "Put set +f (to expand them) or set -f (to keep them literal) before them; in code that runs "
-			.. "inside another shell, save and restore the caller's setting. Or quote patterns meant "
-			.. "literally, or pass them quoted to the glob command.")
+			.. "Put set +f (to expand them) or set -f (to keep them literal) before them. In code that runs "
+			.. "in the caller's shell, keep the caller's setting: set it in a function after local -, in a "
+			.. "subshell, or restore it afterward. Or quote patterns meant literally, or pass them quoted to "
+			.. "the glob command.")
 			:format(out.globs, out.scripts))
 	end
 	if out.errors > 0 then return 2 end

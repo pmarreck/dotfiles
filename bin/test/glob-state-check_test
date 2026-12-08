@@ -11,13 +11,19 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/glob-state-check-test.XXXXXX") || exit 1
 trap 'command rm -r -- "$scratch"' EXIT
 fail=0 n=0
 
-# expect LABEL STATUS TEXT SCRIPT: run the check on SCRIPT; require the exit
-# status, and TEXT in the output when TEXT is not empty.
-expect() {
+# expect LABEL STATUS TEXT SCRIPT: run the check on SCRIPT, an executable;
+# require the exit status, and TEXT in the output when TEXT is not empty.
+# expect_sourced takes the same arguments for a file that is not executable,
+# which runs inside the shell that sources it. NAME, when set, names the file.
+expect() { mode=+x expect_file "$@"; }
+expect_sourced() { mode=-x expect_file "$@"; }
+expect_file() {
 	local label="$1" want="$2" text="$3" body="$4" out rc file
 	n=$((n + 1))
-	file="$scratch/case$n"
+	file="$scratch/${NAME:-case$n}"
+	[[ -n ${NAME:-} ]] && file="$scratch/case$n/$NAME" && mkdir -p "${file%/*}"
 	printf '%s' "$body" >"$file"
+	chmod "$mode" "$file"
 	out=$("$CHECK" "$file" 2>&1)
 	rc=$?
 	if [[ $rc == "$want" && ( -z $text || $out == *"$text"* ) ]]; then
@@ -69,6 +75,33 @@ expect "set -o noglob sets it"             0 '' "${bash_head}set -o noglob"$'\n'
 expect "a file that is not a shell script" 0 '' $'#!/usr/bin/env python3\nprint(*args)\n'
 expect "a zsh script is not checked"       0 '' $'#!/usr/bin/env zsh\nls *.md\n'
 
+# --- Code that runs inside the caller's shell may not change the caller's globbing ---
+# A sourced file (not executable) or a script that can also be sourced (the
+# (return 0 2>/dev/null) guard) sets globbing inside a function after local -,
+# which restores the caller's options on return.
+expect_sourced "sourced, top-level set +f"         1 'shell that sources' "${bash_head}set +f"$'\n'"ls *.md"$'\n'
+expect_sourced "sourced, set without local -"      1 'shell that sources' "${bash_head}f() { set +f; ls *.md; }"$'\n'
+expect_sourced "sourced, local - then set"         0 '' "${bash_head}f() { local -; set +f; ls *.md; }"$'\n'
+expect_sourced "sourced, set -f after local -"     0 '' "${bash_head}f() { local -; set -f; calc 2*4; }"$'\n'
+expect_sourced "sourced, setting in another function" 1 '*.md' "${bash_head}f() { local -; set +f; }"$'\n'"g() { ls *.md; }"$'\n'
+expect_sourced "sourced, glob at the top level"    1 '*.md' "${bash_head}ls *.md"$'\n'
+expect_sourced "sourced, local - after the set"    1 'shell that sources' "${bash_head}f() { set +f; local -; ls *.md; }"$'\n'
+expect_sourced "sourced, set inside a subshell"    0 '' "${bash_head}f() { ( set +f; ls *.md ); }"$'\n'
+expect_sourced "sourced, set inside \$( )"          0 '' "${bash_head}f() { x=\$(set +f; ls *.md); }"$'\n'
+expect_sourced "sourced, subshell function body"   0 '' "${bash_head}f() ( set +f; ls *.md )"$'\n'
+expect_sourced "sourced, glob outside the subshell" 1 '*.md' "${bash_head}f() { ( set +f ); ls *.md; }"$'\n'
+expect_sourced "sourced, set then restored"        0 '' "${bash_head}f() {"$'\n'"set +f; ls *.md"$'\n'"\"\$was_off\" && set -f"$'\n'"}"$'\n'
+expect_sourced "sourced, top level set then restored" 0 '' "${bash_head}set -f"$'\n'"calc 2*4"$'\n'"\"\$was_on\" && set +f"$'\n'
+expect_sourced "sourced, restore in another function" 1 'shell that sources' "${bash_head}f() { set +f; ls *.md; }"$'\n'"g() { set -f; }"$'\n'
+expect_sourced "sourced, shopt -po saved, then eval" 0 '' "${bash_head}f() {"$'\n'"local saved=\"\$(shopt -po noglob)\""$'\n'"set -o noglob; echo \$x"$'\n'"eval \"\$saved\""$'\n'"}"$'\n'
+expect_sourced "sourced, shopt -po saved, no eval" 1 'shell that sources' "${bash_head}f() {"$'\n'"local saved=\"\$(shopt -po noglob)\""$'\n'"set -o noglob; echo \$x"$'\n'"}"$'\n'
+expect_sourced "sourced, eval without a save"      1 'shell that sources' "${bash_head}f() {"$'\n'"set -o noglob; echo \$x"$'\n'"eval \"\$cmd\""$'\n'"}"$'\n'
+expect_sourced "sourced, local - covers \$( ) inside" 0 '' "${bash_head}f() { local -; set +f; x=\$(ls *.md); }"$'\n'
+expect "dual-use script, top-level set +f"         1 'shell that sources' "${bash_head}set +f"$'\n'"f() { ls *.md; }"$'\n'"if ! (return 0 2>/dev/null); then f; fi"$'\n'
+expect "dual-use script, local - in its function"  0 '' "${bash_head}f() { local -; set +f; ls *.md; }"$'\n'"if ! (return 0 2>/dev/null); then f; fi"$'\n'
+NAME=.bashrc expect_sourced "a startup file sets the shell's own globbing" 0 '' "${bash_head}set -f"$'\n'"echo 2*4"$'\n'
+NAME=.bash_profile expect_sourced "so does .bash_profile" 0 '' "${bash_head}set +f"$'\n'"ls *.md"$'\n'
+
 # --- Shell code named .sh or .bash needs a shebang, so the check can see it ---
 for name in lib.bash lib.sh; do
 	printf 'ls *.md\n' >"$scratch/$name"
@@ -94,6 +127,8 @@ expect "unparseable script"                1 'cannot parse' "${bash_head}if then
 expect "unparseable, set late"             1 'cannot parse' "${bash_head}echo hi"$'\n'"set +f"$'\n'"if then fi"$'\n'
 expect "unparseable, set first"            0 '' "${bash_head}# comment"$'\n'$'\n'"set -euo pipefail"$'\n'"set +f"$'\n'"if then fi"$'\n'
 expect "unparseable, set -f first"         0 '' "${bash_head}set -f"$'\n'"if then fi"$'\n'
+expect_sourced "unparseable sourced file, set first" 1 'no globs (REASON)' "${bash_head}set +f"$'\n'"if then fi"$'\n'
+expect_sourced "unparseable sourced file, no globs" 0 '' "${bash_head}# glob-state-check: no globs (only arithmetic)"$'\n'"if then fi"$'\n'
 expect "unparseable, no globs with a reason" 0 '' "${bash_head}# glob-state-check: no globs (arithmetic shfmt cannot read)"$'\n'"if then fi"$'\n'
 expect "unparseable, no globs without reason" 1 'cannot parse' "${bash_head}# glob-state-check: no globs"$'\n'"if then fi"$'\n'
 expect "unparseable, no globs after code"  1 'cannot parse' "${bash_head}echo hi"$'\n'"# glob-state-check: no globs (late)"$'\n'"if then fi"$'\n'
