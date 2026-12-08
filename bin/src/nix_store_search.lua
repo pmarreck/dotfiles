@@ -100,23 +100,6 @@ function M.covers_store(p)
 	return parent ~= nil and is_store_or_parent(parent)
 end
 
--- This glob component can match name. A bracket expression is assumed to.
-local function could_match(component, name)
-	if not component:find("[%*%?%[]") then return component == name end
-	if component:find("[", 1, true) then return true end
-	local pattern = component:gsub("[%^%$%(%)%%%.%]%+%-]", "%%%0"):gsub("%*", ".*"):gsub("%?", ".")
-	return name:match("^" .. pattern .. "$") ~= nil
-end
-
-local STORE, LINKS = { "nix", "store" }, { "nix", "store", ".links" }
-local function could_be(components, dir)
-	if #components ~= #dir then return false end
-	for i, name in ipairs(dir) do
-		if not could_match(components[i], name) then return false end
-	end
-	return true
-end
-
 -- A shell expanding this word reads the whole store directory: a wildcard
 -- component whose parent can be /nix/store or its .links directory
 -- (/nix/store/*coreutils*/bin, /nix/*/*-hello, /*/*/*, /nix/*/../store/*).
@@ -127,7 +110,7 @@ function M.store_glob(p)
 		if part == ".." then
 			parents[#parents] = nil
 		elseif part ~= "." then
-			if part:find("[%*%?%[]") and (could_be(parents, STORE) or could_be(parents, LINKS)) then
+			if part:find("[%*%?%[]") and glob.store_parent(parents) then
 				return true
 			end
 			parents[#parents + 1] = part

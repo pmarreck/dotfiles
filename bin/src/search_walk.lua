@@ -201,7 +201,10 @@ local function levels_above(anchor, root)
 end
 
 -- The glob command's own walks (glob_plan.lua) spend the same two-level cap
--- from home and Code, counted from wherever they start above it. Words here
+-- from home and Code, counted from wherever they start above it. A walk one
+-- component at a time spends a level per wildcard component (a literal one is
+-- a lookup, and -i follows only matching names); otherwise every component
+-- below the anchor is a level. Words here
 -- keep quoted | and ( intact, so the store and wide rules are rechecked too,
 -- reported as "store: " and "wide: ".
 local function glob_reason(words, k, cwd, home, normalize)
@@ -213,7 +216,16 @@ local function glob_reason(words, k, cwd, home, normalize)
 		if kind then return kind .. ": " .. wide end
 		for _, anchor in ipairs({ home, home .. "/Code" }) do
 			local above = root and levels_above(anchor, root)
-			if above and (not walk.depth or walk.depth - above > 2) then
+			local levels
+			if above and walk.components then
+				levels = 0
+				for i, component in ipairs(walk.components) do
+					if component.wildcard and i - 1 >= above then levels = levels + 1 end
+				end
+			elseif above then
+				levels = walk.depth and walk.depth - above or math.huge
+			end
+			if levels and levels > 2 then
 				return "glob " .. walk.pattern .. " over " .. anchor
 			end
 		end
@@ -282,7 +294,8 @@ function M.check_command(text, cwd, home, normalize, nesting)
 			if tool == "glob" then
 				local reason = glob_reason(words, k, cwd, home, normalize)
 				if reason then return reason end
-				while glob.OPTIONS[words[k + 1]] do k = k + 1 end
+				local _, first = glob.leading_options(words, k)
+				k = first - 1
 			end
 			k = k + 1
 			tool = command_name(words[k])

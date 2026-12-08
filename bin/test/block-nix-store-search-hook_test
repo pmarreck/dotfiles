@@ -235,15 +235,21 @@ bash_case "shell glob of /nix"                     "bash -c 'ls /nix/*'"        
 bash_case "shell glob inside one store path"       "bash -c 'ls /nix/store/abc-pkg/*'" ALLOWED
 
 # --- The glob command expands patterns itself (the owner's shells run set -f) ---
-# It walks from each pattern's literal prefix, one level per component. **,
-# regex: and %r{...} have no limit, and -i anywhere leaves no literal prefix.
+# It lists the folder above each wildcard component and looks up literal
+# components (glob r20). -i, among the options before the command, lists every
+# component. **, regex:, %r{...}, groups and escapes keep glob's older walk:
+# every folder from the literal prefix down to the pattern's depth, or without
+# limit.
 bash_case "glob a store pattern"                  "glob '/nix/store/*-hello*/bin/*'"   BLOCKED "reading the store directory"
 bash_case "glob reads the store from /nix"        "glob '/nix/*/*-hello'"              BLOCKED "reading the store directory"
-bash_case "glob reads the store for a literal name" "glob ls '/nix/*/hello'"           BLOCKED "reading the store directory"
+bash_case "glob looks up a literal name after a wildcard" "glob ls '/nix/*/hello'"     ALLOWED
+bash_case "glob -i lists literal components too"  "glob -i ls '/nix/*/hello'"          BLOCKED "reading the store directory"
 bash_case "glob recursion from /nix"              "glob '/nix/**/hello'"               BLOCKED "reading the store directory"
 bash_case "glob recursion from /"                 "glob ls '/**/zlib.h'"               BLOCKED "reading the store directory"
 bash_case "glob -i starts at /"                   "glob -i '/nix/store/abc-hello/bin/*'" BLOCKED "reading the store directory"
-bash_case "glob reads -i after the command"       "glob ls -i '/nix/store/abc-hello/bin/*'" BLOCKED "reading the store directory"
+bash_case "glob leaves -i after the command to it" "glob ls -i '/nix/store/abc-hello/bin/*'" ALLOWED
+bash_case "glob's options end at a leading --"    "glob -- ls -i '/nix/*/hello'"       ALLOWED
+bash_case "glob a literal + name in one store path" "glob '/nix/store/abc-gtk+3/lib/*'" ALLOWED
 bash_case "glob brace alternative in the store"   "glob '{/tmp/x,/nix/store}/*'"       BLOCKED "reading the store directory"
 bash_case "glob relative to a store cwd"          "glob '*-hello'"                     BLOCKED "reading the store directory" /nix/store
 bash_case "glob after cd into /nix"               "cd /nix && glob '*/*-hello'"        BLOCKED "reading the store directory"
@@ -251,7 +257,7 @@ bash_case "glob after cd under a wrapper"        "timeout 5 sh -c 'cd /nix && gl
 bash_case "glob regex from /nix"                  "glob 'regex:hello'"                 BLOCKED "reading the store directory" /nix
 bash_case "glob inside ssh"                       "ssh h \"glob '/nix/*/*-hello'\""    BLOCKED
 bash_case "sudo glob"                             "sudo glob ls '/nix/*/*'"            BLOCKED
-bash_case "glob a ? pattern"                      "glob ls '/nix/stor?/x'"             BLOCKED "reading the store directory"
+bash_case "glob a ? pattern"                      "glob ls '/nix/store/?bc-hello/bin'" BLOCKED "reading the store directory"
 bash_case "glob regex excerpt through /usr"       "glob '/usr/%r{lib.*}'"              BLOCKED "top-level directory"
 bash_case "glob extglob group spanning a slash"   "glob '/usr/@(a|b)/*.h'"             BLOCKED "top-level directory"
 bash_case "glob extglob into the store"           "glob '/nix/@(store)/*'"             BLOCKED "whole Nix store (glob"
@@ -311,6 +317,7 @@ HOME=/home/walk-test bash_case "glob regex from Code" "glob 'regex:PLAN'" BLOCKE
 HOME=/home/walk-test bash_case "glob three levels below home from /home" "glob '/home/*/*/*/*'" BLOCKED 'depth 2'
 HOME=/home/walk-test bash_case "glob home pattern with a root cwd" "glob '~/**/*.md'" BLOCKED 'depth 2' /
 HOME=/home/walk-test bash_case "glob one level into Code projects" "glob '~/Code/*/PLAN.md'" ALLOWED
+HOME=/home/walk-test bash_case "glob literal levels cost no listing" "glob '~/Code/*/src/*.lua'" ALLOWED
 HOME=/home/walk-test bash_case "glob home children" 'glob ls ~/*' ALLOWED
 HOME=/home/walk-test bash_case "glob recursion in one project" "glob '~/Code/proj/**/*.lua'" ALLOWED
 HOME=/home/walk-test bash_case "glob two levels below /home" "glob '/home/*/*/*'" ALLOWED

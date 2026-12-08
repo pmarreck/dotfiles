@@ -1,14 +1,19 @@
 -- glob_plan.lua: the directory walk the glob command makes, for the search guards
 -- (nix_store_search.lua and search_walk.lua).
 --
--- With shell globbing off (set -f), glob expands patterns itself. It walks from
--- each pattern's literal directory prefix and lists entries down to one level
--- per remaining component, whichever of them are literal. **, regex:, %r{...}
--- and an extglob group spanning a slash have no depth limit. -i, anywhere in
--- glob's arguments, leaves no literal prefix, so the walk starts at / or the
--- current directory. Hidden and gitignored directories are pruned; nothing else
--- narrows the walk. This mirrors plan() in pmarreck/glob's src/traversal.zig and
--- isPattern() in its src/main.zig; change it when they change.
+-- With shell globbing off (set -f), glob expands patterns itself, starting at
+-- each pattern's literal directory prefix. Since r20 it lists only the folder
+-- above each wildcard component and looks up literal components, when the
+-- rest of the pattern is simple enough (component_walk.zig's supported()).
+-- Otherwise (**, regex:, %r{...}, groups, escapes, odd bracket shapes) it
+-- lists every folder down to one level per remaining component, or without
+-- limit for **, regex, %r{...} and a group spanning a slash. -i among glob's
+-- leading options leaves no literal prefix, so the walk starts at / or the
+-- current directory, and makes every component a listing. Options after the
+-- command belong to it. Hidden and gitignored directories are pruned. This
+-- mirrors pmarreck/glob r20 (src/traversal.zig plan(), src/component_walk.zig
+-- supported(), and isPattern() and option parsing in src/main.zig); change it
+-- when they change.
 
 local M = {}
 
@@ -18,7 +23,7 @@ local function set(list)
 	return s
 end
 
--- glob reads these options wherever they appear in its arguments.
+-- glob's own options, read only before the command or first pattern.
 M.OPTIONS = set {
 	"-i", "--ignore-case", "--hidden", "--dotglob", "--dotfiles", "--gitignore", "--gitignored",
 	"--all", "--mute", "--batch", "--dry-run", "--debug", "--double-quote", "-n", "-0",
@@ -80,8 +85,33 @@ function M.braces(word, out)
 	end
 end
 
--- One pattern's walk: the root directory as written ("." when relative), and
--- the deepest level listed below it, or nil when there is no limit.
+-- component_walk.zig's supported(): the rest of a pattern that glob walks one
+-- component at a time.
+local function supported(rest)
+	if rest == "" or rest:find("[%%\\(]") or rest:find("**", 1, true) then return false end
+	local in_class = false
+	for i = 1, #rest do
+		local c, next_char = rest:sub(i, i), rest:sub(i + 1, i + 1)
+		if c == "[" then
+			if in_class or next_char == "]" then return false end
+			if next_char:match("[!^]") and rest:sub(i + 2, i + 2) == "]" then return false end
+			in_class = true
+		elseif c == "]" then
+			in_class = false
+		elseif c == "/" and in_class then
+			return false
+		end
+	end
+	for part in (rest .. "/"):gmatch("([^/]*)/") do
+		if part == "" or part == "." or part == ".." then return false end
+	end
+	return true
+end
+
+-- One pattern's walk: the root directory as written ("." when relative), the
+-- deepest level listed below it (nil: no limit), and, when glob walks it one
+-- component at a time, those components: { text, listed (glob lists the
+-- folder above it), wildcard }.
 function M.plan(source, ignore_case)
 	if source:sub(1, 6) == "regex:" then return ".", nil end
 	local pattern = source:sub(1, 5) == "glob:" and source:sub(6) or source
@@ -102,7 +132,54 @@ function M.plan(source, ignore_case)
 		return root, nil
 	end
 	local _, slashes = rest:gsub("/", "")
-	return root, slashes + 1
+	if not supported(rest) then return root, slashes + 1 end
+	local components = {}
+	for part in rest:gmatch("[^/]+") do
+		local wildcard = part:find("[%*%?%[]") ~= nil
+		components[#components + 1] = { text = part, wildcard = wildcard, listed = wildcard or ignore_case }
+	end
+	return root, slashes + 1, components
+end
+
+-- This pattern component can match name (case-insensitively under -i). A
+-- bracket expression is assumed to.
+function M.could_match(component, name, ignore_case)
+	if not component:find("[%*%?%[]") then
+		return component == name or (ignore_case and component:lower() == name:lower())
+	end
+	if component:find("[", 1, true) then return true end
+	local pattern = component:gsub("[%^%$%(%)%%%.%]%+%-]", "%%%0"):gsub("%*", ".*"):gsub("%?", ".")
+	if ignore_case then return name:lower():match("^" .. pattern:lower() .. "$") ~= nil end
+	return name:match("^" .. pattern .. "$") ~= nil
+end
+
+local STORE, LINKS = { "nix", "store" }, { "nix", "store", ".links" }
+-- These path components can name /nix/store or its .links directory.
+function M.store_parent(parents, ignore_case)
+	for _, dir in ipairs({ STORE, LINKS }) do
+		if #parents == #dir then
+			local all = true
+			for i, name in ipairs(dir) do
+				if not M.could_match(parents[i], name, ignore_case) then all = false end
+			end
+			if all then return true end
+		end
+	end
+	return false
+end
+
+-- glob's options before the command or first pattern: whether -i is among
+-- them, and the index of the first word after them. A leading -- ends them.
+function M.leading_options(words, k)
+	local ignore_case, j = false, k + 1
+	while words[j] do
+		local word = words[j]
+		if word == "--" then return ignore_case, j + 1 end
+		if not M.OPTIONS[word] then break end
+		if word == "-i" or word == "--ignore-case" then ignore_case = true end
+		j = j + 1
+	end
+	return ignore_case, j
 end
 
 local function components(p)
@@ -120,6 +197,17 @@ end
 -- store directory ("store"), or has no depth limit from / or a top-level
 -- directory ("wide"). The home cap is search_walk.lua's.
 function M.too_wide(walk, root)
+	if walk.components then
+		local parents = {}
+		for part in root:gmatch("[^/]+") do parents[#parents + 1] = part end
+		for _, component in ipairs(walk.components) do
+			if component.listed and M.store_parent(parents, walk.ignore_case) then
+				return "store", "glob " .. walk.pattern .. " reading the store directory from " .. root
+			end
+			parents[#parents + 1] = component.text
+		end
+		return nil
+	end
 	if lists(root, walk.depth, "/nix/store") or lists(root, walk.depth, "/nix/store/.links") then
 		return "store", "glob " .. walk.pattern .. " reading the store directory from " .. root
 	end
@@ -132,12 +220,9 @@ end
 -- The walks of one glob command whose name is words[k]. expand, if given,
 -- first applies the calling shell's expansions (such as ~) to each word.
 function M.invocation(words, k, expand)
-	local ignore_case = false
-	for j = k + 1, #words do
-		if words[j] == "-i" or words[j] == "--ignore-case" then ignore_case = true end
-	end
+	local ignore_case, first = M.leading_options(words, k)
 	local walks = {}
-	for j = k + 1, #words do
+	for j = first, #words do
 		local word = expand and expand(words[j]) or words[j]
 		local alternatives = M.braces(word)
 		if not alternatives then
@@ -146,8 +231,9 @@ function M.invocation(words, k, expand)
 		else
 			for _, alternative in ipairs(alternatives) do
 				if M.is_pattern(alternative) then
-					local root, depth = M.plan(alternative, ignore_case)
-					walks[#walks + 1] = { pattern = alternative, root = root, depth = depth }
+					local root, depth, components = M.plan(alternative, ignore_case)
+					walks[#walks + 1] = { pattern = alternative, root = root, depth = depth,
+						components = components, ignore_case = ignore_case }
 				end
 			end
 		end
