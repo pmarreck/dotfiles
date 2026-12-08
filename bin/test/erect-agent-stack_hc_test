@@ -24,6 +24,7 @@ export ERECT_HC="$T/bin/hc" ERECT_HERDR_APP="$T/bin/herdr-app" ERECT_HERDR="$T/b
 S=${0%/bin/hc}
 case $1 in
 	ls) cat "$S/ls.json" ;;
+	get) [[ "$2" = --json ]] && cat "$S/get-$3.json" ;;
 	run) shift; printf 'run %s\n' "$*" >>"$S/calls"; echo '{"address":"t40","state":"live"}' ;;
 	label) shift; printf 'label %s\n' "$*" >>"$S/calls" ;;
 	*) exit 99 ;;
@@ -77,6 +78,22 @@ terminals "$(jq -cn --arg p "$project" '[{address:"t5",state:"live",agent:"claud
 run "$project"
 check test "$rc" -eq 69
 check test ! -s "$T/calls"
+
+# A reused terminal keeps its launch cwd. The foreground agent identifies its project.
+reset
+other=$(cd "$T/other" && pwd -P)
+terminals "$(jq -cn --arg p "$project" '[{address:"t5",state:"live",agent:"claude-code",status:"working",cwd:$p},{address:"t7",state:"live",agent:"codex",status:"idle",cwd:$p}]')"
+jq -cn --arg p "$project" '{address:"t5",state:"live",foreground:{name:"claude",cwd:$p}}' >"$T/get-t5.json"
+jq -cn --arg p "$other" '{address:"t7",state:"live",foreground:{name:"codex",cwd:$p}}' >"$T/get-t7.json"
+run --dry-run --json "$project"
+check test "$(jq -r .pane <<<"$out")" = t5
+run --dry-run --json "$other"
+check test "$(jq -r .pane <<<"$out")" = t7
+check test ! -s "$T/calls"
+jq -cn --arg p "$other" '{address:"t7",state:"live",foreground:{name:"bash",cwd:$p}}' >"$T/get-t7.json"
+run --dry-run "$project"
+check test "$rc" -eq 69
+command rm -- "$T/get-t5.json" "$T/get-t7.json"
 
 # 3. No live agent and no saved identity: refuse to guess.
 reset

@@ -116,27 +116,17 @@ _eas_agent_args() {
  [ -z "$model" ] || args+=(--model "$model")
  return 0
 }
-_eas_hc() { "${ERECT_HC:-hc}" "$@"; }
+source "$(dirname "${BASH_SOURCE[0]}")/src/erect-agent-stack-hc.bash"
 _eas_app() { "${ERECT_HERDR_APP:-herdr-app}" "$@"; }
-# herdr-core reports an agent by program; map it to this tool's backend names.
-_eas_hc_kind() { case "$1" in claude-code|claude) echo claude ;; codex) echo codex ;; grok) echo grok ;; gemini|gemini-cli) echo gemini ;; antigravity|agy) echo agy ;; esac; }
-# One project, one live agent across both servers: a launch on one server while the
-# project's agent runs on the other would resume a second copy of the same conversation
-# (two writers in one repository and one transcript). Each check uses the caller's $dir.
-_eas_same_dir() { [ -d "$1" ] && [ "$(cd "$1" && pwd -P)" = "$dir" ]; }
 # From the TUI: refuse if herdr-core has a live agent here. herdr-core's holder keeps
 # agents alive while its server is down, so an unanswered hc cannot prove absence.
 _eas_refuse_if_live_in_hc() {
  command -v "${ERECT_HC:-hc}" >/dev/null 2>&1 || return 0
- local listing candidate
- listing="$(_eas_hc ls --json 2>/dev/null)" || { _eas_error "cannot check herdr-core for a live agent in $dir (hc ls failed); refusing to launch a possible second copy"; return 69; }
- while IFS= read -r candidate; do
-  if _eas_same_dir "$(printf '%s' "$candidate" | jq -r '.cwd // empty')"; then
-   _eas_error "this project's agent is live in herdr-core ($(printf '%s' "$candidate" | jq -r '.address')); use it from the Herdr app instead of launching a second copy here"
-   return 69
-  fi
- done < <(printf '%s' "$listing" | jq -c '.terminals[]? | select(.state=="live") | select(.agent!=null and (.agent|IN("bash","zsh","sh","fish","dash","nu")|not))' 2>/dev/null)
- return 0
+ local matches
+ matches="$(_eas_hc_project_matches)" || { _eas_error "cannot check herdr-core for a live agent in $dir (hc ls failed); refusing to launch a possible second copy"; return 69; }
+ [[ "$matches" = '[]' ]] && return 0
+ _eas_error "this project's agent is live in herdr-core ($(jq -r '.[0].address' <<<"$matches")); use it from the Herdr app instead of launching a second copy here"
+ return 69
 }
 # From herdr-core: refuse if the TUI server has a live agent here. A TUI server that
 # does not answer is not running and holds no agents.
@@ -156,15 +146,8 @@ _eas_refuse_if_live_in_tui() {
 # app space (a new one with AI and CLI tabs, or a new AI tab in an existing one), or with
 # `hc run --no-parent` when no app window is open. Uses and sets the caller's locals.
 _eas_hc_launch() {
- local listing address status kind spaces space resp folder_dir
- listing="$(_eas_hc ls --json)" || { _eas_error 'herdr-core is not answering (hc ls)'; return 69; }
- matches='[]'
- while IFS= read -r candidate; do
-  folder_dir="$(printf '%s' "$candidate" | jq -r '.cwd // empty')"
-  if [ -d "$folder_dir" ] && [ "$(cd "$folder_dir" && pwd -P)" = "$dir" ]; then
-   matches="$(printf '%s' "$matches" | jq --argjson a "$candidate" '.+[$a]')" || return 69
-  fi
- done < <(printf '%s' "$listing" | jq -c '.terminals[]? | select(.state=="live") | select(.agent!=null and (.agent|IN("bash","zsh","sh","fish","dash","nu")|not))')
+ local address status kind spaces space resp
+ matches="$(_eas_hc_project_matches)" || { _eas_error 'could not list live herdr-core agents (hc ls)'; return 69; }
  count="$(printf '%s' "$matches" | jq length)"
  [ "$count" -le 1 ] || { _eas_error 'multiple live herdr-core agents match this directory; inspect them explicitly'; return 69; }
  if [ "$count" = 1 ]; then
