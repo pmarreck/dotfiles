@@ -12,8 +12,8 @@ trap 'rm -rf "$scratch"' EXIT
 scan_root="$scratch/fleet root"
 remote_root="$scratch/remotes"
 mkdir -p "$scan_root" "$remote_root"
-# Fixture setup deliberately uses native Git; push enforcement is tested by
-# git-push-evidence_test, while this suite checks the status classifier.
+# Fixture setup uses native Git with private settings. Push enforcement is
+# tested by git-push-evidence_test, while this suite checks the status classifier.
 mkdir "$scratch/native-tools"
 ln -s "$(git --exec-path)/git" "$scratch/native-tools/git"
 PATH="$scratch/native-tools:$PATH"
@@ -21,7 +21,8 @@ PATH="$scratch/native-tools:$PATH"
 git_in() {
 	local repo="$1"
 	shift
-	git -C "$repo" -c user.name=FleetTest -c user.email=fleet@example.invalid "$@"
+	GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+		git -C "$repo" -c user.name=FleetTest -c user.email=fleet@example.invalid "$@"
 }
 
 init_repo() {
@@ -83,7 +84,7 @@ EOF
 printf 'fixture license\n' >"$tracked/LICENSE"
 git_in "$tracked" add README.md LICENSE
 git_in "$tracked" commit -q -m 'add repository documents' || exit 1
-git init -q --bare "$tracked_remote" || exit 1
+git_in "$scratch" init -q --bare "$tracked_remote" || exit 1
 git_in "$tracked" remote add origin "$tracked_remote"
 git_in "$tracked" push -q -u origin main || exit 1
 git_in "$tracked" switch -q -c feature
@@ -93,7 +94,7 @@ git_in "$tracked" commit -q -am "feature ahead" || exit 1
 git_in "$tracked" switch -q main
 
 other="$scratch/other"
-git clone -q -b main "$tracked_remote" "$other" || exit 1
+git_in "$scratch" clone -q -b main "$tracked_remote" "$other" || exit 1
 printf 'remote ahead\n' >>"$other/tracked"
 git_in "$other" commit -q -am "remote ahead" || exit 1
 git_in "$other" push -q origin main || exit 1
@@ -108,8 +109,7 @@ linked_worktree="$scratch/linked worktree"
 git_in "$tracked" worktree add -q -b stale-worktree "$linked_worktree" main || exit 1
 GIT_AUTHOR_DATE='2026-06-01T12:00:00Z' \
 GIT_COMMITTER_DATE='2026-06-01T12:00:00Z' \
-git -C "$linked_worktree" -c user.name=FleetTest -c user.email=fleet@example.invalid \
-	commit -q --allow-empty -m 'stale worktree' || exit 1
+git_in "$linked_worktree" commit -q --allow-empty -m 'stale worktree' || exit 1
 
 json="$scratch/current.json"
 stderr="$scratch/stderr"
