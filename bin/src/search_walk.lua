@@ -1,5 +1,7 @@
 -- Traversal limits for the shell hook and the argv-based search wrapper.
 local M = {}
+local source = debug.getinfo(1, "S").source:sub(2)
+local glob = dofile((source:match("^(.*)/") or ".") .. "/glob_plan.lua")
 
 local function set(words)
 	local result = {}
@@ -161,6 +163,7 @@ local function expand_home(path, home)
 	end
 	return path
 end
+M.expand_home = expand_home
 
 local function resolve(path, cwd, home, normalize)
 	path = expand_home(path, home)
@@ -187,6 +190,35 @@ local function room_at(path, home)
 	if not path then return nil end
 	local used = required_depth(path, home .. "/Code") or required_depth(path, home)
 	return used and 2 - used or nil
+end
+
+-- How many components root lies above anchor, when it is anchor or an ancestor.
+local function levels_above(anchor, root)
+	if root ~= anchor and root ~= "/" and anchor:sub(1, #root + 1) ~= root .. "/" then return nil end
+	local _, below = anchor:gsub("[^/]+", "")
+	local _, above = root:gsub("[^/]+", "")
+	return below - above
+end
+
+-- The glob command's own walks (glob_plan.lua) spend the same two-level cap
+-- from home and Code, counted from wherever they start above it. Words here
+-- keep quoted | and ( intact, so the store and wide rules are rechecked too,
+-- reported as "store: " and "wide: ".
+local function glob_reason(words, k, cwd, home, normalize)
+	local function expand(word) return expand_home(word, home) end
+	for _, walk in ipairs(glob.invocation(words, k, expand)) do
+		local root = resolve(walk.root, cwd, home, normalize)
+		local kind, wide
+		if root then kind, wide = glob.too_wide(walk, root) end
+		if kind then return kind .. ": " .. wide end
+		for _, anchor in ipairs({ home, home .. "/Code" }) do
+			local above = root and levels_above(anchor, root)
+			if above and (not walk.depth or walk.depth - above > 2) then
+				return "glob " .. walk.pattern .. " over " .. anchor
+			end
+		end
+	end
+	return nil
 end
 
 local function command_name(word)
@@ -247,6 +279,11 @@ function M.check_command(text, cwd, home, normalize, nesting)
 		local k = 1
 		local tool = command_name(words[k])
 		while prefixes[tool] or (words[k] and words[k]:match("^[%a_][%w_]*=")) do
+			if tool == "glob" then
+				local reason = glob_reason(words, k, cwd, home, normalize)
+				if reason then return reason end
+				while glob.OPTIONS[words[k + 1]] do k = k + 1 end
+			end
 			k = k + 1
 			tool = command_name(words[k])
 		end

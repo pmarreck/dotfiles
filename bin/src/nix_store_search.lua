@@ -20,10 +20,18 @@
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
 -- A simple rg or grep stage's single-quoted pattern is recognized before splitting,
 -- and so is a nix command's quoted DRV^* output selector, which is not a glob.
+--
+-- The owner's interactive and login shells run set -f, but bash -c, sh -c and
+-- scripts start with globbing on, so a word is still checked as a shell glob.
+-- The glob command expands its patterns itself; glob_plan.lua describes the
+-- walk each one makes, which must not list the store directory or recurse
+-- without limit from / or a top-level directory ("wide: " reasons).
 
 local M = {}
 local source = debug.getinfo(1, "S").source:sub(2)
-local walk = dofile((source:match("^(.*)/") or ".") .. "/search_walk.lua")
+local here = source:match("^(.*)/") or "."
+local walk = dofile(here .. "/search_walk.lua")
+local glob = dofile(here .. "/glob_plan.lua")
 
 local function set(list)
 	local s = {}
@@ -92,13 +100,51 @@ function M.covers_store(p)
 	return parent ~= nil and is_store_or_parent(parent)
 end
 
--- Expanding this word reads the whole store directory: a glob in the component
--- right under /nix/store (/nix/store/*coreutils*/bin), or anything in .links.
+-- This glob component can match name. A bracket expression is assumed to.
+local function could_match(component, name)
+	if not component:find("[%*%?%[]") then return component == name end
+	if component:find("[", 1, true) then return true end
+	local pattern = component:gsub("[%^%$%(%)%%%.%]%+%-]", "%%%0"):gsub("%*", ".*"):gsub("%?", ".")
+	return name:match("^" .. pattern .. "$") ~= nil
+end
+
+local STORE, LINKS = { "nix", "store" }, { "nix", "store", ".links" }
+local function could_be(components, dir)
+	if #components ~= #dir then return false end
+	for i, name in ipairs(dir) do
+		if not could_match(components[i], name) then return false end
+	end
+	return true
+end
+
+-- A shell expanding this word reads the whole store directory: a wildcard
+-- component whose parent can be /nix/store or its .links directory
+-- (/nix/store/*coreutils*/bin, /nix/*/*-hello, /*/*/*, /nix/*/../store/*).
 function M.store_glob(p)
-	if p:sub(1, 11) ~= "/nix/store/" then return false end
-	p = M.normalize(p)
-	if p:sub(1, 18) == "/nix/store/.links/" then return true end
-	return glob_parent(p) == "/nix/store"
+	if p:sub(1, 1) ~= "/" then return false end
+	local parents = {}
+	for part in p:gmatch("[^/]+") do
+		if part == ".." then
+			parents[#parents] = nil
+		elseif part ~= "." then
+			if part:find("[%*%?%[]") and (could_be(parents, STORE) or could_be(parents, LINKS)) then
+				return true
+			end
+			parents[#parents + 1] = part
+		end
+	end
+	return false
+end
+
+-- Why one walk of the glob command (glob_plan.lua) is too wide, if it is.
+local function glob_reason(walk_plan, cwd)
+	local root = walk_plan.root
+	if root:sub(1, 1) ~= "/" then
+		if not cwd then return nil end
+		root = cwd .. "/" .. root
+	end
+	local kind, reason = glob.too_wide(walk_plan, M.normalize(root))
+	return kind == "wide" and "wide: " .. reason or reason
 end
 
 local function words_of(segment)
@@ -309,15 +355,30 @@ local function recursive_grep(words, k)
 end
 
 -- One command's words. state.root_cwd is true once a cd moved into a directory
--- that contains the store.
+-- that contains the store; state.cwd is the working directory, when known.
 local function check_words(words, state)
 	for k, w in ipairs(words) do
-		if (w == "cd" or w == "pushd") and words[k + 1] and words[k + 1]:sub(1, 1) == "/" then
-			state.root_cwd = M.covers_store(words[k + 1])
+		local dir = (w == "cd" or w == "pushd") and state.expand(words[k + 1] or "~")
+		if dir and dir:sub(1, 1) == "/" then
+			state.root_cwd = M.covers_store(dir)
+			state.cwd = M.normalize(dir)
+		elseif dir then
+			state.cwd = (state.cwd and not dir:find("[$`]") and dir ~= "-")
+				and M.normalize(state.cwd .. "/" .. dir) or nil
+		end
+	end
+	for k, w in ipairs(words) do
+		if base(w) == "glob" then
+			for _, walk_plan in ipairs(glob.invocation(words, k, state.expand)) do
+				local reason = glob_reason(walk_plan, state.cwd)
+				if reason then return reason end
+			end
 		end
 	end
 	for _, w in ipairs(words) do
-		if M.store_glob(w) then return "a glob over the store directory (" .. w .. ")" end
+		for _, alternative in ipairs(glob.braces(w) or { w }) do
+			if M.store_glob(alternative) then return "a glob over the store directory (" .. w .. ")" end
+		end
 	end
 	for k, w in ipairs(words) do
 		local b = base(w)
@@ -351,7 +412,15 @@ local function check_words(words, state)
 end
 
 function M.check_command(text, cwd)
-	local state = { root_cwd = cwd ~= nil and cwd ~= "" and M.covers_store(cwd) }
+	local home = os.getenv("HOME")
+	local state = {
+		root_cwd = cwd ~= nil and cwd ~= "" and M.covers_store(cwd),
+		cwd = cwd ~= nil and cwd:sub(1, 1) == "/" and M.normalize(cwd) or nil,
+		expand = function(word)
+			if not home or home == "" or home == "/" then return word end
+			return walk.expand_home(word, M.normalize(home))
+		end,
+	}
 	local lines = {}
 	for line in (text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
 	local scripts, heredoc = {}, false
@@ -425,8 +494,18 @@ local function main(argv)
 		io.stderr:write("usage: nix_store_search.lua command [CWD] | grep PATH [CWD] | glob PATH PATTERN [CWD]\n")
 		os.exit(2)
 	end
-	if reason or home_reason then
-		print(reason or ("home: " .. home_reason))
+	if reason then
+		print(reason)
+		os.exit(1)
+	elseif home_reason then
+		-- search_walk.lua's glob check also reports store and wide walks.
+		if home_reason:sub(1, 7) == "store: " then
+			print(home_reason:sub(8))
+		elseif home_reason:sub(1, 6) == "wide: " then
+			print(home_reason)
+		else
+			print("home: " .. home_reason)
+		end
 		os.exit(1)
 	end
 	os.exit(0)

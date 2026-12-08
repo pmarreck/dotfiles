@@ -225,6 +225,50 @@ bash_case "heredoc after a tag still feeds ssh" \
 bash_case "heredoc to a shell named after a tag still feeds it" \
 	$'write-note --tag x bash <<EOF\nfind /nix/store -name x\nEOF' BLOCKED "find over /nix/store"
 
+# --- Shell globs still expand in nested shells: bash -c starts with globbing on ---
+bash_case "shell glob reaches the store through /nix/*" "bash -c 'ls /nix/*/*-hello'" BLOCKED "glob over the store"
+bash_case "shell glob climbs back into the store"  "bash -c 'ls /nix/*/../store/*'"   BLOCKED "glob over the store"
+bash_case "shell brace alternative in the store"   "bash -c 'ls {/tmp/x,/nix/store}/*'" BLOCKED "glob over the store"
+bash_case "shell glob three levels from /"         "bash -c 'echo /*/*/*'"            BLOCKED "glob over the store"
+bash_case "shell glob with a literal last component" "bash -c 'ls /nix/*/hello'"      ALLOWED
+bash_case "shell glob of /nix"                     "bash -c 'ls /nix/*'"              ALLOWED
+bash_case "shell glob inside one store path"       "bash -c 'ls /nix/store/abc-pkg/*'" ALLOWED
+
+# --- The glob command expands patterns itself (the owner's shells run set -f) ---
+# It walks from each pattern's literal prefix, one level per component. **,
+# regex: and %r{...} have no limit, and -i anywhere leaves no literal prefix.
+bash_case "glob a store pattern"                  "glob '/nix/store/*-hello*/bin/*'"   BLOCKED "reading the store directory"
+bash_case "glob reads the store from /nix"        "glob '/nix/*/*-hello'"              BLOCKED "reading the store directory"
+bash_case "glob reads the store for a literal name" "glob ls '/nix/*/hello'"           BLOCKED "reading the store directory"
+bash_case "glob recursion from /nix"              "glob '/nix/**/hello'"               BLOCKED "reading the store directory"
+bash_case "glob recursion from /"                 "glob ls '/**/zlib.h'"               BLOCKED "reading the store directory"
+bash_case "glob -i starts at /"                   "glob -i '/nix/store/abc-hello/bin/*'" BLOCKED "reading the store directory"
+bash_case "glob reads -i after the command"       "glob ls -i '/nix/store/abc-hello/bin/*'" BLOCKED "reading the store directory"
+bash_case "glob brace alternative in the store"   "glob '{/tmp/x,/nix/store}/*'"       BLOCKED "reading the store directory"
+bash_case "glob relative to a store cwd"          "glob '*-hello'"                     BLOCKED "reading the store directory" /nix/store
+bash_case "glob after cd into /nix"               "cd /nix && glob '*/*-hello'"        BLOCKED "reading the store directory"
+bash_case "glob after cd under a wrapper"        "timeout 5 sh -c 'cd /nix && glob \"*/*-hello\"'" BLOCKED "reading the store directory"
+bash_case "glob regex from /nix"                  "glob 'regex:hello'"                 BLOCKED "reading the store directory" /nix
+bash_case "glob inside ssh"                       "ssh h \"glob '/nix/*/*-hello'\""    BLOCKED
+bash_case "sudo glob"                             "sudo glob ls '/nix/*/*'"            BLOCKED
+bash_case "glob a ? pattern"                      "glob ls '/nix/stor?/x'"             BLOCKED "reading the store directory"
+bash_case "glob regex excerpt through /usr"       "glob '/usr/%r{lib.*}'"              BLOCKED "top-level directory"
+bash_case "glob extglob group spanning a slash"   "glob '/usr/@(a|b)/*.h'"             BLOCKED "top-level directory"
+bash_case "glob extglob into the store"           "glob '/nix/@(store)/*'"             BLOCKED "whole Nix store (glob"
+bash_case "glob recursion through /usr"           "glob '/usr/**/*.h'"                 BLOCKED "top-level directory"
+bash_case "glob recursion through /tmp"           "glob ls '/tmp/**'"                  BLOCKED "top-level directory"
+bash_case "glob regex from /etc"                  "glob 'regex:conf'"                  BLOCKED "top-level directory" /etc
+bash_case "glob in one store path"                "glob '/nix/store/abc-hello/bin/*'"  ALLOWED
+bash_case "glob recursion in one store path"      "glob '/nix/store/abc-hello/**/*.so'" ALLOWED
+bash_case "glob a regex excerpt in one store path" "glob '/nix/store/abc-hello/%r{lib.*}'" ALLOWED
+bash_case "glob lists /nix"                       "glob '/nix/*'"                      ALLOWED
+bash_case "glob two levels from /"                "glob '/*/*'"                        ALLOWED
+bash_case "glob in a profile"                     "glob '/nix/var/nix/profiles/*'"     ALLOWED
+bash_case "glob recursion below a top-level dir"  "glob '/usr/lib/**/*.h'"             ALLOWED
+bash_case "glob bounded in /usr"                  "glob '/usr/*/*.h'"                  ALLOWED
+bash_case "glob recursion in a project"           "glob 'src/**/*.lua'"                ALLOWED "" /home/x/proj
+bash_case "glob command with a regex argument"    "glob rg 'a.*b' 'src/*.lua'"         ALLOWED "" /home/x/proj
+
 # --- Claude Code's Grep and Glob tools ---
 tool_case "Grep over the store"                   Grep /nix/store         'zlib'                    BLOCKED
 tool_case "Grep over /nix"                        Grep /nix               'zlib'                    BLOCKED
@@ -255,6 +299,22 @@ HOME=/home/walk-test bash_case "rg Code wildcard plus depth 2 goes too far" 'rg 
 HOME=/home/walk-test bash_case "rg Code wildcard has no cap" 'rg needle ~/Code/*' BLOCKED
 HOME=/home/walk-test bash_case "rg globstar has no fixed prefix depth" 'rg -d0 needle ~/Code/**/src' BLOCKED
 HOME=/home/walk-test bash_case "glob wrapper exposes Code wildcard" 'glob rg needle ~/Code/*' BLOCKED
+HOME=/home/walk-test bash_case "glob options before a Code walker" 'glob --mute rg needle ~/Code/*' BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob recursion through home" "glob '~/**/*.md'" BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob recursion through expanded home" 'glob ls ~/**/*.md' BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob three levels into Code" 'glob "$HOME/Code/*/*/*.lua"' BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob three levels into braced HOME" 'glob "${HOME}/*/*/*"' BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob recursion from an ancestor of home" "glob '/home/**/*.md'" BLOCKED
+HOME=/home/walk-test bash_case "glob after cd home" "cd ~ && glob '**/*.md'" BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob from a home cwd" "glob '**/*.md'" BLOCKED 'depth 2' /home/walk-test
+HOME=/home/walk-test bash_case "glob regex from Code" "glob 'regex:PLAN'" BLOCKED 'depth 2' /home/walk-test/Code
+HOME=/home/walk-test bash_case "glob three levels below home from /home" "glob '/home/*/*/*/*'" BLOCKED 'depth 2'
+HOME=/home/walk-test bash_case "glob home pattern with a root cwd" "glob '~/**/*.md'" BLOCKED 'depth 2' /
+HOME=/home/walk-test bash_case "glob one level into Code projects" "glob '~/Code/*/PLAN.md'" ALLOWED
+HOME=/home/walk-test bash_case "glob home children" 'glob ls ~/*' ALLOWED
+HOME=/home/walk-test bash_case "glob recursion in one project" "glob '~/Code/proj/**/*.lua'" ALLOWED
+HOME=/home/walk-test bash_case "glob two levels below /home" "glob '/home/*/*/*'" ALLOWED
+HOME=/home/walk-test bash_case "glob in a named project cwd" "glob '**/*.lua'" ALLOWED '' /home/walk-test/Code/proj
 HOME=/home/walk-test bash_case "du output depth does not bound the walk" 'du --max-depth=0 "$HOME/Code"' BLOCKED
 HOME=/home/walk-test bash_case "tree -L stops descent" 'tree -L 2 "$HOME/Code"' ALLOWED
 HOME=/home/walk-test bash_case "tree with no cap walks Code" 'tree "$HOME/Code"' BLOCKED
