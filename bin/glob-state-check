@@ -1,0 +1,279 @@
+#!/usr/bin/env luajit
+-- glob-state-check: require every shell script whose words expand as globs to
+-- set globbing itself, on or off.
+--
+-- Whether bash expands *, ? and [...] depends on the shell that runs the code:
+-- the owner's shells run set -f, bash -c and scripts start with globbing on,
+-- and BASH_ENV or SHELLOPTS can change either. A script that relies on one of
+-- those inherits a hidden input, and when it guesses wrong the failure is
+-- silent: a loop runs once over a literal *.txt, or rm -f build/*.o removes
+-- nothing. So a script with a word that globs must set globbing explicitly
+-- before it: set +f to expand it, or set -f to keep it literal (also as
+-- set -o noglob, or in a cluster such as set -euf).
+--
+-- shfmt parses each script (bash or POSIX sh by its shebang) into a syntax
+-- tree, so quoting, case patterns, [[ ]], assignments, parameter and
+-- arithmetic expansion, heredocs and comments are told apart exactly. Words
+-- that expand as globs are command arguments, for and select lists, and array
+-- elements, wherever they occur, including inside $( ). Unquoted variables
+-- ($x) and code in strings (bash -c '...', eval '...', trap '...') are not
+-- analyzed; redirection targets are not either. "Nearest preceding" is file
+-- order, which is how the script reads; sourced files without a shebang are
+-- out of scope. A sh shebang over bash code is parsed again as bash. A script
+-- shfmt cannot parse at all passes only when it sets globbing before any
+-- other command, so the answer does not depend on parsing it.
+
+local cjson = require("cjson")
+
+local HELP = [=[
+Usage: glob-state-check [PATH...]
+
+Check shell scripts for globs that depend on the caller's glob setting. A word
+that expands as a glob (an unquoted *, ? or [...], or an extglob) must come
+after the script sets globbing itself: set +f to expand it, or set -f to keep
+it literal (also set +o/-o noglob, or a cluster such as set -euf). A script
+shfmt cannot parse must set globbing before any other command.
+
+With no PATH, check every tracked file in the current Git repository (or every
+file below the current directory outside Git) whose shebang runs bash, sh or
+dash. Other files are skipped.
+
+Exit status: 0 when every glob is declared, 1 when one is not, 2 when shfmt is
+missing or a file cannot be read.
+
+  -h, --help   Show this help
+]=]
+
+local function shell_quote(s)
+	return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+local function read_file(path)
+	local f = io.open(path, "rb")
+	if not f then return nil end
+	local data = f:read("*a")
+	f:close()
+	return data
+end
+
+-- The shfmt dialect for a script's shebang, or nil when it is not bash or sh.
+local function dialect(first_line)
+	local interpreter, rest = first_line:match("^#!%s*(%S+)%s*(.*)$")
+	if not interpreter then return nil end
+	local name = interpreter:match("([^/]+)$")
+	if name == "env" then
+		name = nil
+		for word in rest:gmatch("%S+") do
+			if not word:match("^%-") and not word:find("=", 1, true) then
+				name = word
+				break
+			end
+		end
+	end
+	if name == "bash" then return "bash" end
+	if name == "sh" or name == "dash" then return "posix" end
+	return nil
+end
+
+-- A word's text when it is entirely literal, else nil.
+local function literal(word)
+	if not word or not word.Parts or #word.Parts ~= 1 or word.Parts[1].Type ~= "Lit" then return nil end
+	return word.Parts[1].Value
+end
+
+-- The word expands as a glob: an extglob, or an unescaped *, ? or [...] in its
+-- unquoted literal text.
+local function globs(word)
+	local text = {}
+	for _, part in ipairs(word.Parts or {}) do
+		if part.Type == "ExtGlob" then return true end
+		text[#text + 1] = part.Type == "Lit" and part.Value or "\0"
+	end
+	local s, open, i = table.concat(text), false, 1
+	while i <= #s do
+		local c = s:sub(i, i)
+		if c == "\\" then
+			i = i + 1
+		elseif c == "*" or c == "?" then
+			return true
+		elseif c == "[" then
+			open = true
+		elseif c == "]" and open then
+			return true
+		end
+		i = i + 1
+	end
+	return false
+end
+
+-- What a set command does to globbing: true (on), false (off) or nil.
+local function set_effect(args)
+	local effect
+	local i = 2
+	while i <= #args do
+		local w = literal(args[i])
+		if not w or w == "--" or w == "-" then break end
+		local sign, letters = w:match("^([-+])(%a+)$")
+		if not sign then break end
+		if letters:find("f", 1, true) then effect = sign == "+" end
+		if letters:find("o", 1, true) then
+			if literal(args[i + 1]) == "noglob" then effect = sign == "+" end
+			i = i + 1
+		end
+		i = i + 1
+	end
+	return effect
+end
+
+local function first_pos(word)
+	local part = word.Parts[1]
+	return part.Pos, word.Parts[#word.Parts].End
+end
+
+-- The globs and glob settings in one parsed script, in no particular order.
+local function collect(tree)
+	local found, settings = {}, {}
+	local function consider(word)
+		if word and word.Parts and #word.Parts > 0 and globs(word) then
+			local from, to = first_pos(word)
+			found[#found + 1] = { offset = from.Offset, line = from.Line, col = from.Col, stop = to.Offset }
+		end
+	end
+	local function walk(node)
+		if node.Type == "CallExpr" then
+			local args = node.Args or {}
+			if literal(args[1]) == "set" then
+				local effect = set_effect(args)
+				if effect ~= nil then
+					settings[#settings + 1] = { offset = args[1].Parts[1].Pos.Offset, on = effect }
+				end
+			end
+			for _, word in ipairs(args) do consider(word) end
+		elseif node.Type == "WordIter" then
+			for _, word in ipairs(node.Items or {}) do consider(word) end
+		end
+		if node.Array and node.Array.Elems then
+			for _, elem in ipairs(node.Array.Elems) do consider(elem.Value) end
+		end
+		for _, child in pairs(node) do
+			if type(child) == "table" then walk(child) end
+		end
+	end
+	walk(tree)
+	return found, settings
+end
+
+-- The parsed syntax tree, or nil and shfmt's error.
+local function parse(path, lang)
+	local pipe = assert(io.popen("shfmt -ln " .. lang .. " --to-json < " .. shell_quote(path) .. " 2>&1"))
+	local json = pipe:read("*a")
+	pipe:close()
+	local ok, tree = pcall(cjson.decode, json)
+	if ok and type(tree) == "table" then return tree end
+	return nil, (json:gsub("%s+$", ""))
+end
+
+-- For a script shfmt cannot parse: it sets globbing before any command other
+-- than set and shopt, reading one command per line, or a comment there says
+-- why it has no globs ("# glob-state-check: no globs (REASON)"), which a
+-- reviewer, not this check, must confirm.
+local function sets_first(source)
+	local first = true
+	for line in (source .. "\n"):gmatch("([^\n]*)\n") do
+		local code = line:gsub("^%s+", ""):gsub("%s+#.*$", ""):gsub("%s+$", "")
+		if first then
+			first = false
+		elseif code:match("^#%s*glob%-state%-check:%s*no globs%s*%(%s*[^%s)][^)]*%)$") then
+			return true
+		elseif code ~= "" and code:sub(1, 1) ~= "#" then
+			local args = {}
+			for word in code:gmatch("%S+") do args[#args + 1] = { Parts = { { Type = "Lit", Value = word } } } end
+			local name = args[1].Parts[1].Value
+			if name == "set" and set_effect(args) ~= nil then return true end
+			if name ~= "set" and name ~= "shopt" then return false end
+		end
+	end
+	return false
+end
+
+-- Report each glob that comes before any glob setting.
+local function check_script(path, lang, source, out)
+	local tree, err = parse(path, lang)
+	if not tree and lang == "posix" then tree = parse(path, "bash") end
+	if not tree then
+		if not sets_first(source) then
+			out.globs, out.scripts = out.globs + 1, out.scripts + 1
+			print(("%s: cannot parse as %s (shfmt: %s), so it must set globbing before any other command")
+				:format(path, lang, err))
+		end
+		return
+	end
+	local found, settings = collect(tree)
+	local first_setting = math.huge
+	for _, setting in ipairs(settings) do first_setting = math.min(first_setting, setting.offset) end
+	table.sort(found, function(a, b) return a.offset < b.offset end)
+	local reported = false
+	for _, glob in ipairs(found) do
+		if glob.offset < first_setting then
+			out.globs = out.globs + 1
+			reported = true
+			print(("%s:%d:%d: %s expands as a glob, but nothing earlier sets globbing")
+				:format(path, glob.line, glob.col, source:sub(glob.offset + 1, glob.stop)))
+		end
+	end
+	if reported then out.scripts = out.scripts + 1 end
+end
+
+local function lines_of(cmd)
+	local pipe = assert(io.popen(cmd))
+	local data = pipe:read("*a")
+	pipe:close()
+	local list = {}
+	for item in data:gmatch("[^%z]+") do list[#list + 1] = item end
+	return list
+end
+
+-- Tracked regular files in Git (symlinks and submodules excluded), or every
+-- file below the current directory outside Git.
+local function default_paths()
+	local inside = os.execute("git rev-parse --is-inside-work-tree >/dev/null 2>&1")
+	if inside == 0 or inside == true then
+		local paths = {}
+		for _, entry in ipairs(lines_of("git ls-files -s -z")) do
+			local mode, path = entry:match("^(%d+) %x+ %d+\t(.*)$")
+			if mode == "100755" or mode == "100644" then paths[#paths + 1] = path end
+		end
+		return paths
+	end
+	return lines_of("rg --files --hidden --no-require-git -g '!.git' -0")
+end
+
+local function main(argv)
+	if argv[1] == "-h" or argv[1] == "--help" then
+		io.write(HELP)
+		return 0
+	end
+	local found = os.execute("command -v shfmt >/dev/null 2>&1")
+	if not (found == 0 or found == true) then
+		io.stderr:write("glob-state-check: shfmt not found (the dotfiles flake's devShell and test suite provide it)\n")
+		return 2
+	end
+	local paths = #argv > 0 and argv or default_paths()
+	local out = { globs = 0, scripts = 0, errors = 0 }
+	for _, path in ipairs(paths) do
+		local source = read_file(path)
+		local lang = source and dialect(source:match("^[^\n]*"))
+		if lang then check_script(path, lang, source, out) end
+	end
+	if out.globs > 0 then
+		print(("glob-state-check: %d glob(s) in %d script(s) depend on the caller's glob setting. "
+			.. "Put set +f (to expand them) or set -f (to keep them literal) before them; in code that runs "
+			.. "inside another shell, save and restore the caller's setting. Or quote patterns meant "
+			.. "literally, or pass them quoted to the glob command.")
+			:format(out.globs, out.scripts))
+	end
+	if out.errors > 0 then return 2 end
+	return out.globs > 0 and 1 or 0
+end
+
+os.exit(main(arg))

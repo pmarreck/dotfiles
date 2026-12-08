@@ -71,6 +71,7 @@
           tokei        # fleet-status local primary-language fallback
           dash         # a strict POSIX shell for profile_posix_test (bash --posix accepts arrays)
           shellcheck   # the oracle shellcheck-gate-hook wraps; its test needs the real linter
+          shfmt        # glob-state-check parses scripts with it; no other tool here parses bash
         ]) ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.procps ]
           ++ [
             glob.packages.${system}.default
