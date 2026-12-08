@@ -18,7 +18,7 @@
 -- Parsing is shallow on purpose, like block-rm-hook: separators split commands
 -- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
--- A simple rg stage's single-quoted positional pattern is recognized before splitting.
+-- A simple rg or grep stage's single-quoted pattern is recognized before splitting.
 
 local M = {}
 local source = debug.getinfo(1, "S").source:sub(2)
@@ -37,6 +37,11 @@ local WALKERS = set {
 }
 -- These walk only with a recursion flag.
 local GREPS = set { "grep", "egrep", "fgrep", "ggrep", "ugrep" }
+local GREP_PATTERN_FLAGS = set {
+	"--basic-regexp", "--extended-regexp", "--fixed-strings", "--perl-regexp",
+	"--ignore-case", "--line-number", "--invert-match", "--only-matching",
+	"--quiet", "--silent", "--word-regexp", "--line-regexp", "--recursive", "--dereference-recursive",
+}
 -- A heredoc fed to one of these is a script, not data.
 local SHELLISH = set {
 	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
@@ -117,15 +122,33 @@ local function strip_comment(line)
 	return line
 end
 
--- Find the positional pattern only for the known rg form: optional line
--- numbers, one single-quoted pattern, then zero or more plain path operands.
--- Other options can change argument roles (including after the pattern).
-local function rg_pattern_range(line, stage)
-	local args = line:match("^%s*rg%s+()", stage)
+-- Only consume flags whose effect on argument positions is known.
+local function grep_pattern_start(line, args)
+	while true do
+		local flag, next_arg = line:match("^(%-[^%s]+)%s+()", args)
+		if not flag then return args, false end
+		if flag == "-e" or flag == "--regexp" or flag == "--" then return next_arg, true end
+		if not GREP_PATTERN_FLAGS[flag] and not flag:match("^%-[EFGPHhcilLnoqrRsvwx]+$") then return nil end
+		args = next_arg
+	end
+end
+
+-- Other options can change argument roles, even after the pattern. Mask
+-- exactly one single-quoted pattern followed by zero or more plain paths.
+local function pattern_range(line, stage)
+	local tool, args = line:match("^%s*(%w+)%s+()", stage)
 	if not args then return nil end
-	args = line:match("^%-n%s+()", args) or line:match("^%-%-line%-number%s+()", args) or args
+	local explicit = false
+	if tool == "rg" then
+		args = line:match("^%-n%s+()", args) or line:match("^%-%-line%-number%s+()", args) or args
+	elseif GREPS[tool] then
+		args, explicit = grep_pattern_start(line, args)
+		if not args then return nil end
+	else
+		return nil
+	end
 	local first, last, pattern = line:find("^'([^']*)'", args)
-	if not first or pattern:sub(1, 1) == "-" then return nil end
+	if not first or (not explicit and pattern:sub(1, 1) == "-") then return nil end
 
 	local tail = line:match("^([^|;]*)", last + 1)
 	if tail ~= "" and not tail:match("^%s") then return nil end
@@ -136,11 +159,11 @@ local function rg_pattern_range(line, stage)
 end
 
 -- Preserve the rest of the command so actual paths and cwd are checked.
-local function mask_rg_patterns(line)
+local function mask_patterns(line)
 	local parts, start = {}, 1
 	local standalone = true
 	local function mask_stage(stage)
-		local first, last = rg_pattern_range(line, stage)
+		local first, last = pattern_range(line, stage)
 		if first then
 			parts[#parts + 1] = line:sub(start, first - 1) .. "pattern"
 			start = last + 1
@@ -177,10 +200,10 @@ end
 
 -- A physical newline can be inside shell syntax. Apply the same pattern
 -- recognition to a multi-line command only if every line is self-contained.
-local function mask_rg_lines(lines, single_line)
+local function mask_pattern_lines(lines, single_line)
 	local masked = {}
 	for i, line in ipairs(lines) do
-		local rewritten, standalone = mask_rg_patterns(line)
+		local rewritten, standalone = mask_patterns(line)
 		if not single_line and not standalone then return lines end
 		masked[i] = rewritten
 	end
@@ -265,7 +288,7 @@ function M.check_command(text, cwd)
 		i = i + 1
 	end
 	local single_line = not text:gsub("\n$", ""):find("\n", 1, true)
-	local scanned = (heredoc and not single_line) and scripts or mask_rg_lines(scripts, single_line)
+	local scanned = (heredoc and not single_line) and scripts or mask_pattern_lines(scripts, single_line)
 	for _, line in ipairs(scanned) do
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)

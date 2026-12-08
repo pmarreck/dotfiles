@@ -135,6 +135,26 @@ bash_case "a later -e makes quoted operand a path" \
 bash_case "existing root cwd rule still applies" \
 	"ps -eo args | rg '/(check|run)'" BLOCKED "contains the store" /
 
+# grep reads a quoted pattern as data. Check the request without running it.
+bash_case "grep ERE on piped text with trace syntax" \
+	"printf x | grep -E 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
+bash_case "grep ERE on piped text with a bracket expression" \
+	"printf x | grep -E '/nix/store/[a-z]+'" ALLOWED
+bash_case "egrep uses a quoted ERE as data" \
+	"printf x | egrep -in 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
+bash_case "grep explicit quoted regexp with a named log" \
+	"grep -n -e 'at /nix/store/[^:]+:[0-9]+' log.txt" ALLOWED
+bash_case "grep recursive path after quoted ERE still blocks" \
+	"grep -rE 'at /nix/store/[^:]+:[0-9]+' /nix/store" BLOCKED "grep over /nix/store"
+bash_case "grep file glob still blocks" \
+	"grep -E 'needle' /nix/store/*" BLOCKED "glob over the store"
+bash_case "grep pattern file may still expand a glob" \
+	"grep -f /nix/store/* log.txt" BLOCKED "glob over the store"
+bash_case "later grep regexp option changes a positional operand" \
+	"grep -r '/nix/store' -e needle" BLOCKED "grep over /nix/store"
+bash_case "nested shell keeps its actual grep root" \
+	"bash -c \"grep -r 'needle' /nix/store\"" BLOCKED "grep over /nix/store"
+
 bash_case "line-number search with slash regex and explicit file" \
 	"rg -n ' / |\^|\basin\b' elm/Sim/SignalLamp.elm" ALLOWED
 bash_case "long line-number option and store-looking regex" \
