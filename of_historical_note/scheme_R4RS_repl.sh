@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e -u
+set +f # this script expands globs: set it here, never inherit the caller's setting
 
 __ALLOC=1 # Starting heap at 1 because 0 is the null pointer.
 

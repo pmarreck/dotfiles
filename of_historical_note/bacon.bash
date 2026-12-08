@@ -17,6 +17,8 @@
 # GLOBAL INITIALIZATIONS
 #---------------------------------------------------------------------------------------------------------------------
 
+set +f # this script expands globs: set it here, never inherit the caller's setting
+
 # Check BASH version
 if [[ ${BASH_VERSINFO[0]}$((${BASH_VERSINFO[1]}+0)) -lt 32 ]]
 then

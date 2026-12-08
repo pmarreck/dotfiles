@@ -51,7 +51,7 @@
 #       upstream, set GIT_PS1_SHOWUPSTREAM="auto".  A "<" indicates
 #       you are behind, ">" indicates you are ahead, and "<>"
 #       indicates you have diverged.  You can further control
-#       behaviour by setting GIT_PS1_SHOWUPSTREAM to a space-separated
+#       behavior by setting GIT_PS1_SHOWUPSTREAM to a space-separated
 #       list of values:
 #           verbose       show number of commits ahead/behind (+/-) upstream
 #           legacy        don't use the '--count' option available in recent
@@ -450,13 +450,16 @@ __git_refs_remotes ()
 
 __git_remotes ()
 {
-	local i ngoff IFS=$'\n' d="$(__gitdir)"
+	local i ngoff gloff IFS=$'\n' d="$(__gitdir)"
 	shopt -q nullglob || ngoff=1
+	case $- in *f*) gloff=1 ;; esac
 	shopt -s nullglob
+	set +f
 	for i in "$d/remotes"/*; do
 		echo ${i#$d/remotes/}
 	done
 	[ "$ngoff" ] && shopt -u nullglob
+	[ "$gloff" ] && set -f
 	for i in $(git --git-dir="$d" config --get-regexp 'remote\..*\.url' 2>/dev/null); do
 		i="${i#remote.}"
 		echo "${i/.url*/}"
