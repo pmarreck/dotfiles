@@ -132,6 +132,23 @@ end
 -- Only a nix command qualifies: ssh hands its words to a remote shell, which
 -- parses them again without the local quotes.
 local OUTPUT_SELECTOR = "^/nix/store/[%w%+%-%._=]+%.drv%^%*$"
+-- These run their arguments directly, without a shell parsing them again.
+local EXEC_WRAPPERS = set {
+	"timeout", "env", "sudo", "doas", "command", "exec", "time", "nice", "nohup", "stdbuf",
+}
+
+-- The command so far runs nix: nix itself, or nix after exec wrappers with their
+-- options, durations and NAME=value settings. Any other word disqualifies it.
+local function runs_nix(prefix)
+	for w in prefix:gmatch("%S+") do
+		local b = base(w)
+		if b == "nix" then return true end
+		if not (EXEC_WRAPPERS[b] or w:match("^%-") or w:match("^%d+[smhd]?$") or w:match("^[%a_][%w_]*=")) then
+			return false
+		end
+	end
+	return false
+end
 
 local function mask_output_selectors(text)
 	local out, last = {}, 0
@@ -145,8 +162,7 @@ local function mask_output_selectors(text)
 		elseif c == "'" or c == '"' then
 			local level = (outer == nil and 1) or (outer ~= c and inner == nil and 2) or nil
 			local close = level and text:find(c, i + 1, true)
-			local command = close and text:sub(starts[level], i - 1):match("^%s*(%S+)")
-			if command and base(command) == "nix" and text:sub(i + 1, close - 1):match(OUTPUT_SELECTOR) then
+			if close and text:sub(i + 1, close - 1):match(OUTPUT_SELECTOR) and runs_nix(text:sub(starts[level], i - 1)) then
 				out[#out + 1] = text:sub(last + 1, close - 2) .. "ALL"
 				last, i = close - 1, close
 			elseif outer == nil then
