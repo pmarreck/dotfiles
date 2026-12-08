@@ -290,6 +290,22 @@ else
 fi
 command rm -r -- "$fake"
 
+# A Lua error also exits 1, the status that otherwise means "blocked"; with no
+# reason printed it must count as a failed analysis rather than block every call.
+broken=$(mktemp -d "${TMPDIR:-/tmp}/nix-store-search-test.XXXXXX") || exit 1
+mkdir "$broken/src"
+cp -- "$HOOK" "$broken/hook"
+printf 'error("boom")\n' >"$broken/src/nix_store_search.lua"
+out=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}' | "$broken/hook" 2>&1)
+rc=$?
+if [[ $rc -eq 1 && $out == *"analysis failed"* && $out == *boom* ]]; then
+	printf '✓  %-55s → %s\n' "a Lua error proceeds with a notice" "ALLOWED"
+else
+	printf '✗  %-55s → status %s | %s\n' "a Lua error proceeds with a notice" "$rc" "$out"
+	fail=1
+fi
+command rm -r -- "$broken"
+
 if [[ $fail -eq 0 ]]; then
 	echo "ALL PASS"
 	exit 0
