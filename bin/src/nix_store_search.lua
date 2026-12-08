@@ -133,8 +133,39 @@ local function grep_pattern_start(line, args)
 	end
 end
 
--- Other options can change argument roles, even after the pattern. Mask
--- exactly one single-quoted pattern followed by zero or more plain paths.
+-- Return the start of the next stage for a literal command separator.
+-- Keep the punctuation inside redirects out of the list operators.
+local function after_separator(line, i)
+	local ch, next_char = line:sub(i, i), line:sub(i + 1, i + 1)
+	local prev = line:sub(i - 1, i - 1)
+	if ch == "|" then
+		if prev ~= ">" then return i + ((next_char == "|" or next_char == "&") and 2 or 1) end
+	elseif ch == ";" then
+		return i + 1
+	elseif ch == "&" then
+		if next_char ~= ">" and prev ~= "<" and prev ~= ">" then
+			return i + (next_char == "&" and 2 or 1)
+		end
+	end
+end
+
+-- Recognize plain file operands and output redirects without masking them.
+-- A later option can still change the pattern into a file operand.
+local function plain_pattern_tail(line, i)
+	while true do
+		local word = line:match("^%s*()", i)
+		if word > #line or after_separator(line, word) then return true end
+
+		local output = line:match("^>>?%s*()", word)
+		if word > i then output = output or line:match("^%d+>>?%s*()", word) end
+		if not output and (word == i or line:sub(word, word) == "-") then return false end
+
+		i = line:match("^[%w_./+@,%-]+()", output or word)
+		if not i then return false end
+	end
+end
+
+-- Mask only the single-quoted pattern in a known command form.
 local function pattern_range(line, stage)
 	local tool, args = line:match("^%s*(%w+)%s+()", stage)
 	if not args then return nil end
@@ -150,11 +181,7 @@ local function pattern_range(line, stage)
 	local first, last, pattern = line:find("^'([^']*)'", args)
 	if not first or (not explicit and pattern:sub(1, 1) == "-") then return nil end
 
-	local tail = line:match("^([^|;]*)", last + 1)
-	if tail ~= "" and not tail:match("^%s") then return nil end
-	for path in tail:gmatch("%S+") do
-		if path:sub(1, 1) == "-" or not path:match("^[%w_./+@,%-]+$") then return nil end
-	end
+	if not plain_pattern_tail(line, last + 1) then return nil end
 	return first, last
 end
 
@@ -187,8 +214,9 @@ local function mask_patterns(line)
 			quote = c
 		elseif c == "(" or c == ")" then
 			standalone = false
-		elseif c == "|" and line:sub(i - 1, i - 1) ~= "|" then
-			i = mask_stage(i + 1) or i
+		elseif c == "|" or c == ";" or c == "&" then
+			local next_stage = after_separator(line, i)
+			if next_stage then i = mask_stage(next_stage) or next_stage - 1 end
 		end
 		i = i + 1
 	end

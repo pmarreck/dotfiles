@@ -155,6 +155,31 @@ bash_case "later grep regexp option changes a positional operand" \
 bash_case "nested shell keeps its actual grep root" \
 	"bash -c \"grep -r 'needle' /nix/store\"" BLOCKED "grep over /nix/store"
 
+# The same simple pattern remains data across separators and file redirects.
+for filter in 'grep -E' rg; do
+	filter_command="$filter 'at /nix/store/[^:]+:[0-9]+'"
+	for suffix in '' '; echo ok' ' || echo none' ' && echo ok' '&& echo ok' \
+		' > out.txt' '>out.txt' ' >> out.txt' ' 2>/dev/null' ' > out.txt && echo ok'; do
+		bash_case "$filter filter with suffix [$suffix]" "printf x | $filter_command$suffix" ALLOWED
+	done
+	bash_case "$filter quoted filter after AND" "echo ready && $filter_command log.txt" ALLOWED
+	bash_case "$filter named log before AND" "$filter_command log.txt && echo ok" ALLOWED
+done
+bash_case "real search in later pipeline still blocks" \
+	"printf x | rg 'at /nix/store/[^:]+' >out.txt && find /nix/store -name x" BLOCKED "find over /nix/store"
+bash_case "real recursive path after output redirect still blocks" \
+	"grep -rE 'at /nix/store/[^:]+' >out.txt /nix/store" BLOCKED "grep over /nix/store"
+bash_case "regexp option after redirect changes pattern into path" \
+	"grep -r '/nix/store' >out.txt -e needle" BLOCKED "grep over /nix/store"
+bash_case "regexp option after combined redirect still matters" \
+	"grep -r '/nix/store' &>out.txt -e needle" BLOCKED "grep over /nix/store"
+bash_case "clobber redirect target does not start a new filter" \
+	"rg --files >| grep '/nix/store/[ab]*'" BLOCKED "glob over the store"
+bash_case "redirect glob over store remains blocked" \
+	"printf x | grep -E 'at /nix/store/[^:]+' > /nix/store/*" BLOCKED "glob over the store"
+bash_case "command substitution in redirect still blocks" \
+	"printf x | rg 'needle' > \"\$(find /nix/store -name x)\"" BLOCKED "find over /nix/store"
+
 bash_case "line-number search with slash regex and explicit file" \
 	"rg -n ' / |\^|\basin\b' elm/Sim/SignalLamp.elm" ALLOWED
 bash_case "long line-number option and store-looking regex" \
