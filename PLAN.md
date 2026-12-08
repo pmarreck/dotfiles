@@ -7,6 +7,7 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 - [x] Fix (Hulk): git-file-line-limit-gate --count now applies the staged check's exemptions (plain-text lists, exact .dirtree-state basename) and lists over-limit paths after the advice; applied unchanged, all 281 test files pass, pushed (commit: a072241, tags: #hulk #line-limit, id: 01a254c6b96a79faa48bb1b5a8ca6dcf, done: 2026-12-08T03:30:43.700071493-05:00)
 - [x] Fix (Hulk): git-pending-fix-gate finds and retires patches in .git/hulk-patches, so applying a pending fix leaves the checkout clean and the first ./test records push evidence (closes the evidence race reported 2026-12-08); applied unchanged, 39 gate checks and all 281 test files pass, pushed on the first attempt (commit: 85f757c, tags: #hulk #push-evidence, id: 01a254d7fb757ba2a793504fb684aa9b, done: 2026-12-08T03:49:37.790529452-05:00)
 - [ ] Bump dotfiles' roc_luajit pin once roc_luajit replaces its deprecated pkgs.stdenv.isDarwin (src/flake.nix:120), which prints a deprecation warning on every cold ./test eval; reported to Hulk 2026-12-08 with the trace (blocker: Hulk / roc_luajit fix, tags: #nix #hulk, id: 01a254d818417a598e93a1d9435863fc)
+- [x] Fix (Hulk): the Nix-store search guard treats a quoted grep/egrep pattern (including -e and --) as data, so filtering piped text for store paths is no longer refused; store operands, globs, -f and nested commands stay blocked; applied unchanged, hook suite and all 281 test files pass, pushed; follow-up for && and redirects after the filter sent to Hulk (commit: ac17da9, tags: #hulk #nix-store-guard, id: 01a254dc4f3e79ad9a93772f57115f16, done: 2026-12-08T03:54:14.231338528-05:00)
 
 
 ## LuaJIT shell startup rewrite
@@ -21,7 +22,6 @@ Open work is listed in priority order. Completed history is in `docs/PLAN_LOG.md
 - [ ] Owner decision: clone llmsend on the WSL host, then rerun install-agent-hooks so its skipped hooks register; the previously approved llm_skills updates on all three remote hosts were completed with backups and plan-lint --stats is present; llmsend was still not cloned there on 2026-12-06. (id: 01a22480f5a870008000115237926be7)
 - [ ] Verify Antigravity hourly PLAN reminder receipt during natural activity; dad8738 installs the tested PreInvocation injectSteps adapter and named event group on all four hosts, but no live receipt has been observed; do not start or wake an agent solely for qualification. (id: 01a22e652fa87000801b1853f06a8f00)
 - [ ] Verify hourly and after-commit PLAN reminders from real WSL Claude transcripts when a Claude executable is available; registrations are installed, but no executable was on PATH on 2026-12-06; Codex live receipts for both reminders pass. (id: 01a22e742b9870008004c121215c4bc4)
-- [x] Apply Hulk's bugfix1: the Nix-store search guard recognizes quoted ripgrep patterns on standalone script lines, keeping real store operands and nested searches blocked; fast-forwarded master, the focused test and all 281 test files pass; not yet pushed (commit: 8163690, id: 01a249e81b5e725c8cd2c315deb8067a, done: 2026-12-06T00:51:17.963802285-05:00)
 
 ## Dotfiles cleanup (owner request 2026-11-28)
 
