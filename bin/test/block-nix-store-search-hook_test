@@ -193,6 +193,36 @@ bash_case "option changes positional pattern into a path" \
 bash_case "nested shell search remains conservative" \
 	"bash -c \"rg -n 'check' /nix/store\"" BLOCKED "rg over /nix/store"
 
+# Nix selects every output of one derivation with DRV^*. Quoted for the shell
+# that parses it, the * is Nix syntax, not a glob over the store directory.
+drv=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello-2.12.drv
+bash_case "nix build with a single-quoted output selector" "nix build --no-link '$drv^*'" ALLOWED
+bash_case "nix build with a double-quoted output selector" "nix build --no-link \"$drv^*\"" ALLOWED
+bash_case "quoted output selector after a separator" "cd /tmp && nix path-info '$drv^*'" ALLOWED
+bash_case "escaped quote before the selector stays escaped" "nix build --argstr q \"\\\"\" '$drv^*'" ALLOWED
+bash_case "remote shell parses the inner quotes" "ssh h \"nix build '$drv^*'\"" ALLOWED
+bash_case "nested shell parses the inner quotes" "bash -c 'nix build \"$drv^*\"'" ALLOWED
+bash_case "unquoted output selector is a shell glob" "nix build $drv^*" BLOCKED "glob over the store"
+bash_case "remote shell gets the selector without quotes" "ssh h nix build '$drv^*'" BLOCKED "glob over the store"
+bash_case "remote words after a quoted word lose quotes" "ssh h 'x' nix build '$drv^*'" BLOCKED "glob over the store"
+bash_case "quote that closes a nested script is not an opener" \
+	"bash -c 'nix build '$drv^*''" BLOCKED "glob over the store"
+bash_case "quote closing a remote quoted word is not an opener" \
+	"ssh h \"nix build 'x '$drv^*''\"" BLOCKED "glob over the store"
+bash_case "quote closing a multi-line script is not an opener" \
+	$'bash -c \'\nnix build \''"$drv"$'^*\'\n\'' BLOCKED "glob over the store"
+bash_case "selector does not hide a real store glob" \
+	"nix build '$drv^*' /nix/store/*-hello" BLOCKED "glob over the store"
+
+# A heredoc's body is data unless the command line runs a shell; a shell name
+# given as a note's tag or subject is a topic, not a command.
+bash_case "heredoc data to a note tagged nix" \
+	$'write-note --tag nix --subject ssh <<\'EOF\'\nExample: ls /nix/store/*\nEOF' ALLOWED
+bash_case "heredoc after a tag still feeds ssh" \
+	$'ssh h --tag nix <<EOF\nfind /nix/store -name x\nEOF' BLOCKED "find over /nix/store"
+bash_case "heredoc to a shell named after a tag still feeds it" \
+	$'write-note --tag x bash <<EOF\nfind /nix/store -name x\nEOF' BLOCKED "find over /nix/store"
+
 # --- Claude Code's Grep and Glob tools ---
 tool_case "Grep over the store"                   Grep /nix/store         'zlib'                    BLOCKED
 tool_case "Grep over /nix"                        Grep /nix               'zlib'                    BLOCKED

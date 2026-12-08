@@ -18,7 +18,8 @@
 -- Parsing is shallow on purpose, like block-rm-hook: separators split commands
 -- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
--- A simple rg or grep stage's single-quoted pattern is recognized before splitting.
+-- A simple rg or grep stage's single-quoted pattern is recognized before splitting,
+-- and so is a nix command's quoted DRV^* output selector, which is not a glob.
 
 local M = {}
 local source = debug.getinfo(1, "S").source:sub(2)
@@ -47,6 +48,9 @@ local SHELLISH = set {
 	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
 	"env", "xargs", "nix", "nix-shell",
 }
+-- The word after one of these names a topic (write-note --tag nix), not a
+-- command. Any other option's value still counts, so an omission only blocks.
+local TEXT_OPTIONS = set { "--tag", "--subject", "--description", "--title", "--message" }
 
 -- Lexically normalize an absolute path: collapse //, drop ., resolve .., and
 -- strip a trailing slash. Relative paths are returned unchanged.
@@ -120,6 +124,45 @@ local function strip_comment(line)
 		end
 	end
 	return line
+end
+
+-- Nix names every output of one derivation DRV^*. When the whole word is
+-- quoted by a quote that the parsing shell (or one nested shell) opens, the *
+-- is Nix syntax rather than a glob, so it is masked before the glob checks.
+-- Only a nix command qualifies: ssh hands its words to a remote shell, which
+-- parses them again without the local quotes.
+local OUTPUT_SELECTOR = "^/nix/store/[%w%+%-%._=]+%.drv%^%*$"
+
+local function mask_output_selectors(text)
+	local out, last = {}, 0
+	local outer, inner -- the quote open at the top level, and inside it
+	local starts = { 1 } -- where the current command starts at each level
+	local i = 1
+	while i <= #text do
+		local c = text:sub(i, i)
+		if c == "\\" and outer ~= "'" then
+			i = i + 1
+		elseif c == "'" or c == '"' then
+			local level = (outer == nil and 1) or (outer ~= c and inner == nil and 2) or nil
+			local close = level and text:find(c, i + 1, true)
+			local command = close and text:sub(starts[level], i - 1):match("^%s*(%S+)")
+			if command and base(command) == "nix" and text:sub(i + 1, close - 1):match(OUTPUT_SELECTOR) then
+				out[#out + 1] = text:sub(last + 1, close - 2) .. "ALL"
+				last, i = close - 1, close
+			elseif outer == nil then
+				outer, starts[2] = c, i + 1
+			elseif outer == c then
+				outer, inner = nil, nil
+			else
+				inner = (inner == nil) and c or nil
+			end
+		elseif inner == nil and c:match("[;&|(`\n]") then
+			starts[outer == nil and 1 or 2] = i + 1
+		end
+		i = i + 1
+	end
+	out[#out + 1] = text:sub(last + 1)
+	return table.concat(out)
 end
 
 -- Only consume flags whose effect on argument positions is known.
@@ -304,8 +347,9 @@ function M.check_command(text, cwd)
 		if marker then
 			heredoc = true
 			local feeds_shell = false
-			for _, w in ipairs(words_of(line)) do
-				if SHELLISH[base(w)] then feeds_shell = true end
+			local words = words_of(line)
+			for k, w in ipairs(words) do
+				if SHELLISH[base(w)] and not TEXT_OPTIONS[words[k - 1]] then feeds_shell = true end
 			end
 			i = i + 1
 			while i <= #lines and (lines[i]:gsub("^\t+", "")) ~= marker do
@@ -316,7 +360,12 @@ function M.check_command(text, cwd)
 		i = i + 1
 	end
 	local single_line = not text:gsub("\n$", ""):find("\n", 1, true)
-	local scanned = (heredoc and not single_line) and scripts or mask_pattern_lines(scripts, single_line)
+	-- Masked as one text, so a quote opened on an earlier line is still open.
+	local selected = {}
+	for line in (mask_output_selectors(table.concat(scripts, "\n")) .. "\n"):gmatch("([^\n]*)\n") do
+		selected[#selected + 1] = line
+	end
+	local scanned = (heredoc and not single_line) and selected or mask_pattern_lines(selected, single_line)
 	for _, line in ipairs(scanned) do
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)
