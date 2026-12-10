@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# .push-test-inputs names the documentation-type files that the checks read,
+# so a commit changing only such a file keeps the full push rule. This test
+# fails in both directions:
+# - a test, checker source or library opens a tracked documentation-type file
+#   by repository path and no entry matches it. A doc-only commit to that file
+#   would then reuse old evidence, and only CI would see the failure.
+# - an entry matches no file, as after a rename, and so guards nothing.
+# Paths whose names contain test, fixture, data or example need no entry: the
+# push gate already keeps the full rule for them. Comment lines are skipped,
+# since a comment that cites a document does not read it.
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+inputs=${PUSH_TEST_INPUTS_FILE:-$root/.push-test-inputs}
+checks=0 failures=0
+fail() { printf 'FAIL: %s\n' "$*" >&2; failures=$((failures+1)); }
+
+[ -f "$inputs" ] || { fail "missing $inputs"; exit 1; }
+patterns=()
+while IFS= read -r line || [ -n "$line" ]; do
+	line=${line%%#*}
+	line=${line#"${line%%[![:space:]]*}"}
+	line=${line%"${line##*[![:space:]]}"}
+	[ -n "$line" ] && patterns+=("$line")
+done < "$inputs"
+checks=$((checks+1))
+[ "${#patterns[@]}" -gt 0 ] || fail "$inputs declares no paths"
+
+slashes() { local s=${1//[!\/]/}; printf '%s' "${#s}"; }
+# The gate's star matches within one path component, and ? and [ are literal
+# there. Entries may use only the star, so bash's pattern match agrees with
+# the gate once both sides have the same number of components.
+declared() {
+	local path=$1 pattern
+	for pattern in "${patterns[@]}"; do
+		[ "$(slashes "$pattern")" = "$(slashes "$path")" ] || continue
+		# shellcheck disable=SC2053 # the entry is a pattern on purpose
+		[[ $path == $pattern ]] && return 0
+	done
+	return 1
+}
+
+for pattern in "${patterns[@]}"; do
+	checks=$((checks+1))
+	case $pattern in
+		*'?'* | *'['* | *']'* | *'\'*) fail "entry uses a wildcard other than *: $pattern" ;;
+	esac
+done
+
+# Every entry matches at least one file in the tree.
+mapfile -t files < <(cd "$root" && rg --files --hidden -g '!.git/' . | sed 's#^\./##' | LC_ALL=C sort)
+[ "${#files[@]}" -gt 0 ] || { fail "cannot list files under $root"; exit 1; }
+for pattern in "${patterns[@]}"; do
+	checks=$((checks+1))
+	found=
+	for path in "${files[@]}"; do
+		[ "$(slashes "$pattern")" = "$(slashes "$path")" ] || continue
+		# shellcheck disable=SC2053
+		[[ $path == $pattern ]] && { found=1; break; }
+	done
+	[ -n "$found" ] || fail "entry matches no file: $pattern"
+done
+
+# Every documentation-type file named by path in code that runs during the
+# checks is declared.
+doc_path='(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:md|markdown|mdx|rst|adoc|asciidoc|org|txt)\b'
+mapfile -t named < <(
+	cd "$root" &&
+	rg -N --no-filename --hidden "$doc_path" bin/test bin/src lib |
+	rg -v '^\s*(#|--|//)' | rg -o "$doc_path" | LC_ALL=C sort -u
+)
+declare -A resolved=()
+for mention in "${named[@]}"; do
+	candidate=$mention
+	while [ "${candidate#./}" != "$candidate" ] || [ "${candidate#../}" != "$candidate" ]; do
+		candidate=${candidate#./}; candidate=${candidate#../}
+	done
+	# "$root/docs/x.md" is matched from "root/docs/x.md"; drop leading
+	# components until a file exists, keeping at least one directory.
+	while [ ! -f "$root/$candidate" ] && [ "${candidate#*/}" != "${candidate##*/}" ]; do
+		candidate=${candidate#*/}
+	done
+	[ -f "$root/$candidate" ] && [ "${candidate#*/}" != "$candidate" ] || continue
+	lower=${candidate,,}
+	case $lower in *test* | *fixture* | *data* | *example*) continue ;; esac
+	[ -n "${resolved[$candidate]:-}" ] && continue
+	resolved[$candidate]=1; checks=$((checks+1))
+	declared "$candidate" || fail "$candidate is read by the checks but missing from .push-test-inputs"
+done
+# The scan must keep finding the inputs this repository is known to have;
+# a scan that silently finds nothing would pass every declaration check.
+checks=$((checks+1))
+[ "${#resolved[@]}" -ge 2 ] || fail "the scan resolved only ${#resolved[@]} documentation input(s); expected at least 2"
+
+printf '%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]
