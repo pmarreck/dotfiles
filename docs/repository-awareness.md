@@ -181,6 +181,15 @@ push and explain what is needed; they never imply a green suite. The check list
 must describe the complete required suite, including applicable integration
 checks. Only the owner changes its scope; agents must not reduce it to pass.
 
+A documentation change reuses the last code commit's evidence. That reuse is
+wrong when the checks read the file. Name those paths in a tracked
+`.push-test-inputs` file, one relative path or single-segment glob per line
+(`plans/*.md` matches `plans/cli.md` and not `plans/sub/cli.md`). Blank lines
+and `#` comments are allowed. `git config --add pushEvidence.testInput PATTERN`
+adds patterns for one clone. A change to a named path keeps the full rule.
+So does a documentation file whose path names tests, fixtures, data or
+examples. A pattern that leaves the tree, or a `**` glob, refuses the push.
+
 ```sh
 # Preferred complete preparation: build/reuse Nix, then run host-only checks.
 ./test

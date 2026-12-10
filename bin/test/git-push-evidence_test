@@ -317,6 +317,50 @@ for fixture in tests/fixtures/expected.txt testdata/out.txt examples/output.txt 
 	mkdir -p "$docs/${fixture%/*}" && printf 'expected output\n' > "$docs/$fixture" && docs_commit "$fixture"
 	docs_gate --check HEAD; check test "$fixture:$rc" != "$fixture:0"
 done
+# The same path words apply to every documentation extension, not only .txt.
+# A markdown guide that does not use those words stays documentation.
+for fixture in tests/fixtures/expected.md tests/data/sample.md docs/example-output.md; do
+	git -C "$docs" checkout -q --detach "$coded"
+	mkdir -p "$docs/${fixture%/*}" && printf 'expected\n' > "$docs/$fixture" && docs_commit "$fixture"
+	docs_gate --check HEAD; check test "$fixture:$rc" != "$fixture:0"
+done
+git -C "$docs" checkout -q --detach "$coded"
+mkdir -p "$docs/docs" && printf 'Guide\n' > "$docs/docs/guide.md" && docs_commit guide-md
+docs_gate --evidence-commit HEAD; check test "$rc:$output" = "0:$coded"
+# Checks read some documentation that lives outside those words. The commit
+# names those paths in .push-test-inputs. A named path, including a one-segment
+# glob, needs its own evidence. An unlisted markdown file still reuses it.
+# A pattern that leaves the tree refuses the push before Nix is asked.
+git -C "$docs" checkout -q --detach "$coded"
+mkdir -p "$docs/docs/plan_context" "$docs/plans"
+printf '%s\n' '# inputs the suite reads' 'docs/plan_context/live-mode-spec.md' 'plans/*.md' 'PLAN.md' > "$docs/.push-test-inputs"
+printf 'spec\n' > "$docs/docs/plan_context/live-mode-spec.md"
+docs_commit declared-inputs
+inputs=$(git -C "$docs" rev-parse HEAD)
+export EVIDENCE_FIRST="$inputs"
+docs_gate --check HEAD; check test "$rc" = 0
+check test "${output#*changes only documentation}" = "$output"
+printf 'spec changed\n' > "$docs/docs/plan_context/live-mode-spec.md" && docs_commit spec-only
+docs_gate --check HEAD; check test "spec:$rc" != "spec:0"
+git -C "$docs" checkout -q --detach "$inputs"
+printf 'plan body\n' > "$docs/plans/playback.md" && docs_commit plan-glob
+docs_gate --check HEAD; check test "glob:$rc" != "glob:0"
+git -C "$docs" checkout -q --detach "$inputs"
+mkdir -p "$docs/plans/sub" && printf 'nested\n' > "$docs/plans/sub/note.md" && docs_commit nested-glob
+docs_gate --evidence-commit HEAD; check test "nested:$rc:$output" = "nested:0:$inputs"
+git -C "$docs" checkout -q --detach "$inputs"
+printf 'unlisted\n' > "$docs/docs/other.md" && docs_commit unlisted-md
+docs_gate --evidence-commit HEAD; check test "unlisted:$rc:$output" = "unlisted:0:$inputs"
+git -C "$docs" checkout -q --detach "$coded"
+export EVIDENCE_FIRST="$coded"
+git -C "$docs" config --add pushEvidence.testInput 'docs/plan_context/live-mode-spec.md'
+mkdir -p "$docs/docs/plan_context" && printf 'spec\n' > "$docs/docs/plan_context/live-mode-spec.md" && docs_commit config-spec
+docs_gate --check HEAD; check test "config:$rc" != "config:0"
+git -C "$docs" config --unset-all pushEvidence.testInput
+git -C "$docs" checkout -q --detach "$coded"
+printf '../secret.md\n' > "$docs/.push-test-inputs" && docs_commit bad-pattern
+docs_gate --check HEAD; check test "bad:$rc" != "bad:0"
+check test "${output#*push test input pattern}" != "$output"
 # .dirtree-state, the committed state of the dirtree tool, counts as documentation by its exact name (owner
 # 2026-12-07), at the root or in a subdirectory. A name that merely ends in .dirtree-state does not, and neither
 # does a commit that pairs it with code.
