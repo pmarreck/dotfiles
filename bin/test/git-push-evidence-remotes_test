@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# bin/git-push-evidence per-remote settings (src/git-push-evidence.conf in the gate's own repository) and real
+# pushes through the hook. Split from git-push-evidence_test, which covers the rest of the gate.
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+# Push assertions must exercise this checkout's wrapper even in a dev shell.
+PATH="$root/bin:$PATH"
+work=$(mktemp -d "${TMPDIR:-/tmp}/push-evidence-remotes.XXXXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+export HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset -f rg 2>/dev/null
+mkdir -p "$HOME" "$work/bin"
+# Every case here is decided before Nix is asked; a call to it fails loudly.
+printf '#!%s\nprintf "unexpected nix call: %%s\\n" "$*" >&2\nexit 89\n' "$BASH" > "$work/bin/nix"
+chmod +x "$work/bin/nix"
+PATH="$work/bin:$PATH"
+zero=0000000000000000000000000000000000000000
+checks=0 failures=0
+check() { checks=$((checks+1)); if "$@"; then return; fi; printf 'FAIL %s\n' "$*" >&2; failures=$((failures+1)); }
+# Per-remote settings: a push to a remote whose section in src/git-push-evidence.conf, as committed in the gate's own
+# repository, says evidence = none with a reason needs no evidence and says so. A fixture gate repository holds a copy
+# of the gate and hook; the pushed repository holds code with no flake, so the full rule refuses it.
+gaterepo="$work/gate"
+settings="$gaterepo/bin/src/git-push-evidence.conf"
+mkdir -p "$gaterepo/bin/src"
+cp "$root/bin/git-push-evidence" "$root/bin/git-push-evidence-hook" "$gaterepo/bin/"
+git init -q "$gaterepo"
+git -C "$gaterepo" config user.name Test
+git -C "$gaterepo" config user.email test@example.invalid
+printf '[remote "git@example.invalid:owner/included"]\n\tevidence = none\n\treason = included\n' > "$work/included.conf"
+{
+	printf '# fixture settings\n[remote "https://Example.invalid/owner/personal.git"]\n\tevidence = none\n'
+	printf '\treason = "fixture; personal"  # a comment\n'
+	printf '[remote "%s"]\n\tevidence = none\n\treason = local fixture\n' "$work/personal-remote.git"
+	printf '[remote "git@example.invalid:owner/typo"]\n\tevidence = nothing\n\treason = typo\n'
+	printf '[remote "git@example.invalid:owner/unexplained"]\n\tevidence = none\n'
+	printf '[remote "git@example.invalid:owner/blank"]\n\tevidence = none\n\treason =  \n'
+	printf '[remote ""]\n\tevidence = none\n\treason = empty\n'
+	printf '[include]\n\tpath = %s\n' "$work/included.conf"
+} > "$settings"
+git -C "$gaterepo" add . && git -C "$gaterepo" commit -qm gate > "$work/commit.log" 2>&1 || exit 1
+personal="$work/personal"
+git init -q "$personal"
+git -C "$personal" config user.name Test
+git -C "$personal" config user.email test@example.invalid
+printf '#!/bin/sh\necho configured\n' > "$personal/setup"
+git -C "$personal" add . && git -C "$personal" commit -qm config > "$work/commit.log" 2>&1 || exit 1
+push_line="refs/heads/main $(git -C "$personal" rev-parse HEAD) refs/heads/main $zero"
+settings_gate() { # DIR [ARGS...]: the fixture gate in DIR with push_line on stdin
+	local dir=$1; shift
+	output=$(cd "$dir" && printf '%s\n' "$push_line" | "$gaterepo/bin/git-push-evidence" "$@" 2>&1); rc=$?
+}
+settings_gate "$personal"; check test "$rc" != 0
+check test "${output#*has no flake.nix}" != "$output"
+for url in https://example.invalid/owner/personal 'ssh://git@EXAMPLE.invalid:22/owner/personal.git/' \
+	git@example.invalid:owner/personal.git; do
+	settings_gate "$personal" --remote-url "$url"; check test "$url:$rc" = "$url:0"
+	check test "${output#*not required for https://Example.invalid/owner/personal.git (fixture; personal), as set in the gate}" != "$output"
+	check test "${output#*NO CHECKS WERE VERIFIED for 1 commit tip(s)}" != "$output"
+done
+# One commit pushed to two branches is one tip.
+output=$(cd "$personal" && printf '%s\nrefs/heads/other %s refs/heads/other %s\n' "$push_line" "$(git -C "$personal" rev-parse HEAD)" "$zero" |
+	"$gaterepo/bin/git-push-evidence" --remote-url https://example.invalid/owner/personal 2>&1); rc=$?
+check test "$rc" = 0
+check test "${output#*NO CHECKS WERE VERIFIED for 1 commit tip(s)}" != "$output"
+# Anything else keeps the full rule: another remote, a longer name, a local path spelling the host, an empty URL or
+# one that normalizes to nothing (even with a section for the empty name), and a remote named only in an included file.
+for url in git@example.invalid:owner/other.git https://example.invalid/owner/personal-code example.invalid/owner/personal '' / \
+	git@example.invalid:owner/included; do
+	settings_gate "$personal" --remote-url "$url"; check test "$url:$rc" != "$url:0"
+	check test "${output#*not required}" = "$output"
+done
+# A setting other than none, or none without a reason, is reported and changes nothing.
+settings_gate "$personal" --remote-url git@example.invalid:owner/typo; check test "$rc" != 0
+check test "${output#*for git@example.invalid:owner/typo: the only evidence setting is none}" != "$output"
+check test "${output#*has no flake.nix}" != "$output"
+settings_gate "$personal" --remote-url git@example.invalid:owner/unexplained; check test "$rc" != 0
+check test "${output#*owner/unexplained: evidence = none needs a reason}" != "$output"
+settings_gate "$personal" --remote-url git@example.invalid:owner/blank; check test "$rc" != 0
+check test "${output#*owner/blank: evidence = none needs a reason}" != "$output"
+# Git's command-line configuration does not reach the settings, even when exported as it is to a hook.
+GIT_CONFIG_PARAMETERS="'remote.git@example.invalid:owner/other.git.evidence'='none' 'remote.git@example.invalid:owner/other.git.reason'='injected'" \
+	settings_gate "$personal" --remote-url git@example.invalid:owner/other.git
+check test "$rc" != 0
+GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=remote.git@example.invalid:owner/other.git.evidence GIT_CONFIG_VALUE_0=none \
+	GIT_CONFIG_KEY_1=remote.git@example.invalid:owner/other.git.reason GIT_CONFIG_VALUE_1=injected \
+	settings_gate "$personal" --remote-url git@example.invalid:owner/other.git
+check test "$rc" != 0
+# An uncommitted addition exempts nothing, staged or not.
+printf '[remote "git@example.invalid:owner/other.git"]\n\tevidence = none\n\treason = uncommitted\n' >> "$settings"
+git -C "$gaterepo" add bin/src/git-push-evidence.conf
+settings_gate "$personal" --remote-url git@example.invalid:owner/other.git; check test "$rc" != 0
+git -C "$gaterepo" reset -q
+git -C "$gaterepo" checkout -q -- bin/src/git-push-evidence.conf
+# A checkout whose commit has no settings file applies the full rule without comment.
+git -C "$gaterepo" rm -q bin/src/git-push-evidence.conf
+git -C "$gaterepo" commit -qm 'no settings' > "$work/commit.log" 2>&1 || exit 1
+settings_gate "$personal" --remote-url https://example.invalid/owner/personal; check test "$rc" != 0
+check test "${output#*ignoring}" = "$output"
+git -C "$gaterepo" revert --no-edit HEAD > "$work/commit.log" 2>&1 || exit 1
+# A committed file Git cannot read is reported, and the full rule applies.
+cp "$settings" "$work/good-settings.conf"
+printf '[remote "broken\n' >> "$settings"
+git -C "$gaterepo" commit -qam broken > "$work/commit.log" 2>&1 || exit 1
+settings_gate "$personal" --remote-url https://example.invalid/owner/personal; check test "$rc" != 0
+check test "${output#*ignoring the gate?s src/git-push-evidence.conf: }" != "$output"
+cp "$work/good-settings.conf" "$settings"
+git -C "$gaterepo" commit -qam repaired > "$work/commit.log" 2>&1 || exit 1
+# Settings in the pushed repository are never read, even with Git's variables pointing there as they do in a hook.
+mkdir -p "$personal/src" "$personal/bin/src"
+printf '[remote "git@example.invalid:owner/other.git"]\n\tevidence = none\n\treason = planted\n' |
+	tee "$personal/src/git-push-evidence.conf" > "$personal/bin/src/git-push-evidence.conf"
+git -C "$personal" add . && git -C "$personal" commit -qm 'settings itself' > "$work/commit.log" 2>&1 || exit 1
+push_line="refs/heads/main $(git -C "$personal" rev-parse HEAD) refs/heads/main $zero"
+GIT_DIR="$personal/.git" settings_gate "$personal" --remote-url git@example.invalid:owner/other.git
+check test "$rc" != 0
+GIT_DIR="$personal/.git" GIT_WORK_TREE="$personal" settings_gate "$personal" --remote-url git@example.invalid:owner/other.git
+check test "$rc" != 0
+# The gate's own repository, or a worktree of it, always needs evidence, even when its remote is configured.
+self_line="refs/heads/main $(git -C "$gaterepo" rev-parse HEAD) refs/heads/main $zero"
+output=$(cd "$gaterepo" && printf '%s\n' "$self_line" | "$gaterepo/bin/git-push-evidence" --remote-url https://example.invalid/owner/personal 2>&1); rc=$?
+check test "$rc" != 0
+git -C "$gaterepo" worktree add -q --detach "$work/gate-worktree" > "$work/commit.log" 2>&1 || exit 1
+output=$(cd "$work/gate-worktree" && printf '%s\n' "$self_line" | "$gaterepo/bin/git-push-evidence" --remote-url https://example.invalid/owner/personal 2>&1); rc=$?
+check test "$rc" != 0
+# A gate outside any checkout has no committed settings.
+mkdir -p "$work/loose/src"
+cp "$root/bin/git-push-evidence" "$work/loose/"
+cp "$settings" "$work/loose/src/"
+output=$(cd "$personal" && printf '%s\n' "$push_line" | "$work/loose/git-push-evidence" --remote-url https://example.invalid/owner/personal 2>&1); rc=$?
+check test "$rc" != 0
+# Real pushes through the hook pass the URL Git pushes to: the configured remote takes the push, another refuses it.
+native="$(git --exec-path)/git"
+git init -q --bare "$work/personal-remote.git"
+git init -q --bare "$work/other-remote.git"
+mkdir "$work/personal-hooks"
+printf '#!%s\nexec %q %q "$@"\n' "$BASH" "$gaterepo/bin/git-push-evidence-hook" "$work/no-delegate" > "$work/personal-hooks/pre-push"
+chmod +x "$work/personal-hooks/pre-push"
+output=$("$native" -C "$personal" -c core.hooksPath="$work/personal-hooks" push -q "$work/personal-remote.git" HEAD:refs/heads/main 2>&1); rc=$?
+check test "$rc" = 0
+check test "${output#*not required for $work/personal-remote.git (local fixture)}" != "$output"
+check test "$(git --git-dir="$work/personal-remote.git" rev-parse refs/heads/main)" = "$(git -C "$personal" rev-parse HEAD)"
+# With --git-dir, Git exports GIT_DIR to the hook; the gate still reads its own settings, not the pushed repository's.
+output=$(cd "$work" && "$native" --git-dir="$personal/.git" --work-tree="$personal" -c core.hooksPath="$work/personal-hooks" \
+	push -q "$work/personal-remote.git" HEAD:refs/heads/via-git-dir 2>&1); rc=$?
+check test "$rc" = 0
+check test "${output#*not required for $work/personal-remote.git}" != "$output"
+output=$("$native" -C "$personal" -c core.hooksPath="$work/personal-hooks" push -q "$work/other-remote.git" HEAD:refs/heads/main 2>&1); rc=$?
+check test "$rc" != 0
+check test "$(git --git-dir="$work/other-remote.git" for-each-ref)" = ''
+# A check already made for one URL does not cover the same push to another.
+repository=$(git -C "$personal" rev-parse --absolute-git-dir)
+digest=$(printf '%s\n' "$push_line" | git hash-object --stdin)
+hook_push() { # CHECKED-URL URL
+	output=$(cd "$personal" && printf '%s\n' "$push_line" | REPO_PUSH_EVIDENCE_CHECKED="$repository:$1:$digest" \
+		"$gaterepo/bin/git-push-evidence-hook" "$work/no-delegate" origin "$2" 2>&1); rc=$?
+}
+hook_push "$work/personal-remote.git" "$work/other-remote.git"; check test "$rc" != 0
+hook_push "$work/other-remote.git" "$work/other-remote.git"; check test "$rc" = 0
+printf '%s checks, %s failures\n' "$checks" "$failures"
+test "$failures" = 0
