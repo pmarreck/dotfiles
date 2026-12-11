@@ -190,6 +190,25 @@ adds patterns for one clone. A change to a named path keeps the full rule.
 So does a documentation file whose path names tests, fixtures, data or
 examples. A pattern that leaves the tree, or a `**` glob, refuses the push.
 
+Darwin checks follow the fleet's Mac builder switch, which Mechatron Prime CI
+owns. While the Mac builder is included, a declared `checks.*-darwin.*`
+attribute is required like any other. When `mechatron-ci darwin status --json`
+reports it excluded, a push or `--check` may skip missing Darwin checks, and
+only those. Every other check is verified first, and the output lists each
+skipped check. The limit is 10 code commits since the last commit whose
+Darwin checks passed; documentation-only commits do not count. The gate
+records each commit whose Darwin checks pass under
+`refs/push-evidence/darwin-verified/` in the clone that verified it, so a
+clone without a recent record asks for an override sooner. Past the limit,
+`PUSH_EVIDENCE_DARWIN_OVERRIDE="TIP: reason"` skips them for that one tip; the
+gate prints it and logs it privately under
+`$XDG_STATE_HOME/push-evidence/darwin-overrides.log`. An unreachable,
+slow or malformed status means included, so nothing is skipped.
+`git config pushEvidence.darwinClient` names another client command.
+Counting history rather than pushes keeps racing, failed and repeated
+pushes harmless: Git serializes ref updates, and a push that loses a race
+rebases onto the winner, whose commits then count too.
+
 ```sh
 # Preferred complete preparation: build/reuse Nix, then run host-only checks.
 ./test

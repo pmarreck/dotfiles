@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Darwin push checks under the fleet's Mac builder switch: bin/git-push-evidence with
+# bin/src/push_evidence_darwin.lua, against a fake status client
+# (bin/test/fixtures/push-evidence-darwin/fake-mechatron-ci) and a fake nix that knows which revisions have
+# Linux and Darwin check outputs. While the Mac builder is excluded, missing Darwin checks may be skipped for
+# at most 10 code commits since the last commit whose Darwin checks passed.
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+PATH="$root/bin:$PATH"
+work=$(mktemp -d "${TMPDIR:-/tmp}/push-evidence-darwin.XXXXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+export HOME="$work/home" XDG_STATE_HOME="$work/state" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset PUSH_EVIDENCE_DARWIN_OVERRIDE REPO_PUSH_EVIDENCE_CHECKED
+mkdir -p "$HOME" "$work/repo" "$work/bin"
+repo="$work/repo"
+setup_clone() {
+	git -C "$1" config core.hooksPath /dev/null
+	git -C "$1" config user.name Test
+	git -C "$1" config user.email test@example.invalid
+	git -C "$1" config pushEvidence.darwinClient "$root/bin/test/fixtures/push-evidence-darwin/fake-mechatron-ci"
+}
+git -C "$repo" init -q && setup_clone "$repo"
+commit() { git -C "$repo" add -A && git -C "$repo" commit -qm "$1" >/dev/null 2>&1 && git -C "$repo" rev-parse HEAD; }
+printf '{ outputs = _: {}; }\n' > "$repo/flake.nix"
+printf 'checks.x86_64-linux.test\n' > "$repo/.push-checks"
+linux_only=$(commit linux-only)
+printf 'checks.x86_64-linux.test\nchecks.aarch64-darwin.test\n' > "$repo/.push-checks"
+base=$(commit darwin-declared)
+# c[1..11] are code commits; a documentation-only commit sits between c[3] and c[4].
+c=()
+for n in 1 2 3; do printf '%s\n' "$n" > "$repo/source"; c[n]=$(commit "code $n"); done
+printf 'Guide\n' > "$repo/guide.md"; doc=$(commit docs-only)
+for n in 4 5 6 7 8 9 10 11; do printf '%s\n' "$n" > "$repo/source"; c[n]=$(commit "code $n"); done
+git -C "$repo" checkout -q -b side "$base"
+printf 'side\n' > "$repo/side"; side=$(commit side)
+git -C "$repo" checkout -q -
+# The fake nix: Linux outputs exist for every listed revision; Darwin outputs only for DARWIN_REVS.
+printf '#!%s\n' "$BASH" > "$work/bin/nix"
+cat >> "$work/bin/nix" <<'EOF'
+[[ $1 == path-info ]] || exit 89
+for a in "$@"; do
+ case "$a" in git+file:*)
+  rev=${a#*rev=}; rev=${rev%%#*}
+  case ${a#*#} in
+   checks.x86_64-linux.test) [[ " $LINUX_REVS " == *" $rev "* ]] || exit 1;;
+   checks.aarch64-darwin.test) [[ " $DARWIN_REVS " == *" $rev "* ]] || exit 1;;
+   *) exit 1;;
+  esac
+ esac
+done
+printf '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-qualified-test\n'
+EOF
+chmod +x "$work/bin/nix"
+PATH="$work/bin:$PATH"
+export LINUX_REVS="$linux_only $base ${c[*]} $side" DARWIN_REVS=''
+darwin=checks.aarch64-darwin.test
+checks=0 failures=0
+check() { checks=$((checks+1)); if "$@"; then return; fi; printf 'FAIL %s\n' "$*" >&2; failures=$((failures+1)); }
+contains() { [[ $1 == *"$2"* ]]; }
+status_json() { printf '{"schema":"mechatron-darwin-status/v1","mode":"%s","generation":7,"changed_at":"2026-12-10T18:00:00-05:00","reason":"%s"}\n' "$1" "$2" > "$FAKE_LEDGER/status.json"; }
+fresh_status() { # MODE [REASON]: a fresh status directory per scenario
+	FAKE_LEDGER=$(mktemp -d "$work/ledger.XXXXXX") || exit 1; export FAKE_LEDGER
+	status_json "$1" "${2:-}"
+}
+calls() { local n=0; [[ -f $FAKE_LEDGER/calls.log ]] && n=$(wc -l < "$FAKE_LEDGER/calls.log"); printf '%d' "$n"; }
+record() { git -C "${2:-$repo}" rev-parse --verify --quiet "refs/push-evidence/darwin-verified/$1"; }
+zero=0000000000000000000000000000000000000000
+url=git@github.com:pmarreck/demo.git
+push() { # TIP [BRANCH [CLONE]]
+	output=$(printf 'refs/heads/%s %s refs/heads/%s %s\n' "${2:-yolo}" "$1" "${2:-yolo}" "$zero" |
+		(cd "${3:-$repo}" && "$root/bin/git-push-evidence" --remote-url "$url") 2>&1); rc=$?
+	return "$rc"
+}
+short() { printf '%s' "${1:0:12}"; }
+
+# No Darwin requirement: the client is never asked.
+fresh_status excluded 'Mac away'
+push "$linux_only"; check test "$rc" = 0
+check test "$(calls)" = 0
+
+# Included, with Darwin evidence: the push passes and records the commit as Darwin-verified.
+fresh_status included
+DARWIN_REVS=$base push "$base"; check test "$rc" = 0
+check contains "$output" 'verified 1 Darwin check target(s)'
+check test "$(record heads/yolo)" = "$base"
+check test "$(calls)" = 0
+# Included, without Darwin evidence: refused as before.
+push "${c[1]}"; check test "$rc" != 0
+check contains "$output" 'included (generation 7)'
+check contains "$output" "$darwin for $(short "${c[1]}")"
+# An unreachable, slow or malformed status counts as included.
+fresh_status excluded 'Mac away'; : > "$FAKE_LEDGER/status.fail"
+push "${c[1]}"; check test "$rc" != 0
+check contains "$output" 'treated as included: the availability status was unavailable'
+check contains "$output" 'the CI host is unreachable'
+fresh_status excluded 'Mac away'; printf '2\n' > "$FAKE_LEDGER/status.sleep"; git -C "$repo" config pushEvidence.timeoutSeconds 1
+push "${c[1]}"; check test "$rc" != 0
+check contains "$output" 'did not answer within 1s'
+git -C "$repo" config --unset pushEvidence.timeoutSeconds
+for bad in 'not json' '{"schema":"mechatron-darwin-status/v1","mode":"away","generation":7}' \
+	'{"schema":"mechatron-darwin-status/v1","mode":"excluded","generation":-1}' \
+	'{"schema":"mechatron-darwin-status/v1","mode":"excluded","generation":7,"reason":3}' \
+	'{"schema":"other/v1","mode":"excluded","generation":7}'; do
+	fresh_status excluded; printf '%s\n' "$bad" > "$FAKE_LEDGER/status.json"
+	push "${c[1]}"; check test "bad:$rc" != bad:0
+	check contains "$output" 'treated as included'
+done
+
+# Excluded: Darwin checks are skipped within the limit, the output lists them, and the record stays put.
+fresh_status excluded 'Mac away'
+push "${c[3]}"; check test "$rc" = 0
+check contains "$output" 'DARWIN CHECKS SKIPPED. The Mac builder is excluded (generation 7: Mac away)'
+check contains "$output" "$darwin for $(short "${c[3]}")"
+check contains "$output" "3 of 10 code commits since Darwin checks last passed at $(short "$base")"
+check contains "$output" 'verified 1 required check target(s)'
+check test "$(record heads/yolo)" = "$base"
+# The count is a function of history, so a repeated or failed push changes nothing.
+push "${c[3]}"; check test "$rc" = 0
+check contains "$output" '3 of 10 code commits'
+# A documentation-only tip reuses its code commit's evidence; documentation commits never count.
+push "$doc"; check test "$rc" = 0
+check contains "$output" "$(short "$doc") (evidence commit $(short "${c[3]}")): 3 of 10"
+push "${c[4]}"; check test "$rc" = 0
+check contains "$output" '4 of 10 code commits'
+# Every other check stays required: a missing Linux check refuses before the status is read.
+fresh_status excluded 'Mac away'
+LINUX_REVS='' push "${c[3]}"; check test "$rc" != 0
+check contains "$output" 'missing, stale or unavailable cached check output'
+check test "$(calls)" = 0
+# --check reports the same outcome without a push.
+output=$(cd "$repo" && "$root/bin/git-push-evidence" --check "${c[3]}" 2>&1); rc=$?
+check test "$rc" = 0
+check contains "$output" '3 of 10 code commits'
+
+# Ten code commits are allowed; the eleventh needs an override that names the tip.
+push "${c[10]}"; check test "$rc" = 0
+check contains "$output" '10 of 10 code commits'
+push "${c[11]}"; check test "$rc" != 0
+check contains "$output" "more than 10 code commits since Darwin checks last passed at $(short "$base")"
+check contains "$output" "PUSH_EVIDENCE_DARWIN_OVERRIDE=\"$(short "${c[11]}"): "
+check test ! -e "$XDG_STATE_HOME/push-evidence/darwin-overrides.log"
+PUSH_EVIDENCE_DARWIN_OVERRIDE="${c[11]:0:9}: release blocker, Mac back Friday" push "${c[11]}"; check test "$rc" = 0
+check contains "$output" 'DARWIN CHECKS SKIPPED BY OVERRIDE'
+check contains "$output" 'skipped by override: release blocker, Mac back Friday'
+log="$XDG_STATE_HOME/push-evidence/darwin-overrides.log"
+check test "$(wc -l < "$log")" = 1
+check contains "$(cat "$log")" "github.com/pmarreck/demo	${c[11]}	release blocker, Mac back Friday"
+# The same override, still exported, does not carry over to another tip.
+PUSH_EVIDENCE_DARWIN_OVERRIDE="${c[10]:0:9}: still exported" push "${c[11]}"; check test "$rc" != 0
+check contains "$output" 'which is not a tip whose Darwin checks this push would skip'
+for bad in 'no reason' "${c[11]:0:6}: too short" "${c[11]:0:9}:   "; do
+	PUSH_EVIDENCE_DARWIN_OVERRIDE=$bad push "${c[11]}"; check test "override:$rc" != override:0
+	check contains "$output" 'must be "TIP: reason"'
+done
+check test "$(wc -l < "$log")" = 1
+
+# A commit whose Darwin checks pass while excluded resets the count.
+DARWIN_REVS=${c[8]} push "${c[8]}"; check test "$rc" = 0
+check contains "$output" 'verified 1 Darwin check target(s)'
+check test "$(record heads/yolo)" = "${c[8]}"
+push "${c[11]}"; check test "$rc" = 0
+check contains "$output" "3 of 10 code commits since Darwin checks last passed at $(short "${c[8]}")"
+# A record that is not an ancestor of the tip (another branch, or rewritten history) does not count.
+DARWIN_REVS=$side push "$side" side; check test "$rc" = 0
+check test "$(record heads/side)" = "$side"
+push "${c[11]}"; check test "$rc" = 0
+check contains "$output" "at $(short "${c[8]}")"
+# With several recorded ancestors, the count starts at the nearest: --check of the base records it too.
+output=$(cd "$repo" && DARWIN_REVS=$base "$root/bin/git-push-evidence" --check "$base" 2>&1); rc=$?
+check test "$rc" = 0
+check test "$(record checked)" = "$base"
+push "${c[11]}"; check test "$rc" = 0
+check contains "$output" "3 of 10 code commits since Darwin checks last passed at $(short "${c[8]}")"
+# More than 500 commits since the last record count as over the limit, even when only one changes code:
+# 501 documentation-only commits, then a code commit as the tip.
+{
+	for ((n = 1; n <= 502; n++)); do
+		printf 'commit refs/heads/long\ncommitter Test <test@example.invalid> %d +0000\ndata 4\nnote\n' "$((1700000000 + n))"
+		if ((n == 1)); then printf 'from %s\n' "$base"; fi
+		file=notes.md; if ((n == 502)); then file=source; fi
+		printf 'M 100644 inline %s\ndata %d\n%s\n\n' "$file" "$((${#n} + 1))" "$n"
+	done
+} | git -C "$repo" fast-import --quiet
+long=$(git -C "$repo" rev-parse refs/heads/long)
+check test "$(cd "$repo" && "$root/bin/git-push-evidence" --evidence-commit "$long")" = "$long"
+LINUX_REVS="$LINUX_REVS $long" push "$long" long; check test "$rc" != 0
+check contains "$output" "more than 500 commits since Darwin checks last passed at $(short "$base")"
+
+# A clone with no record of a Darwin-verified ancestor needs an override, even when it records a commit that
+# is not an ancestor, such as one on a rewritten branch.
+git -C "$repo" checkout -q -b rewritten "${c[10]}"
+printf 'rewritten\n' > "$repo/source"; rewritten=$(commit rewritten)
+git -C "$repo" checkout -q -
+git clone -q "$repo" "$work/fresh" && setup_clone "$work/fresh"
+LINUX_REVS="$LINUX_REVS $rewritten" DARWIN_REVS=$rewritten push "$rewritten" rewritten "$work/fresh"; check test "$rc" = 0
+check test "$(record heads/rewritten "$work/fresh")" = "$rewritten"
+push "${c[3]}" yolo "$work/fresh"; check test "$rc" != 0
+check contains "$output" 'this clone has no record of an ancestor whose Darwin checks passed'
+
+printf '%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

@@ -1,0 +1,17 @@
+#!/usr/bin/env luajit
+-- A stand-in for `mechatron-ci darwin status --json` in bin/test/git-push-evidence-darwin_test. It reads a
+-- directory named by FAKE_LEDGER: status.json is printed as the reply, status.fail makes it exit 1 with a message,
+-- and status.sleep delays it by that many seconds. Every call is appended to calls.log.
+local ledger=assert(os.getenv('FAKE_LEDGER'),'FAKE_LEDGER is required')
+local function read(name)
+	local handle=io.open(ledger..'/'..name,'r'); if not handle then return nil end
+	local data=handle:read('*a'); handle:close(); return data
+end
+local log=assert(io.open(ledger..'/calls.log','a')); log:write(table.concat(arg,' '),'\n'); log:close()
+if not (arg[1]=='darwin' and arg[2]=='status' and arg[3]=='--json' and #arg==3) then
+	io.stderr:write('fake: unsupported arguments\n'); os.exit(2)
+end
+local delay=tonumber((read('status.sleep') or ''):match('[%d.]+') or '')
+if delay then os.execute('sleep '..delay) end
+if read('status.fail') then io.stderr:write('fake: the CI host is unreachable\n'); os.exit(1) end
+io.write(read('status.json') or '')

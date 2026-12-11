@@ -38,19 +38,53 @@ matches inside one path component and does not cross a slash: plans/*.md
 matches plans/cli.md and not plans/sub/cli.md. Blank lines and # comments are
 allowed. git config --add pushEvidence.testInput PATTERN adds patterns for this
 clone. A change to a named path keeps the full rule, and so does a documentation
-file whose path names tests, fixtures, data or examples.]])
+file whose path names tests, fixtures, data or examples.
+A declared checks.*-darwin.* attribute is required while the fleet's Mac builder is included. When Mechatron
+Prime CI reports it excluded, missing Darwin checks may be skipped, and only those: every other check is
+verified first, and the output lists each skipped check. The limit is 10 code commits since the last commit
+whose Darwin checks passed (recorded in this clone under refs/push-evidence/darwin-verified/); past it,
+PUSH_EVIDENCE_DARWIN_OVERRIDE="TIP: reason" naming the tip skips them once, and the override is logged.
+An unreachable or malformed status means included. git config pushEvidence.darwinClient names the client
+command (default mechatron-ci).]])
 	os.exit(0)
 end
 local prepare=arg[1]=='--prepare'
+-- Darwin checks under the fleet's Mac builder switch live in src/push_evidence_darwin.lua, loaded only when needed.
+local function darwin_module()
+	local here=(arg[0]:match('^(.*)/[^/]*$') or '.')
+	package.path=here..'/src/?.lua;'..package.path
+	local ok,module=pcall(require,'push_evidence_darwin')
+	if not ok then fail('cannot load the Darwin check support ('..tostring(module):match('[^\n]*')..'); Darwin evidence stays required') end
+	return module
+end
+local function git_value(key,default)
+	local value,vrc=git('config --get '..key); value=trim(value)
+	if vrc~=0 and vrc~=1 then fail('cannot read '..key) end
+	return (vrc==0 and value~='') and value or default
+end
+local function bounded_timer()
+	local timer,trc=capture('command -v timeout || command -v gtimeout')
+	if trc~=0 then fail('GNU timeout is required for bounded verification') end
+	return trim(timer)
+end
+local function check_limit()
+	local limit=git_value('pushEvidence.timeoutSeconds','10')
+	if not limit:match('^[1-9]%d*$') or tonumber(limit)>120 then fail('pushEvidence.timeoutSeconds must be 1..120') end
+	return limit
+end
 local remote_url=arg[1]=='--remote-url' and #arg==2 and arg[2] or nil
 if #arg>0 and not remote_url and not ((prepare or arg[1]=='--check' or arg[1]=='--evidence-commit') and #arg==2) then fail('invalid arguments; use --help') end
-local revisions={}
+local revisions,updates={},{}
 if #arg>0 and not remote_url then revisions[1]=arg[2]
 else
 	for line in io.lines() do
 		local localref,sha,remoteref,remote=line:match('^(%S+) (%x+) (%S+) (%x+)$')
 		if not localref or (#sha~=40 and #sha~=64) or #remote~=#sha then fail('malformed Git pre-push input') end
-		if not sha:match('^0+$') and sha~=remote then revisions[#revisions+1]=sha end
+		if not sha:match('^0+$') and sha~=remote then
+			revisions[#revisions+1]=sha
+			updates[sha]=updates[sha] or {}
+			table.insert(updates[sha],{ref=remoteref,old=remote,new=sha})
+		end
 	end
 end
 if #revisions==0 then os.exit(0) end
@@ -348,6 +382,8 @@ local function keeps_upstream_flake(sha)
 	return nil
 end
 local installables,seen,exempt,kept,kept_remote={},{},0,0,nil
+-- Outside --prepare, declared Darwin checks are settled last, after every other check (src/push_evidence_darwin.lua).
+local darwin_entries,darwin_updates={},{}
 for _,revision in ipairs(revisions) do
 	local sha,src=git('rev-parse --verify --end-of-options '..quote(revision..'^{commit}'))
 	if src~=0 then fail('revision does not resolve to a commit: '..revision) end
@@ -368,6 +404,7 @@ for _,revision in ipairs(revisions) do
 		seen[sha]=true; kept=kept+1; kept_remote=kept_remote or kept_by
 	elseif not seen[sha] then
 		seen[sha]=true
+		local tip=sha
 		local base=evidence_commit(sha)
 		if base~=sha then
 			io.stderr:write('Push evidence: '..sha:sub(1,12)..' changes only documentation since '..base:sub(1,12)..
@@ -382,6 +419,7 @@ for _,revision in ipairs(revisions) do
 			if not declaration then declaration=blob(sha,'.mechatron-prime/targets'); manifest=true end
 		end
 		local count,attributes=0,{}
+		local darwin_entry={tip=tip,evidence=sha,attributes={},installables={}}
 		for line in (declaration or ''):gmatch('[^\r\n]+') do
 			local attribute=line:gsub('#.*$',''):match('^%s*(.-)%s*$')
 			if attribute~='' and (not manifest or (host_prefix and attribute:sub(1,#host_prefix)==host_prefix)) then
@@ -390,9 +428,17 @@ for _,revision in ipairs(revisions) do
 				end
 				if not attributes[attribute] then
 					attributes[attribute]=true; count=count+1
-					installables[#installables+1]=url..'?allRefs=1&rev='..sha..flake_query..'#'..attribute
+					local installable=url..'?allRefs=1&rev='..sha..flake_query..'#'..attribute
+					if not prepare and attribute:match('^checks%.[%w_-]+%-darwin%.') then
+						table.insert(darwin_entry.attributes,attribute); table.insert(darwin_entry.installables,installable)
+					else installables[#installables+1]=installable end
 				end
 			end
+		end
+		if #darwin_entry.attributes>0 then
+			darwin_entries[#darwin_entries+1]=darwin_entry
+			darwin_updates[tip]=darwin_updates[tip] or {}
+			for _,update in ipairs(updates[revision] or {}) do table.insert(darwin_updates[tip],update) end
 		end
 		if count==0 then
 			local hint=fork and ('; a fork that keeps the upstream flake.nix is exempt once a remote fetches '..fork) or ''
@@ -403,7 +449,7 @@ end
 if kept>0 then
 	io.stderr:write('Push evidence: exempt as a fork of '..fork..' keeping the flake.nix of remote '..kept_remote..
 		', with no declared checks; no checks verified for '..kept..' commit tip(s).\n')
-	if exempt==0 and #installables==0 then os.exit(0) end
+	if exempt==0 and #installables==0 and #darwin_entries==0 then os.exit(0) end
 end
 if exempt>0 then
 	io.stderr:write('Push evidence: exempt as '..exemption..'; no checks verified for '..exempt..' commit tip(s).\n')
@@ -415,25 +461,20 @@ if exempt>0 then
 			'Push evidence: flake.nix with checks. Never add code here to get around a failing check.\n'..
 			'Push evidence: ---------------------------------------------------------------------\n')
 	end
-	if #installables==0 then os.exit(0) end
+	if #installables==0 and #darwin_entries==0 then os.exit(0) end
 end
-local args={}
-for _,i in ipairs(installables) do args[#args+1]=quote(i) end
-local operation=prepare and 'build --no-link --print-out-paths' or 'path-info --offline'
-local command='nix '..operation..' --no-update-lock-file --no-write-lock-file --option allow-import-from-derivation false '..table.concat(args,' ')
-local limit
-if not prepare then
-	local lrc
-	limit,lrc=git('config --get pushEvidence.timeoutSeconds'); limit=trim(limit)
-	if lrc==1 then limit='10' elseif lrc~=0 or not limit:match('^[1-9]%d*$') or tonumber(limit)>120 then fail('pushEvidence.timeoutSeconds must be 1..120') end
-	local timer,trc=capture('command -v timeout || command -v gtimeout')
-	if trc~=0 then fail('GNU timeout is required for bounded verification') end
-	command=quote(trim(timer))..' --kill-after=2s '..limit..'s '..command
-else
-	io.stderr:write('Preparing required test evidence explicitly; this may build and run tests.\n')
+local limit,timer
+if not prepare then limit,timer=check_limit(),bounded_timer()
+else io.stderr:write('Preparing required test evidence explicitly; this may build and run tests.\n') end
+local function query(list)
+	local args={}
+	for _,i in ipairs(list) do args[#args+1]=quote(i) end
+	local operation=prepare and 'build --no-link --print-out-paths' or 'path-info --offline'
+	local command='nix '..operation..' --no-update-lock-file --no-write-lock-file --option allow-import-from-derivation false '..table.concat(args,' ')
+	if not prepare then command=quote(timer)..' --kill-after=2s '..limit..'s '..command end
+	return capture(command)
 end
-local output,result=capture(command)
-if result~=0 then
+local function refuse(output,result)
 	io.stderr:write(output or '')
 	if not prepare then
 		-- timeout exits 124 when its limit passes (137 if the --kill-after KILL was needed). Nothing was judged then:
@@ -447,6 +488,25 @@ if result~=0 then
 	end
 	fail('test preparation failed; no successful evidence was granted')
 end
--- Do not accept an empty successful adapter response as positive evidence.
-if not output:match('/nix/store/[a-z0-9]+%-[^\r\n]+') then fail('Nix returned no successful check output') end
-io.stderr:write('Push evidence: verified '..#installables..' required check target(s) for the selected commit tip(s).\n')
+if #installables>0 then
+	local output,result=query(installables)
+	if result~=0 then refuse(output,result) end
+	-- Do not accept an empty successful adapter response as positive evidence.
+	if not output:match('/nix/store/[a-z0-9]+%-[^\r\n]+') then fail('Nix returned no successful check output') end
+	io.stderr:write('Push evidence: verified '..#installables..' required check target(s) for the selected commit tip(s).\n')
+end
+if #darwin_entries>0 then
+	-- Overrides are logged privately, beside the gate's other state.
+	local state=os.getenv('XDG_STATE_HOME'); if not state or state=='' then state=(os.getenv('HOME') or '')..'/.local/state' end
+	local logdir=state..'/push-evidence'
+	os.execute('mkdir -p '..quote(logdir))
+	darwin_module().settle({entries=darwin_entries,updates=darwin_updates,query=query,refuse=refuse,git=git,
+		code_change=function(commit)
+			local parent,prc=git('rev-parse --verify --quiet '..quote(commit..'^1'))
+			return prc~=0 or not documentation_only(trim(parent),commit)
+		end,
+		write=function(text) io.stderr:write(text) end,fail=fail,
+		client=git_value('pushEvidence.darwinClient','mechatron-ci'),timer=timer,limit=limit,
+		override=os.getenv('PUSH_EVIDENCE_DARWIN_OVERRIDE'),override_log=logdir..'/darwin-overrides.log',
+		repository=remote_url and remote_identity(remote_url) or root})
+end
