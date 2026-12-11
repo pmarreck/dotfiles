@@ -84,6 +84,15 @@ esac
 EOF
 chmod +x "$repo/bin/dotfiles-host-evidence"
 
+# --evidence-commit names the commit whose evidence covers a tip: the tip itself unless TEST_CODE_COMMIT says
+# the tip changes only documentation since that commit.
+printf '#!%s\n' "$BASH" >"$repo/bin/git-push-evidence"
+cat >>"$repo/bin/git-push-evidence" <<'EOF'
+[[ $1 == --evidence-commit && $# == 2 ]] || exit 2
+printf '%s\n' "${TEST_CODE_COMMIT:-$2}"
+EOF
+chmod +x "$repo/bin/git-push-evidence"
+
 printf '#!%s\n' "$BASH" >"$adapters/nix"
 cat >>"$adapters/nix" <<'EOF'
 printf '%s\n' "$@" >"$TEST_NIX_LOG"
@@ -182,6 +191,25 @@ check test "${output#*Nix setup/build:}" != "$output"
 check test "${output#*Hermetic execution evidence:}" != "$output"
 check test "${output#*Supplemental host execution:}" != "$output"
 check test "${output#*All 5 test files passed.}" != "$output"
+
+# Every run so far tested a tip that is its own evidence commit, so only that commit was recorded.
+check test "$(rg -c '^--record ' "$TEST_EVIDENCE_LOG")" = 1
+# At a tip that changes only documentation since a code commit, the run records that commit as well.
+code_commit=$(git -C "$repo" rev-parse HEAD)
+printf 'Guide\n' >"$repo/guide.md"
+git -C "$repo" add guide.md
+git -C "$repo" commit -qm docs-only
+docs_commit=$(git -C "$repo" rev-parse HEAD)
+TEST_CODE_COMMIT=$code_commit run_default
+check test "$rc" = 0
+check rg -F -x -q -- "--invalidate $repo $code_commit" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--record $repo $docs_commit fixture-key" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--record $repo $code_commit fixture-key" "$TEST_EVIDENCE_LOG"
+# A failing run records neither, and the code commit's earlier evidence is invalidated with the tip's.
+TEST_CODE_COMMIT=$code_commit HOST_RUNNER_STATUS=7 run_default
+check test "$rc" != 0
+check rg -F -x -q -- "--invalidate $repo $code_commit" "$TEST_EVIDENCE_LOG"
+check no_recorded_evidence
 
 HOST_RUNNER_STATUS=7 run_default
 check test "$rc" != 0

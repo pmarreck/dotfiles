@@ -277,6 +277,7 @@ host_system() {
 run_complete() {
 	local total_start build_start build_end host_start host_end total_end
 	local checkout_status='' commit='' evidence_key='' system nix_output nix_status
+	local code_commit='' code_commit_key=''
 	local nix_result='' output_path='' extra_output=false current_manifest_hash minimum combined
 
 	total_start=$(now_ns) || return 1
@@ -286,6 +287,13 @@ run_complete() {
 			commit=$(git -C "$repo_root" rev-parse HEAD) || return 1
 			evidence_key=$("$evidence_command" --key "$repo_root" "$commit") || return 1
 			"$evidence_command" --invalidate "$repo_root" "$commit" || return 1
+			# A tip that changes only documentation since its last code commit reuses that commit's evidence when
+			# pushed (git-push-evidence --evidence-commit). This run tests the same code, so it records that commit too.
+			code_commit=$("$repo_root/bin/git-push-evidence" --evidence-commit "$commit" </dev/null) || return 1
+			if [[ "$code_commit" != "$commit" ]]; then
+				code_commit_key=$("$evidence_command" --key "$repo_root" "$code_commit") || return 1
+				"$evidence_command" --invalidate "$repo_root" "$code_commit" || return 1
+			fi
 		else
 			printf 'test: dirty checkout; tests will run but cannot record committed host evidence.\n' >&2
 		fi
@@ -340,6 +348,9 @@ run_complete() {
 
 	if [[ -n "$evidence_key" ]]; then
 		"$evidence_command" --record "$repo_root" "$commit" "$evidence_key" || return 1
+	fi
+	if [[ -n "$code_commit_key" ]]; then
+		"$evidence_command" --record "$repo_root" "$code_commit" "$code_commit_key" || return 1
 	fi
 	total_end=$(now_ns) || return 1
 	printf 'Nix setup/build: %s\n' "$(format_ns "$((build_end - build_start))")"
