@@ -68,8 +68,11 @@ local function bounded_timer()
 	if trc~=0 then fail('GNU timeout is required for bounded verification') end
 	return trim(timer)
 end
+-- The first query for a new commit evaluates its flake from scratch: this repository's took 12.1 s at load 7
+-- (2026-12-08) and 17.4 s at load 60 to 86 (2026-12-10), against 0.4 s once cached. A 10 s default failed nearly
+-- every first push of a new commit, so the default is 60 s; a hung query still ends within the bound.
 local function check_limit()
-	local limit=git_value('pushEvidence.timeoutSeconds','10')
+	local limit=git_value('pushEvidence.timeoutSeconds','60')
 	if not limit:match('^[1-9]%d*$') or tonumber(limit)>120 then fail('pushEvidence.timeoutSeconds must be 1..120') end
 	return limit
 end

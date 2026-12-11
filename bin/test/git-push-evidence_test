@@ -408,6 +408,13 @@ EVIDENCE_DIR=nix EVIDENCE_SLEEP=5 sub_gate --check HEAD; check test "$rc" != 0
 check test "${output#*Nix did not answer within 1s}" != "$output"
 check test "${output#*missing, stale}" = "$output"
 git -C "$sub" config --unset pushEvidence.timeoutSeconds
+# Without a setting, the query gets 60 seconds: a cold evaluation of a new commit can take 17 s on a busy host.
+real_timeout=$(command -v timeout)
+mkdir -p "$work/timeout-bin"
+printf '#!%s\nprintf "%%s\\n" "$@" > "%s"\nexec "%s" "$@"\n' "$BASH" "$work/timeout-args" "$real_timeout" > "$work/timeout-bin/timeout"
+chmod +x "$work/timeout-bin/timeout"
+PATH="$work/timeout-bin:$PATH" EVIDENCE_DIR=nix sub_gate --check HEAD; check test "$rc" = 0
+check test "$(sed -n 2p "$work/timeout-args")" = 60s
 git -C "$sub" config pushEvidence.flakeDir other
 sub_gate --check HEAD; check test "$rc" != 0
 check test "${output#*has no other/flake.nix}" != "$output"

@@ -221,8 +221,9 @@ git push
 ```
 
 The query runs offline, refuses lock updates and import-from-derivation builds,
-and has a 10-second timeout. `git config pushEvidence.timeoutSeconds N` can set
-1..120 seconds. Preparation is explicit and permits ordinary pinned dependency
+and has a 60-second timeout: the first query for a new commit evaluates its
+flake from scratch, which took 17 seconds on a busy machine.
+`git config pushEvidence.timeoutSeconds N` can set 1..120 seconds. Preparation is explicit and permits ordinary pinned dependency
 downloads. No human-readable log or arbitrary project-written green marker
 replaces Nix's realized check output. A collected output, missing input cache or
 cold evaluation timeout refuses the push; the diagnostic gives the preparation
