@@ -231,12 +231,50 @@ local function backlog_allowed(base, name, upstream, old, new)
 		name:sub(#"refs/heads/"+1),current,upstream:sub(#"refs/remotes/"+1),projected,max_unpushed))
 	return false
 end
+-- Nix fetches flake inputs by running git inside a bare mirror. The mirror lives
+-- at $XDG_CACHE_HOME/nix/gitv3/<nix32 SHA-256>, or ~/.cache/nix/... when
+-- XDG_CACHE_HOME is unset. A shallow fetch appends "-shallow". Older Nix used
+-- gitv2. One transaction writes every remote head. That mirror is not a shared
+-- working repository, so the branch budget does not apply. A bare repository
+-- anywhere else still does.
+local function realpath_of(path)
+	if not path or path=="" then return nil end
+	local resolved=ffi.C.realpath(path,nil)
+	if resolved==nil then return nil end
+	local text=ffi.string(resolved); ffi.C.free(resolved)
+	return text
+end
+local function nix_cache_roots()
+	local roots={}
+	local xdg=os.getenv("XDG_CACHE_HOME")
+	if xdg and xdg~="" then local resolved=realpath_of(xdg); if resolved then roots[resolved]=true end end
+	local home=os.getenv("HOME")
+	if home and home~="" then local resolved=realpath_of(home.."/.cache"); if resolved then roots[resolved]=true end end
+	return roots
+end
+local function nix_fetch_cache(common)
+	local root,name=common:match("^(.*)/nix/gitv[23]/([^/]+)$")
+	if not root then return false end
+	local hash=name:match("^(.*)%-shallow$") or name
+	if name~=hash and name~=hash.."-shallow" then return false end
+	if #hash~=52 or not hash:match("^[0123456789abcdfghijklmnpqrsvwxyz]+$") then return false end
+	return nix_cache_roots()[root]==true
+end
+local function bare_repository(base)
+	local data,status=capture(extend(base,"rev-parse","--is-bare-repository"))
+	return status==0 and data:gsub("%s+$","")=="true"
+end
 local function reference(state)
 	if state ~= "prepared" then return 0 end
 	local payload=io.read("*a")
 	-- HEAD, tags and remote tracking refs do not consume local branch slots.
 	if not payload:find(" refs/heads/",1,true) then return 0 end
 	local base={os.getenv("GIT_REPOSITORY_BUDGET_GIT") or "git"}
+	local common,status=capture(extend(base,"rev-parse","--path-format=absolute","--git-common-dir"))
+	if status==0 then
+		local resolved=realpath_of(common:gsub("\n$",""))
+		if resolved and bare_repository(base) and nix_fetch_cache(resolved) then return 0 end
+	end
 	local existing,before=heads(base); local after=before
 	for line in payload:gmatch("[^\n]+") do
 		local old,new,name=line:match("^(%S+) (%S+) (%S+)$"); assert(name,"malformed reference transaction")

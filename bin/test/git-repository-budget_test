@@ -159,5 +159,69 @@ drift_git update-ref refs/remotes/origin/main "$(drift_git rev-parse HEAD~9)" ||
 output=$("$gate" --run "$real_git" -C "$drift_repo" update-ref refs/heads/main HEAD^ 2>&1); rc=$?
 check test "$rc" -eq 0
 check test "$(ahead)" -eq 8
+
+# Nix 2.35 fetches a flake input with `git -C CACHE --git-dir . fetch` into a
+# bare mirror at $XDG_CACHE_HOME/nix/gitv3/<nix32> (or ~/.cache/nix/..., and
+# gitv2 before that). One prepared transaction writes every remote head.
+# That mirror is not a shared working repository. A bare repo anywhere else,
+# and a gitv3 name that is not a Nix base32 SHA-256, still count.
+nix32=0123456789abcdfghijklmnpqrsvwxyz0123456789abcdfghijk
+check test "${#nix32}" -eq 52
+src=$work/branch-source
+"$real_git" init -qb main "$src" || exit 1
+"$real_git" -C "$src" config user.email test@example.invalid
+"$real_git" -C "$src" config user.name 'Budget Test'
+"$real_git" -C "$src" -c core.hooksPath=/dev/null commit -qm seed --allow-empty || exit 1
+tip=$("$real_git" -C "$src" rev-parse HEAD)
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+	"$real_git" -C "$src" -c core.hooksPath=/dev/null update-ref "refs/heads/b$n" "$tip" || exit 1
+done
+heads_of() { "$real_git" -C "$1" for-each-ref --format='%(refname)' refs/heads | wc -l; }
+# Native Git is what Nix execs. The wrapper path is the other way the hook runs.
+fetch_heads() {
+	"$real_git" init --bare -q "$2" || return 1
+	if [[ $1 == native ]]; then
+		output=$("$real_git" -C "$2" --git-dir . -c core.hooksPath="$root/.global-githooks" fetch "$src" 'refs/heads/*:refs/heads/*' 2>&1)
+	else
+		output=$("$gate" --run "$real_git" -C "$2" --git-dir . fetch "$src" 'refs/heads/*:refs/heads/*' 2>&1)
+	fi
+	rc=$?
+}
+mkdir -p "$HOME/.cache/nix/gitv3" "$HOME/.cache/nix/gitv2"
+fetch_heads native "$HOME/.cache/nix/gitv3/$nix32"
+check test "$rc" -eq 0
+check test "$(heads_of "$HOME/.cache/nix/gitv3/$nix32")" -eq 13
+fetch_heads wrap "$HOME/.cache/nix/gitv3/${nix32%k}m"
+check test "$rc" -eq 0
+check test "$(heads_of "$HOME/.cache/nix/gitv3/${nix32%k}m")" -eq 13
+fetch_heads native "$HOME/.cache/nix/gitv3/${nix32}-shallow"
+check test "$rc" -eq 0
+check test "$(heads_of "$HOME/.cache/nix/gitv3/${nix32}-shallow")" -eq 13
+fetch_heads native "$HOME/.cache/nix/gitv2/$nix32"
+check test "$rc" -eq 0
+check test "$(heads_of "$HOME/.cache/nix/gitv2/$nix32")" -eq 13
+fetch_heads native "$work/ordinary-bare"
+check test "$rc" -ne 0
+check test "${output#*BLOCKED}" != "$output"
+check test "$(heads_of "$work/ordinary-bare")" -eq 0
+fetch_heads native "$HOME/.cache/nix/gitv3/e${nix32:1}"
+check test "$rc" -ne 0
+check test "$(heads_of "$HOME/.cache/nix/gitv3/e${nix32:1}")" -eq 0
+fetch_heads native "$HOME/.cache/nix/gitv3/not-a-nix-cache"
+check test "$rc" -ne 0
+fetch_heads native "$HOME/projects/nix/gitv3/$nix32"
+check test "$rc" -ne 0
+check test "$(heads_of "$HOME/projects/nix/gitv3/$nix32")" -eq 0
+# A cache root that is not ~/.cache still counts when XDG_CACHE_HOME names it.
+xdg_hash=${nix32%k}n
+mkdir -p "$work/xdg/nix/gitv3"
+XDG_CACHE_HOME=$work/xdg fetch_heads native "$work/xdg/nix/gitv3/$xdg_hash"
+check test "$rc" -eq 0
+check test "$(heads_of "$work/xdg/nix/gitv3/$xdg_hash")" -eq 13
+# The same shape outside the active cache roots stays limited.
+mkdir -p "$work/elsewhere/nix/gitv3"
+XDG_CACHE_HOME=$work/xdg fetch_heads native "$work/elsewhere/nix/gitv3/$xdg_hash"
+check test "$rc" -ne 0
+check test "$(heads_of "$work/elsewhere/nix/gitv3/$xdg_hash")" -eq 0
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

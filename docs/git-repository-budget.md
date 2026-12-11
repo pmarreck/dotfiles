@@ -54,6 +54,15 @@ A per-invocation hook adapter delegates all existing hooks, retaining their
 arguments, stdin and exit codes. It does not rewrite repository hook settings.
 This also covers repositories with custom `core.hooksPath`. The shared global
 reference hook separately checks native Git callers that use that hook chain.
+
+Nix stores a fetched Git repository as a bare mirror under
+`$XDG_CACHE_HOME/nix/gitv3/` (or `~/.cache/nix/gitv3/` when
+`XDG_CACHE_HOME` is unset). The directory name is the Nix base32 SHA-256 of
+the fetch key, plus `-shallow` for a shallow fetch. Older Nix used `gitv2`.
+`git fetch` writes every remote head in one reference transaction, which is
+how Nix updates that mirror. Those paths are not shared working repositories,
+and the branch budget ignores them. A bare repository anywhere else, including
+a `gitv3` directory whose name is not that hash, still counts.
 Normal Git aliases are resolved for worktree checks; shell aliases remain Git's
 responsibility and their Git calls must resolve through the PATH wrapper.
 
