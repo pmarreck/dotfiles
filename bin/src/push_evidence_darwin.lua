@@ -144,7 +144,8 @@ local function list_checks(entries)
 end
 
 -- ctx: entries ({tip, evidence, attributes, installables}), updates (tip -> {ref, old, new}), query(installables)
--- -> output, status, refuse(output, status) for a failed query, git(args) -> output, status, code_change(commit),
+-- -> output, status, evaluate(installables) -> output, status (derivation paths only), refuse(output, status) for a
+-- failed query, git(args) -> output, status, code_change(commit),
 -- write(text), fail(text), client, timer, limit, override (the variable's value), override_log (path),
 -- repository (where the push goes, for the log).
 function M.settle(ctx)
@@ -169,6 +170,16 @@ function M.settle(ctx)
 			', so Darwin evidence is required. No tests were run. Prepare explicitly with git-push-evidence --prepare REV, then retry.')
 	end
 	local reason=status.reason and status.reason~='' and status.reason or 'no reason given'
+	-- Evaluating a Darwin check needs no Mac builder, so a check that does not evaluate is broken, not unbuilt.
+	for _,entry in ipairs(missing) do
+		local output,result=ctx.evaluate(entry.installables)
+		if result==124 or result==137 then ctx.refuse(output,result) end
+		if result~=0 or not output:match('/nix/store/[a-z0-9]+%-[^\r\n]+%.drv') then
+			ctx.write(output or '')
+			ctx.fail('the Darwin checks for '..describe(entry)..' do not evaluate. Evaluation needs no Mac builder, so they are '..
+				'not skipped while it is excluded; fix the flake.')
+		end
+	end
 	local tips={}
 	for _,entry in ipairs(missing) do tips[#tips+1]=entry.tip end
 	local override,problem=M.override(ctx.override,tips)

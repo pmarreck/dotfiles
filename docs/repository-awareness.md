@@ -195,7 +195,8 @@ owns. While the Mac builder is included, a declared `checks.*-darwin.*`
 attribute is required like any other. When `mechatron-ci darwin status --json`
 reports it excluded, a push or `--check` may skip missing Darwin checks, and
 only those. Every other check is verified first, and the output lists each
-skipped check. The limit is 10 code commits since the last commit whose
+skipped check. A skipped Darwin check must still evaluate, since evaluation
+needs no Mac builder. The limit is 10 code commits since the last commit whose
 Darwin checks passed; documentation-only commits do not count. The gate
 records each commit whose Darwin checks pass under
 `refs/push-evidence/darwin-verified/` in the clone that verified it, so a

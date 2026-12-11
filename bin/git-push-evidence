@@ -41,7 +41,8 @@ clone. A change to a named path keeps the full rule, and so does a documentation
 file whose path names tests, fixtures, data or examples.
 A declared checks.*-darwin.* attribute is required while the fleet's Mac builder is included. When Mechatron
 Prime CI reports it excluded, missing Darwin checks may be skipped, and only those: every other check is
-verified first, and the output lists each skipped check. The limit is 10 code commits since the last commit
+verified first, the output lists each skipped check, and each must still evaluate (that needs no Mac).
+The limit is 10 code commits since the last commit
 whose Darwin checks passed (recorded in this clone under refs/push-evidence/darwin-verified/); past it,
 PUSH_EVIDENCE_DARWIN_OVERRIDE="TIP: reason" naming the tip skips them once, and the override is logged.
 An unreachable or malformed status means included. git config pushEvidence.darwinClient names the client
@@ -466,10 +467,12 @@ end
 local limit,timer
 if not prepare then limit,timer=check_limit(),bounded_timer()
 else io.stderr:write('Preparing required test evidence explicitly; this may build and run tests.\n') end
-local function query(list)
+-- With derivation set, only evaluate: print each derivation path without asking for its outputs.
+local function query(list,derivation)
 	local args={}
 	for _,i in ipairs(list) do args[#args+1]=quote(i) end
-	local operation=prepare and 'build --no-link --print-out-paths' or 'path-info --offline'
+	local operation=(prepare and 'build --no-link --print-out-paths') or (derivation and 'path-info --offline --derivation') or
+		'path-info --offline'
 	local command='nix '..operation..' --no-update-lock-file --no-write-lock-file --option allow-import-from-derivation false '..table.concat(args,' ')
 	if not prepare then command=quote(timer)..' --kill-after=2s '..limit..'s '..command end
 	return capture(command)
@@ -501,6 +504,7 @@ if #darwin_entries>0 then
 	local logdir=state..'/push-evidence'
 	os.execute('mkdir -p '..quote(logdir))
 	darwin_module().settle({entries=darwin_entries,updates=darwin_updates,query=query,refuse=refuse,git=git,
+		evaluate=function(list) return query(list,true) end,
 		code_change=function(commit)
 			local parent,prc=git('rev-parse --verify --quiet '..quote(commit..'^1'))
 			return prc~=0 or not documentation_only(trim(parent),commit)

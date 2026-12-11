@@ -38,6 +38,14 @@ git -C "$repo" checkout -q -
 printf '#!%s\n' "$BASH" > "$work/bin/nix"
 cat >> "$work/bin/nix" <<'EOF'
 [[ $1 == path-info ]] || exit 89
+if [[ " $* " == *" --derivation "* ]]; then # evaluation only; DARWIN_BROKEN_REVS fail to evaluate
+	for a in "$@"; do
+		case "$a" in git+file:*) rev=${a#*rev=}; rev=${rev%%#*}
+			if [[ " ${DARWIN_BROKEN_REVS:-} " == *" $rev "* ]]; then printf 'error: attribute missing\n' >&2; exit 1; fi
+		esac
+	done
+	printf '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test.drv\n'; exit 0
+fi
 for a in "$@"; do
  case "$a" in git+file:*)
   rev=${a#*rev=}; rev=${rev%%#*}
@@ -127,6 +135,10 @@ fresh_status excluded 'Mac away'
 LINUX_REVS='' push "${c[3]}"; check test "$rc" != 0
 check contains "$output" 'missing, stale or unavailable cached check output'
 check test "$(calls)" = 0
+# A Darwin check that does not even evaluate is broken, not unbuilt, and is never skipped.
+DARWIN_BROKEN_REVS=${c[3]} push "${c[3]}"; check test "$rc" != 0
+check contains "$output" "the Darwin checks for $(short "${c[3]}") do not evaluate"
+check contains "$output" 'error: attribute missing'
 # --check reports the same outcome without a push.
 output=$(cd "$repo" && "$root/bin/git-push-evidence" --check "${c[3]}" 2>&1); rc=$?
 check test "$rc" = 0
