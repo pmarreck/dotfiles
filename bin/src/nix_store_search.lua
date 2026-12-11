@@ -18,6 +18,9 @@
 -- Parsing is shallow on purpose, like block-rm-hook: separators split commands
 -- regardless of quoting, so a search inside `ssh h '...'` or `bash -c "..."` is
 -- seen; a mention in quoted prose (a commit message) can be a false positive.
+-- Quoted words stay checked because the commands that evaluate a string are an
+-- open set: sh -c, ssh, eval, watch, flock -c, an interpreter's -e or -c (its
+-- glob or os.execute), awk's system() and sed's e flag among them (2026-12-10).
 -- A simple rg or grep stage's single-quoted pattern is recognized before splitting,
 -- and so is a nix command's quoted DRV^* output selector, which is not a glob.
 --
@@ -51,6 +54,36 @@ local GREP_PATTERN_FLAGS = set {
 	"--ignore-case", "--line-number", "--invert-match", "--only-matching",
 	"--quiet", "--silent", "--word-regexp", "--line-regexp", "--recursive", "--dereference-recursive",
 }
+-- rg flags that take no value, so a quoted pattern after them is still the pattern. rg's -r takes a value
+-- (--replace), unlike grep's, so the two lists differ.
+local RG_PATTERN_FLAGS = set {
+	"--invert-match", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--line-regexp",
+	"--fixed-strings", "--count", "--count-matches", "--files-with-matches", "--files-without-match",
+	"--only-matching", "--quiet", "--line-number", "--no-line-number", "--with-filename", "--no-filename",
+	"--multiline", "--multiline-dotall", "--pcre2", "--follow", "--null", "--hidden", "--no-ignore",
+	"--no-ignore-vcs", "--no-ignore-dot", "--unrestricted", "--no-heading", "--heading", "--vimgrep", "--json",
+	"--trim", "--text", "--byte-offset", "--column", "--no-messages", "--search-zip", "--crlf", "--null-data",
+	"--passthru", "--stats", "--no-config",
+}
+local RG_SHORT_FLAGS = "^%-[abciFHIlLnNopPqsSuUvwxz0]+$"
+local GREP_SHORT_FLAGS = "^%-[EFGPHhcilLnoqrRsvwx]+$"
+-- Options whose next word is their value: a pattern, glob, count or separator, never a directory to walk. A path
+-- elsewhere among the words still counts. The lists are per tool: rg's -r, -E and -T take values, while grep's
+-- mean recursive, extended regexp and initial tab. Other walkers give their options other meanings again.
+local RG_VALUE_OPTIONS = set {
+	"-e", "--regexp", "-f", "--file", "-g", "--glob", "--iglob", "-r", "--replace", "-t", "--type", "-T",
+	"--type-not", "--type-add", "-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C",
+	"--context", "-M", "--max-columns", "-j", "--threads", "-E", "--encoding", "--pre", "--pre-glob", "--sort",
+	"--sortr", "--color", "--colors", "-d", "--max-depth", "--max-filesize", "--path-separator", "--engine",
+	"--context-separator", "--field-match-separator", "--field-context-separator", "--ignore-file",
+}
+local GREP_VALUE_OPTIONS = set {
+	"-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "--after-context", "-B", "--before-context",
+	"-C", "--context", "--label", "--include", "--exclude", "--exclude-dir", "--exclude-from", "--binary-files",
+	"-d", "--directories", "-D", "--devices", "--color", "--colour", "--group-separator",
+}
+local VALUE_OPTIONS = { rg = RG_VALUE_OPTIONS, grep = GREP_VALUE_OPTIONS, egrep = GREP_VALUE_OPTIONS,
+	fgrep = GREP_VALUE_OPTIONS, ggrep = GREP_VALUE_OPTIONS, ugrep = GREP_VALUE_OPTIONS }
 -- A heredoc fed to one of these is a script, not data.
 local SHELLISH = set {
 	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
@@ -211,12 +244,12 @@ local function mask_output_selectors(text)
 end
 
 -- Only consume flags whose effect on argument positions is known.
-local function grep_pattern_start(line, args)
+local function grep_pattern_start(line, args, long_flags, short_flags)
 	while true do
 		local flag, next_arg = line:match("^(%-[^%s]+)%s+()", args)
 		if not flag then return args, false end
 		if flag == "-e" or flag == "--regexp" or flag == "--" then return next_arg, true end
-		if not GREP_PATTERN_FLAGS[flag] and not flag:match("^%-[EFGPHhcilLnoqrRsvwx]+$") then return nil end
+		if not long_flags[flag] and not flag:match(short_flags) then return nil end
 		args = next_arg
 	end
 end
@@ -259,9 +292,10 @@ local function pattern_range(line, stage)
 	if not args then return nil end
 	local explicit = false
 	if tool == "rg" then
-		args = line:match("^%-n%s+()", args) or line:match("^%-%-line%-number%s+()", args) or args
+		args, explicit = grep_pattern_start(line, args, RG_PATTERN_FLAGS, RG_SHORT_FLAGS)
+		if not args then return nil end
 	elseif GREPS[tool] then
-		args, explicit = grep_pattern_start(line, args)
+		args, explicit = grep_pattern_start(line, args, GREP_PATTERN_FLAGS, GREP_SHORT_FLAGS)
 		if not args then return nil end
 	else
 		return nil
@@ -386,7 +420,8 @@ local function check_words(words, state)
 		end
 		if walker then
 			for j = k + 1, #words do
-				if M.covers_store(words[j]) then return b .. " over " .. words[j] end
+				local value = VALUE_OPTIONS[b] and VALUE_OPTIONS[b][words[j - 1]]
+				if not value and M.covers_store(words[j]) then return b .. " over " .. words[j] end
 			end
 			if state.root_cwd then return b .. " run from a directory that contains the store" end
 		end

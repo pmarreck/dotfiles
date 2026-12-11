@@ -154,6 +154,32 @@ bash_case "later grep regexp option changes a positional operand" \
 	"grep -r '/nix/store' -e needle" BLOCKED "grep over /nix/store"
 bash_case "nested shell keeps its actual grep root" \
 	"bash -c \"grep -r 'needle' /nix/store\"" BLOCKED "grep over /nix/store"
+# rg takes the same care with flags before a quoted pattern, using its own flag list: its -r takes a value.
+bash_case "rg flag before a quoted pattern" \
+	"rg -v '/nix/store/[a-z]' notes.txt" ALLOWED
+bash_case "rg flags before a quoted pattern" \
+	"rg -i --hidden -v '/nix/store/[a-z]' notes.txt" ALLOWED
+bash_case "rg flag before a pattern still checks the path" \
+	"rg -v '/nix/store/[a-z]' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "rg replacement before a quoted operand keeps the glob check" \
+	"rg -r x '/nix/store/[a-z]' notes.txt" BLOCKED "glob over the store"
+# An option's value is a pattern, glob or separator, never a directory to walk; the paths still count.
+bash_case "rg -e value names the store" \
+	"rg -e /nix/store notes.txt" ALLOWED
+bash_case "rg --regexp value names the store" \
+	"rg --regexp /nix/store notes.txt" ALLOWED
+bash_case "rg path separator is not a root" \
+	"rg --path-separator / needle src" ALLOWED
+bash_case "recursive grep -e value names the store" \
+	"grep -r -e /nix/store src" ALLOWED
+bash_case "grep exclude-dir value is not a root" \
+	"grep -r --exclude-dir /nix needle src" ALLOWED
+bash_case "rg -e pattern then the store as its path" \
+	"rg -e hello /nix/store" BLOCKED "rg over /nix/store"
+bash_case "recursive grep -e pattern then the root" \
+	"grep -r -e needle /" BLOCKED "grep over /"
+bash_case "find keeps its own option meanings" \
+	"find -L /nix/store -name x" BLOCKED "find over /nix/store"
 
 # The same simple pattern remains data across separators and file redirects.
 for filter in 'grep -E' rg; do
