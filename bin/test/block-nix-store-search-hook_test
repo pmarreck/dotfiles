@@ -140,6 +140,19 @@ bash_case "grep ERE on piped text with trace syntax" \
 	"printf x | grep -E 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
 bash_case "grep ERE on piped text with a bracket expression" \
 	"printf x | grep -E '/nix/store/[a-z]+'" ALLOWED
+# -m takes a count. Clustered onto other short flags (-oEm1) or written as its
+# own word, that count is not the pattern. The quoted ERE stays data. An
+# unquoted store glob and a recursive store walk stay blocked.
+bash_case "grep count glued to short flags, quoted ERE, one log" \
+	"grep -oEm1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "grep count as its own word, quoted ERE, one log" \
+	"grep -oE -m 1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "grep long max-count, quoted ERE, one log" \
+	"grep --only-matching --max-count 1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "grep glued count does not hide an unquoted store glob" \
+	"grep -oEm1 /nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv mdtest-master-broken.log" BLOCKED "glob over the store"
+bash_case "grep glued count does not hide a recursive store walk" \
+	"grep -roEm1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' /nix/store" BLOCKED "grep over /nix/store"
 bash_case "egrep uses a quoted ERE as data" \
 	"printf x | egrep -in 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
 bash_case "grep explicit quoted regexp with a named log" \

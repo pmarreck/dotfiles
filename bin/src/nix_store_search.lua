@@ -22,7 +22,8 @@
 -- open set: sh -c, ssh, eval, watch, flock -c, an interpreter's -e or -c (its
 -- glob or os.execute), awk's system() and sed's e flag among them (2026-12-10).
 -- A simple rg or grep stage's single-quoted pattern is recognized before splitting,
--- and so is a nix command's quoted DRV^* output selector, which is not a glob.
+-- including a grep count glued to short flags (-oEm1) or written as -m or
+-- --max-count. A nix command's quoted DRV^* output selector is not a glob.
 --
 -- The owner's interactive and login shells run set -f, but bash -c, sh -c and
 -- scripts start with globbing on, so a word is still checked as a shell glob.
@@ -84,6 +85,12 @@ local GREP_VALUE_OPTIONS = set {
 }
 local VALUE_OPTIONS = { rg = RG_VALUE_OPTIONS, grep = GREP_VALUE_OPTIONS, egrep = GREP_VALUE_OPTIONS,
 	fgrep = GREP_VALUE_OPTIONS, ggrep = GREP_VALUE_OPTIONS, ugrep = GREP_VALUE_OPTIONS }
+-- Grep options whose argument is a count, not the pattern and not a path. rg is
+-- absent: its -r takes a replacement, and the next quoted word stays a path check.
+local GREP_COUNT_FLAGS = set {
+	"-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+}
+local GREP_COUNT_LETTERS = "ABCm"
 -- A heredoc fed to one of these is a script, not data.
 local SHELLISH = set {
 	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
@@ -243,14 +250,66 @@ local function mask_output_selectors(text)
 	return table.concat(out)
 end
 
+-- Skip one shell word. A single-quoted word can contain spaces. The word stays
+-- in the line, so a store glob used as that word is still checked later.
+local function skip_shell_word(line, i)
+	local s = line:match("^%s*()", i)
+	if s > #line then return nil end
+	local after
+	if line:sub(s, s) == "'" then
+		local close = line:find("'", s + 1, true)
+		if not close then return nil end
+		after = close + 1
+	else
+		after = line:match("^%S+()", s)
+		if not after then return nil end
+	end
+	return line:match("^%s*()", after)
+end
+
+-- A short cluster whose value-taking letter carries a count: -oEm1 (the rest of
+-- the token) or -m (the next word). Letters before that letter must be known
+-- no-value flags. A glob metacharacter in the attached count refuses the mask.
+local function count_cluster(flag, short_flags, value_letters)
+	if value_letters == "" or flag:sub(1, 1) ~= "-" or flag:sub(2, 2) == "-" then return nil end
+	local i = 2
+	while i <= #flag do
+		local c = flag:sub(i, i)
+		if value_letters:find(c, 1, true) then
+			local rest = flag:sub(1, i - 1)
+			if rest ~= "-" and not rest:match(short_flags) then return nil end
+			local attached = flag:sub(i + 1)
+			if attached:find("[%*%?%[]") then return nil end
+			if attached ~= "" then return "attached" end
+			return "needs-word"
+		end
+		i = i + 1
+	end
+	return nil
+end
+
 -- Only consume flags whose effect on argument positions is known.
-local function grep_pattern_start(line, args, long_flags, short_flags)
+local function grep_pattern_start(line, args, long_flags, short_flags, count_flags, value_letters)
 	while true do
 		local flag, next_arg = line:match("^(%-[^%s]+)%s+()", args)
 		if not flag then return args, false end
 		if flag == "-e" or flag == "--regexp" or flag == "--" then return next_arg, true end
-		if not long_flags[flag] and not flag:match(short_flags) then return nil end
-		args = next_arg
+		if long_flags[flag] or flag:match(short_flags) then
+			args = next_arg
+		elseif count_flags and count_flags[flag] then
+			args = skip_shell_word(line, next_arg)
+			if not args then return nil end
+		else
+			local kind = count_cluster(flag, short_flags, value_letters or "")
+			if kind == "attached" then
+				args = next_arg
+			elseif kind == "needs-word" then
+				args = skip_shell_word(line, next_arg)
+				if not args then return nil end
+			else
+				return nil
+			end
+		end
 	end
 end
 
@@ -292,10 +351,10 @@ local function pattern_range(line, stage)
 	if not args then return nil end
 	local explicit = false
 	if tool == "rg" then
-		args, explicit = grep_pattern_start(line, args, RG_PATTERN_FLAGS, RG_SHORT_FLAGS)
+		args, explicit = grep_pattern_start(line, args, RG_PATTERN_FLAGS, RG_SHORT_FLAGS, nil, "")
 		if not args then return nil end
 	elseif GREPS[tool] then
-		args, explicit = grep_pattern_start(line, args, GREP_PATTERN_FLAGS, GREP_SHORT_FLAGS)
+		args, explicit = grep_pattern_start(line, args, GREP_PATTERN_FLAGS, GREP_SHORT_FLAGS, GREP_COUNT_FLAGS, GREP_COUNT_LETTERS)
 		if not args then return nil end
 	else
 		return nil
