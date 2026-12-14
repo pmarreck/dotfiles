@@ -153,6 +153,29 @@ bash_case "grep glued count does not hide an unquoted store glob" \
 	"grep -oEm1 /nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv mdtest-master-broken.log" BLOCKED "glob over the store"
 bash_case "grep glued count does not hide a recursive store walk" \
 	"grep -roEm1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' /nix/store" BLOCKED "grep over /nix/store"
+# The same counts written with = after a long option, and rg's counts, which
+# match grep's: -m, -A, -B and -C. rg's -r takes a replacement, so a quoted word
+# after it is still never taken for the pattern.
+bash_case "grep long max-count with =, quoted ERE, one log" \
+	"grep -o --max-count=1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "grep long max-count with = does not hide a store glob path" \
+	"grep --max-count=1 'pat' /nix/store/*" BLOCKED "glob over the store"
+bash_case "rg count glued to short flags, quoted regex, one log" \
+	"rg -om1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "rg count as its own word, quoted regex, one log" \
+	"rg -o -m 1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "rg long max-count, quoted regex, one log" \
+	"rg --max-count 1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "rg long max-count with =, quoted regex, one log" \
+	"rg --max-count=1 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "rg glued context, quoted regex, one log" \
+	"rg -C3 '/nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv' mdtest-master-broken.log" ALLOWED
+bash_case "rg count does not hide an unquoted store glob" \
+	"rg -m1 /nix/store/[a-z0-9]+-executor2000-upstream-ctest.drv mdtest-master-broken.log" BLOCKED "glob over the store"
+bash_case "rg count does not hide a store walk" \
+	"rg -m1 'executor2000' /nix/store" BLOCKED "rg over /nix/store"
+bash_case "rg replacement is not a count" \
+	"rg -r 'X' '/nix/store/*' mdtest-master-broken.log" BLOCKED "glob over the store"
 bash_case "egrep uses a quoted ERE as data" \
 	"printf x | egrep -in 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
 bash_case "grep explicit quoted regexp with a named log" \
