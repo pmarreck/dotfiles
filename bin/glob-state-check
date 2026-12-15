@@ -280,9 +280,12 @@ local function runs_in_caller(path, source, executable)
 	return not executable or source:find("(return 0 2>/dev/null)", 1, true) ~= nil
 end
 
--- The parsed syntax tree, or nil and shfmt's error.
+-- The parsed syntax tree, or nil and shfmt's error. One shfmt runs per script,
+-- and Go sizes its runtime to every CPU: on a 128-CPU host its parallel garbage
+-- collector cost more than the parse itself. One thread cut a sweep of this
+-- repository's 688 scripts from 50 to 31 s of CPU time (2026-12-15).
 local function parse(path, lang)
-	local pipe = assert(io.popen("shfmt -ln " .. lang .. " --to-json < " .. shell_quote(path) .. " 2>&1"))
+	local pipe = assert(io.popen("GOMAXPROCS=1 shfmt -ln " .. lang .. " --to-json < " .. shell_quote(path) .. " 2>&1"))
 	local json = pipe:read("*a")
 	pipe:close()
 	local ok, tree = pcall(cjson.decode, json)
