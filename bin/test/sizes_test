@@ -65,6 +65,12 @@ tiny="$tmpdir/tiny.txt"
 printf x >"$tiny"
 space_file="$tmpdir/file with spaces.txt"
 printf 'spaced content' >"$space_file"
+# Disk usage must be final before two tools read it. ZFS (the Nix build directory
+# on the owner's hosts) counts a new file's blocks only when it commits the
+# write, seconds later under load, so sizes and du saw 3.5K and 12K for the same
+# directory. syncfs waits for that commit. Apparent sizes need no wait.
+settle() { sync -f -- "$@"; }
+settle "$tmpdir" "$root/bin"
 
 echo "Testing: human-readable output matches du -sh for files and directories..."
 output=$("$sizes" "$file" "$dir")
@@ -118,6 +124,7 @@ expect "no paths exits 1" "$rc" 1
 "$sizes" --width 5 --graph "$file" >/dev/null 2>&1; rc=$?
 expect "too narrow a width refused" "$rc" 1
 printf 'dash' >"$tmpdir/-dash"
+settle "$tmpdir"
 expect "-- ends options" "$(cd "$tmpdir" && "$sizes" -- -dash)" "$(cd "$tmpdir" && du_human_line -dash ./-dash)"
 expect "options after paths" "$("$sizes" "$file" --bytes)" "$("$sizes" --bytes "$file")"
 expect_true "help lists the chart options" grep -q -- '--log-graph' <("$sizes" --help)
