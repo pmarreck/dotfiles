@@ -615,11 +615,28 @@ if [[ -x "$legacy_path" ]]; then
 		"$scratch/legacy.stderr" "$actual_stderr"
 fi
 
+# --test runs the suite beside the command as test/NAME_test with
+# RSTT_RUNNING_SUITE=1, discards its output and returns its status. A copy of
+# the command beside a stub suite checks that wiring. Running this whole suite
+# again here doubled its cost, and the copy also covers failure and absence.
 if [[ -z "${RSTT_RUNNING_SUITE:-}" ]]; then
-	run_command "$command_path" --test
+	self_test="$scratch/self-test"
+	mkdir -p "$self_test/test"
+	cp "$command_path" "$self_test/reformat_spaces_to_tabs"
+	printf '#!%s\nprintf "%%s\\n" "${RSTT_RUNNING_SUITE:-unset}" >%q\necho suite output\nexit "${STUB_SUITE_STATUS:-0}"\n' \
+		"$BASH" "$self_test/nested" >"$self_test/test/reformat_spaces_to_tabs_test"
+	chmod +x "$self_test/reformat_spaces_to_tabs" "$self_test/test/reformat_spaces_to_tabs_test"
+	run_command "$self_test/reformat_spaces_to_tabs" --test
 	expect_status '--test runs the associated suite successfully' 0 "$actual_status"
 	expect_empty '--test is silent on success' "$actual_stdout"
 	expect_empty '--test success has clean stderr' "$actual_stderr"
+	expect_value '--test marks the suite as a nested run' 1 "$(cat "$self_test/nested")"
+	STUB_SUITE_STATUS=3 run_command "$self_test/reformat_spaces_to_tabs" --test
+	expect_status '--test returns a failing suite'"'"'s status' 3 "$actual_status"
+	unlink "$self_test/test/reformat_spaces_to_tabs_test"
+	run_command "$self_test/reformat_spaces_to_tabs" --test
+	expect_status '--test without its suite fails' 1 "$actual_status"
+	expect_contains '--test names the missing suite' 'Test script not found' "$actual_stderr"
 fi
 
 if [[ "$fails" -eq 0 ]]; then
