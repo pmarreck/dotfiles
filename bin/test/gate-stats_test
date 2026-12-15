@@ -1,0 +1,35 @@
+#!/usr/bin/env luajit
+local root = arg[0]:match("^(.*)/bin/test/") or "."
+local events = dofile(root .. "/bin/src/gate_events.lua")
+local stats = assert(loadfile(root .. "/bin/gate-stats"))("module")
+local json = require("cjson.safe")
+local function example(id, project, rule, at)
+    return assert(events.make(rule or "wall-clock", "advisory", {
+        path="src/speed.rs", line=12, construct="Instant::now",
+        secret="LEAK", command="LEAK", reason="LEAK",
+    }, {project=project or "demo", harness="codex", now=at or 1000, id=id}))
+end
+local a, b = example("1234567890ab"), example("2234567890ab")
+local c = example("3234567890ab", "other")
+local d = example("4234567890ab", "demo", "sleep", 1)
+assert(a.id ~= b.id and a.fingerprint == b.fingerprint)
+assert(a.fingerprint ~= c.fingerprint and a.fingerprint ~= d.fingerprint)
+assert(a.path == "src/speed.rs" and a.language == "rust" and a.line == 12)
+assert(not json.encode(a):find("LEAK"))
+assert(not events.make("plan-open-items","advisory",{}))
+assert(not events.make("time-awareness","advisory",{}))
+assert(not events.make("sleep","pass",{}))
+local rows = {a,b,c,d, {feedback="false-positive", target=a.id}}
+local results = stats.select(rows, {since=100, project="demo", rule="wall-clock", repeated=true})
+assert(#results == 2 and results[1].feedback=="false-positive" and results[2].feedback==nil)
+assert(#stats.select(rows, {project="other",repeated=true}) == 0)
+assert(#stats.select(rows, {since=100}) == 3)
+assert(#stats.select(rows, {rule="sleep"}) == 1)
+local summary = stats.summary(results)
+assert(#summary==1 and summary[1].hits==2 and summary[1].unique==1 and summary[1].false_positives==1)
+rows[#rows+1] = {feedback="clear", target=a.id}
+assert(stats.select(rows,{})[1].feedback==nil)
+assert(stats.parse({"--since","7d","--repeated"},604810).since==10)
+assert(not pcall(stats.parse, {"--since","zero"}, 12))
+assert(not pcall(stats.parse, {"--feedback","1234567890ab","yes"}, 12))
+print("PASS gate-stats filtering, classification, privacy and feedback")

@@ -506,6 +506,10 @@ elif (( bare12 )); then
 fi
 
 (( ${#reasons[@]} )) || exit 0
+rule=unsafe-rm
+if (( forced_git_rm )); then rule=forced-git-rm
+elif [[ -n ${var_paths[0]:-} ]]; then rule=empty-rm-operand; fi
+printf '%s' "$INPUT" | GATE_STATS_CWD="${SESSION_CWD:-${GATE_STATS_CWD:-$PWD}}" luajit "${HOME:-}/dotfiles/bin/src/gate_events.lua" record-hook "$rule" blocked 2>/dev/null || :
 for reason in "${reasons[@]}"; do
   echo "BLOCKED: $reason" >&2
 done

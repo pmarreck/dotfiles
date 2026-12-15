@@ -49,8 +49,12 @@ cwd="$(
 	' 2>/dev/null
 )"
 
-normalized="$(jq -cn --arg cmd "$command_text" --arg ev "$event" --arg cwd "$cwd" \
-	'{hook_event_name:$ev, tool_input:{command:$cmd}} + (if $cwd == "" then {} else {cwd:$cwd} end)')"
+normalized="$(jq -c --arg cmd "$command_text" --arg ev "$event" --arg cwd "$cwd" \
+	'{hook_event_name:$ev, tool_input:{command:$cmd}}
+	  + (if $cwd == "" then {} else {cwd:$cwd} end)
+	  + ({session_id:(.session_id // .sessionId // .thread_id),
+	      tool_use_id:(.tool_use_id // .toolUseId // .call_id)}
+	     | with_entries(select(.value | type == "string")))' <<<"$input")"
 
 # A guard that is not installed on this host (llmsend is optional) is skipped:
 # running it would fail with 127 on every shell command.
@@ -60,6 +64,7 @@ run_guard() {
 	printf '%s\n' "$normalized" | "$script"
 }
 
+export GATE_STATS_HARNESS=codex GATE_STATS_CWD="${cwd:-$PWD}"
 run_guard "$HOME/.claude/hooks/block-rm/block-rm.sh" || exit $?
 run_guard "$HOME/dotfiles/bin/block-nix-store-search-hook" || exit $?
 run_guard "$HOME/.claude/hooks/block-attribution/block-attribution.sh" || exit $?

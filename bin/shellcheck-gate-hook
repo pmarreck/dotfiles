@@ -32,7 +32,8 @@ while [[ -L "$self" ]]; do
 done
 FILTER="${SHELLCHECK_GATE_FILTER:-$(cd "$(dirname "$self")" && pwd -P)/src/shellcheck-gate-filter.lua}"
 
-COMMAND=$(jq -r '.tool_input.command // empty' 2>/dev/null)
+IFS= read -r -d '' input || :
+COMMAND=$(jq -r '.tool_input.command // empty' <<<"$input" 2>/dev/null)
 [[ -z "$COMMAND" ]] && exit 0
 
 command -v shellcheck >/dev/null 2>&1 || {
@@ -51,5 +52,7 @@ command -v luajit >/dev/null 2>&1 || {
 FINDINGS=$(printf '%s\n' "$COMMAND" | shellcheck -s bash -f json1 - 2>/dev/null)
 [[ -z "$FINDINGS" ]] && exit 0
 
+GATE_STATS_CONTEXT=$(jq -c '{session_id,tool_use_id}' <<<"$input" 2>/dev/null)
+export GATE_STATS_CONTEXT
 printf '%s' "$FINDINGS" | CMD_TEXT="$COMMAND" luajit "$FILTER"
 exit $?

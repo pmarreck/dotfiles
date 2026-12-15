@@ -51,6 +51,10 @@ if mode=='staged-gate' then
 	local added,removed=counts(staged)
 	local changed=added+removed
 	if changed>=staged_limit then
+		pcall(function()
+			dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua").record(
+				"staged-lines","blocked",{value=changed,limit=staged_limit})
+		end)
 		io.stderr:write(string.format('BLOCKED: %d staged non-Markdown line changes (limit starts at %d). Stage one focused change and its tests, run the required checks for that increment, then commit. Your staged and unstaged changes are preserved.\n',changed,staged_limit))
 		os.exit(1)
 	end

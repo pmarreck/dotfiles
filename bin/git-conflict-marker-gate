@@ -2,6 +2,7 @@
 # Inspect complete staged text blobs, not the possibly different working tree.
 set -u
 if [[ ${ALLOW_GIT_CONFLICT_MARKERS:-} == 1 ]]; then
+	luajit "${HOME:-}/dotfiles/bin/src/gate_events.lua" record conflict-markers overridden </dev/null 2>/dev/null || :
 	printf 'WARNING: conflict-marker gate bypassed by ALLOW_GIT_CONFLICT_MARKERS=1.\n' >&2
 	exit 0
 fi
@@ -74,6 +75,7 @@ done < <(git diff --cached --name-only --diff-filter=ACMRT -z --; printf '\0%s\0
 [[ $listed == 0 ]] || { printf 'ERROR: could not list staged files; commit refused.\n' >&2; exit 2; }
 if (( ${#batch[@]} )); then check_blobs "${batch[@]}"; scan "${batch[@]}"; fi
 if (( found )); then
+	luajit "${HOME:-}/dotfiles/bin/src/gate_events.lua" record conflict-markers blocked </dev/null 2>/dev/null || :
 	printf '\nERROR: staged text contains complete Git merge-conflict blocks (file:line above).\nResolve them and stage the fix. For intentional fixtures only, explicitly use:\n  ALLOW_GIT_CONFLICT_MARKERS=1 git commit ...\n' >&2
 	exit 1
 fi

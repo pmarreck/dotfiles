@@ -1,0 +1,155 @@
+#!/usr/bin/env luajit
+local dir = debug.getinfo(1,"S").source:match("^@(.*)/[^/]+$") or "."
+local store = dofile(dir .. "/src/gate_events.lua")
+local json = require("cjson.safe")
+local M = {}
+local help = [=[
+Usage: gate-stats [--since 7d] [--rule NAME] [--project NAME] [--repeated]
+                  [--events] [--json]
+       gate-stats --feedback ID false-positive|useful|clear
+       gate-stats --locate ID [--near] [--json]
+       gate-stats --help | --about
+
+Show input-triggered findings by rule and outcome, most frequent first.
+Filters combine. --since accepts a positive number of hours, days or weeks
+(h, d, w). --repeated keeps locations or patterns seen twice or more in
+the selection. --events shows individual IDs for feedback. --json returns
+an array. The latest feedback for one event wins. No free text is stored.
+Default: all retained events on this machine. See docs/gate-stats.md.
+Locate resolves an event to a transcript and one-based line when possible.
+--near also permits an explicitly approximate tool match within 10 seconds.
+]=]
+function M.parse(args, now)
+    local o,i = {},1
+    while i<=#args do
+        local a,b = args[i],args[i+1]
+        if a=="--since" then
+            local n,u = (b or ""):match("^(%d+)([hdw])$")
+            assert(n and tonumber(n)>0 and #n<=7,"use --since 24h, 7d or 2w")
+            o.since = now - tonumber(n)*({h=3600,d=86400,w=604800})[u]
+            i=i+1
+        elseif a=="--rule" or a=="--project" then
+            assert(b and #b>0 and not b:match("^%-%-"),"missing filter value")
+            o[a:sub(3)] = b
+            i=i+1
+        elseif a=="--locate" then
+            assert(b and #b==12 and b:match("^%x+$"),"use --locate ID")
+            o.locate=b:lower()
+            i=i+1
+        elseif a=="--repeated" or a=="--events" or a=="--json" or a=="--near" then
+            o[a:sub(3)]=true
+        elseif a=="--feedback" then
+            local value=args[i+2]
+            assert(#args==3 and b and #b==12 and b:match("^%x+$") and
+                (value=="false-positive" or value=="useful" or value=="clear"),
+                "use --feedback ID false-positive|useful|clear")
+            o.target,o.feedback=b:lower(),value
+            i=i+2
+        else error("unknown option, see --help",0) end
+        i=i+1
+    end
+    assert(not o.near or o.locate,"--near requires --locate")
+    assert(not o.locate or not (o.since or o.rule or o.project or o.repeated or o.events),
+        "--locate accepts only an ID, --near and --json")
+    return o
+end
+function M.select(rows,o)
+    local feedback, counts, matches = {},{},{}
+    for _,e in ipairs(rows) do
+        if e.target then
+            feedback[e.target]=e.feedback
+        elseif (not o.project or e.project==o.project) and (not o.rule or e.rule==o.rule)
+            and (not o.since or e.epoch>=o.since) then
+            counts[e.fingerprint]=(counts[e.fingerprint] or 0)+1
+            matches[#matches+1]=e
+        end
+    end
+    local results={}
+    for _,e in ipairs(matches) do
+        if not o.repeated or counts[e.fingerprint]>1 then
+            local r={}
+            for k,v in pairs(e) do r[k]=v end
+            if feedback[e.id]~="clear" then r.feedback=feedback[e.id] end
+            results[#results+1]=r
+        end
+    end
+    return results
+end
+function M.summary(events)
+    local groups, rows = {},{}
+    for _,e in ipairs(events) do
+        local key=table.concat({e.rule,e.version,e.action,e.construct or ""},"/")
+        if not groups[key] then
+            local r={rule=e.rule,version=e.version,action=e.action,construct=e.construct,
+                hits=0, unique=0, false_positives=0, useful=0, seen={}, key=key}
+            groups[key]=r
+            rows[#rows+1]=r
+        end
+        local r=groups[key]
+        r.hits=r.hits+1
+        if not r.seen[e.fingerprint] then
+            r.seen[e.fingerprint]=true
+            r.unique=r.unique+1
+        end
+        if e.feedback=="false-positive" then r.false_positives=r.false_positives+1 end
+        if e.feedback=="useful" then r.useful=r.useful+1 end
+    end
+    table.sort(rows,function(a,b)
+        if a.hits~=b.hits then return a.hits>b.hits end
+        return a.key<b.key
+    end)
+    for _,r in ipairs(rows) do r.key=nil; r.seen=nil end
+    return rows
+end
+if ...=="module" and arg[1]~="module" then return M end
+
+local function main()
+    if arg[1]=="--help" or arg[1]=="-h" then io.write(help); return end
+    if arg[1]=="--about" then print("gate-stats • dotfiles • private local gate event log v1"); return end
+    local now=os.time()
+    local o=M.parse(arg,now)
+    local rows,bad=store.read()
+    if bad>0 then io.stderr:write("gate-stats skipped ",bad," malformed records\n") end
+    if o.locate then
+        for _,e in ipairs(rows) do
+            if e.id==o.locate then
+                local result=dofile(dir.."/src/gate_context.lua").locate(e,o.near)
+                result.event,result.harness=e.id,e.harness
+                if o.json then print(assert(json.encode(result))); return end
+                local offset=result.offset_seconds and (" (%+ds)"):format(result.offset_seconds) or ""
+                print(result.match..offset.."  "..(result.path or "No transcript reference")..
+                    (result.line and ":"..result.line or ""))
+                return
+            end
+        end
+        error("unknown or expired event ID",0)
+    end
+    if o.feedback then
+        for _,e in ipairs(rows) do
+            if e.id==o.target then
+                store.append({v=1,epoch=now,target=o.target,feedback=o.feedback})
+                print(o.target .. " " .. o.feedback)
+                return
+            end
+        end
+        error("unknown or expired event ID",0)
+    end
+    local events=M.select(rows,o)
+    local output=o.events and events or M.summary(events)
+    if o.json then print(#output==0 and "[]" or assert(json.encode(output))); return end
+    if #events==0 then print("No matching gate events."); return end
+    if o.events then
+        for _,e in ipairs(events) do
+            print(table.concat({e.at,e.id,e.project,e.harness,e.action,e.rule,
+                e.construct or "-", (e.path or "-")..(e.line and ":"..e.line or ""),e.feedback or "-"},"\t"))
+        end
+        return
+    end
+    print(" HITS  UNIQUE  FALSE+  USEFUL  OUTCOME     RULE / CONSTRUCT")
+    for _,r in ipairs(output) do
+        print(("%5d %7d %7d %7d  %-10s  %s v%d%s"):format(r.hits,r.unique,r.false_positives,r.useful,
+            r.action,r.rule,r.version,r.construct and " / "..r.construct or ""))
+    end
+end
+local ok,err=pcall(main)
+if not ok then io.stderr:write("gate-stats: ",tostring(err):gsub("^.-:%d+: ",""),"\n"); os.exit(2) end

@@ -1,0 +1,86 @@
+#!/usr/bin/env luajit
+local root = (arg[0]:match("^(.*)/bin/test/") or ".")
+local check = assert(loadfile(root .. "/bin/git-timing-advisory.lua"))("module")
+local cases = {
+    {"bench.zig", "const start = try std.time.Timer.start();", "clock"},
+    {"bench.zig", "const t = std.Io.Timestamp.now(io, .awake);", "clock"},
+    {"test.zig", "std.Thread.sleep(ns);", "sleep"},
+    {"it.rs", "tokio::time::sleep(delay).await;", "sleep"},
+    {"lib.rs", "let start = Instant::now();", "clock"},
+    {"view.elm", "Process.sleep 5 |> Task.perform Done", "sleep"},
+    {"A.elm", "Task.perform GotTime Time.now", "clock"},
+    {"a.mjs", "const t = performance.now();", "clock"},
+    {"b.js", "await new Promise(resolve => setTimeout(resolve, 10));", "sleep"},
+    {"c.js", "await new Promise(r => setTimeout(r, 100));", "sleep"},
+    {"run", "if something; then sleep 2; fi", "sleep"},
+    {"run.bash", [=[end=$(date +%s%N)]=], "clock"},
+    {"suite.sh", [=[start="$EPOCHREALTIME"]=], "clock"},
+    {"suite.sh", "/bin/sleep 2", "sleep"},
+    {"suite.sh", "echo done # sleep 10"},
+    {"A.roc", "Time.sleep_millis! 100", "sleep"},
+    {"main.roc", "start = Utc.now! {}", "clock"},
+    {"a.wat", '(import "env" "performance_now" (func $ticks (result f64)))', "clock"},
+    {"b.wast", "(call $sleep (i32.const 1))", "sleep"},
+    {"clock.rs", "let deadline = Instant::now() + limit;"},
+    {"lib.rs", "tokio::time::timeout(limit, work()).await?;"},
+    {"app.js", "setTimeout(abort, limit);"},
+    {"app.js", "const t = performance.now(); // timeout budget"},
+    {"app.js", "if (Date.now() >= deadline) abort();"},
+    {"test", "timeout 60 ./run"},
+    {"clock.zig", "clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);"},
+    {"cpu.js", "const t = process.cpuUsage();"},
+    {"doc.md", "sleep 10"},
+    {"a.rs", "// sleep(t)"},
+    {"a.roc", "# Time.sleep_millis! 100"},
+    {"b.js", 'const example = "Date.now()";'},
+    {"build", "echo sleep 8"},
+    {"a.wat", ";; (call $sleep)"},
+}
+for _, c in ipairs(cases) do
+    local got = check.classify(c[1], c[2])
+    assert(got == c[3], c[2] .. " got " .. tostring(got))
+end
+
+local diff = [=[diff --git a/a file.rs b/a file.rs
+--- a/a file.rs
++++ b/a file.rs
+@@ -3,2 +3,3 @@
+-std::thread::sleep(old);
++let ok = 1;
++sleep(d);
+ same
+@@ -17 +18 @@
++let t = Instant::now();
+diff --git a/README.md b/README.md
++++ b/README.md
+@@ -0,0 +1 @@
++sleep 10
+]=]
+local recorded = {}
+local result = check.scan(diff:gmatch("[^\n]+"), nil, function(rule, data)
+    recorded[#recorded+1]={rule=rule,data=data}
+end)
+assert(#recorded==2 and recorded[1].rule=="sleep" and recorded[1].data.line==4)
+assert(recorded[2].rule=="wall-clock" and recorded[2].data.construct=="Instant::now")
+assert(recorded[2].data.path=="a file.rs" and not recorded[2].data.source)
+assert(result==check.scan(diff:gmatch("[^\n]+"), nil, function() error("storage down") end))
+assert(result:find("a file.rs:4", 1, true) and result:find("a file.rs:18", 1, true))
+assert(not result:find("README") and not result:find("sleep%(d%)"))
+assert(result:find("advisory") and result:find("CPU time") and result:find("timeout"))
+assert(check.scan(("+sleep 10"):gmatch(".+")) == "")
+local function module(name)
+    local body = "\1\3env" .. string.char(#name) .. name .. "\0\0"
+    return "\0asm\1\0\0\0\2" .. string.char(#body) .. body
+end
+local binary = [=[diff --git a/m.wasm b/m.wasm
+index abc..def 100644
+Binary files a/m.wasm and b/m.wasm differ
+]=]
+local function scan(old, new)
+    return check.scan(binary:gmatch("[^\n]+"), function(id) return id == "abc" and old or new end)
+end
+assert(scan(module("other"), module("clock_time_get")):find("m.wasm", 1, true))
+assert(scan(module("sleep"), module("sleep")) == "")
+assert(scan("", module("other") .. "clock_time_get") == "")
+assert(scan("", "\0asm\1\0\0\0\2\255") == "")
+print("PASS timing classification and staged patch controls")

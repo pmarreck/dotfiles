@@ -1,0 +1,44 @@
+#!/usr/bin/env luajit
+local root = arg[0]:match("^(.*)/bin/test/") or "."
+local ref = dofile(root.."/bin/src/gate_context.lua")
+local json = require("cjson.safe")
+local function none() end
+local function fixture(h,meta)
+    local event = {harness=h,epoch=1000}
+    ref.attach(event,meta,none)
+    assert(not json.encode(event):find("SECRET"))
+    return event
+end
+local function lookup(e,rows,near)
+    local n=0
+    return ref.lookup(e,function()
+        n=n+1
+        return rows[n]
+    end,near)
+end
+local codex = fixture("codex",{session_id="thread-1",tool_use_id="exec-1",
+    tool_input={command="SECRET"},transcript_path="/SECRET"})
+assert(codex.context.session=="thread-1" and codex.context.call=="exec-1")
+local command=[=[{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-1"}}}]=]
+assert(not lookup(codex,{'{"type":"user","message":"exec-1"}'}).line)
+assert(lookup(codex,{"", "broken",command}).line==3)
+assert(not lookup(codex,{command,command}).line)
+local claude=fixture("claude",{session_id="abc",tool_use_id="toolu_1"})
+local call=[=[{"sessionId":"abc","type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1"}]}}]=]
+assert(lookup(claude,{call}).line==1)
+assert(not lookup(claude,{(call:gsub("abc","other"))}).line)
+local grok=fixture("grok",{sessionId="g",toolCallId="call-1"})
+local update=[=[{"params":{"sessionId":"g","update":{"sessionUpdate":"tool_call","toolCallId":"call-1"}}}]=]
+assert(lookup(grok,{(update:gsub("tool_call","tool_call_update")),update}).line==2)
+local agy=fixture("agy",{conversationId="a",toolCall={id="call-2"}})
+local step=[=[{"type":"PLANNER_RESPONSE","created_at":"1970-01-01T00:16:41Z","step_index":8,"tool_calls":[{"name":"run_command"}]}]=]
+assert(not lookup(agy,{step}).line)
+assert(lookup(agy,{step},true).match=="approximate")
+assert(not lookup(agy,{step,step},true).line)
+agy.context.step=8
+assert(lookup(agy,{step}).match=="exact")
+assert(not fixture("codex",{session_id="../../SECRET"}).context)
+local git={harness="codex"}
+ref.attach(git,{},function(k) return ({CODEX_THREAD_ID="t",CODEX_TOOL_CALL_ID="exec-1"})[k] end)
+assert(lookup(git,{command}).line==1)
+print("PASS gate context, exact and approximate matching, privacy and ambiguity")

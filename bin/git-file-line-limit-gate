@@ -363,6 +363,9 @@ local bypass = os.getenv(BYPASS)
 if bypass ~= nil then
 	local normalized = bypass:lower()
 	if normalized == "1" or normalized == "yes" then
+		pcall(function()
+			dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua").record("file-lines","overridden")
+		end)
 		io.stderr:write(string.format("WARNING: %s bypassed the 500-line source-file gate.\n", BYPASS))
 		os.exit(0)
 	end
@@ -514,6 +517,13 @@ or review.
 ]=])
 	end
 	table.sort(violations, function(a, b) return a.path < b.path end)
+	pcall(function()
+		local events = dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua")
+		for _, v in ipairs(violations) do
+			events.record("file-lines",advisory and "advisory" or "blocked",
+				{path=v.path,value=v.code,limit=LIMIT})
+		end
+	end)
 	io.stderr:write("\nFiles over the code-line limit:\n")
 	for _, violation in ipairs(violations) do
 		io.stderr:write(string.format("  %q: %d code lines (limit %d); %d comment and %d blank lines not counted\n",

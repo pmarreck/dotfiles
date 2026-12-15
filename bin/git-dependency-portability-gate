@@ -71,6 +71,9 @@ if override then
 	io.stderr:write(
 		PROGRAM .. ": WARNING: dependency portability gate bypassed; reason: " .. reason .. "\n"
 	)
+	pcall(function()
+		dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua").record("dependency-path","overridden")
+	end)
 	os.exit(0)
 end
 
@@ -1218,6 +1221,12 @@ for _, path in ipairs(paths) do
 end
 
 if #findings > 0 then
+	pcall(function()
+		local events = dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua")
+		for _, f in ipairs(findings) do
+			events.record("dependency-path","blocked",{path=f.path,line=f.line})
+		end
+	end)
 	for _, finding in ipairs(findings) do
 		io.stderr:write(string.format(
 			"%s:%d: nonportable dependency %q (%s)\n",

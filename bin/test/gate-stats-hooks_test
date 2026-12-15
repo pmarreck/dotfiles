@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Integration boundary: isolated XDG state on the test runner's scratch filesystem.
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/gate-stat-test.XXXXXXXX")
+trap 'command rm -rf -- "$work"' EXIT
+export HOME="$work" XDG_STATE_HOME="$work/state" GATE_STATS_DISABLED=0
+export GATE_STATS_CWD="$HOME/Code/example/src" GATE_STATS_HARNESS=codex
+ln -s "$root" "$HOME/dotfiles"
+stats="$root/bin/gate-stats"
+guard="$root/bin/block-nix-store-search-hook"
+test "$("$stats" --json)" = '[]'
+test ! -e "$XDG_STATE_HOME/gate-stats"
+echo '{"tool_input":{"command":"echo fine"}}' | "$guard"
+test ! -e "$XDG_STATE_HOME/gate-stats"
+input='{"tool_name":"Grep","tool_input":{"path":"/nix/store","pattern":"DO_NOT_LOG"}}'
+for _ in 1 2; do
+    rc=0
+    "$guard" <<<"$input" 2>"$work/error" || rc=$?
+    test "$rc" = 2 && grep -q 'BLOCKED' "$work/error" || exit 1
+done
+r=$("$stats" --since 7d --rule store-walk --repeated --project example --json)
+jq -e 'length==1 and .[0].hits==2 and .[0].action=="blocked"' <<<"$r" >/dev/null || {
+    echo "Missing input-triggered blocks: $r" >&2; exit 1;
+}
+log="$XDG_STATE_HOME/gate-stats/events.jsonl"
+if grep -q 'DO_NOT_LOG' "$log"; then exit 1; fi
+id=$("$stats" --json --events | jq -er '.[0].id')
+"$stats" --feedback "$id" false-positive >/dev/null
+"$stats" --json | jq -e '.[0].false_positives==1' >/dev/null
+"$stats" --feedback "$id" useful >/dev/null
+"$stats" --json | jq -e '.[0].false_positives==0 and .[0].useful==1' >/dev/null
+ALLOW_GIT_CONFLICT_MARKERS=1 "$root/bin/git-conflict-marker-gate" 2>/dev/null
+"$stats" --rule conflict-markers --json | jq -e '.[0].action=="overridden"' >/dev/null
+# An unwritable log cannot change a decision or contaminate diagnostics.
+rc=0
+XDG_STATE_HOME=/dev/null "$guard" <<<"$input" 2>"$work/broken" || rc=$?
+test "$rc" = 2
+cmp "$work/error" "$work/broken"
+# Only staged inputs create timing records. Include a secret to catch accidental source logging.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+mkdir "$work/example"
+cd "$work/example"
+git init -q
+printf 'let start = Instant::now(); // DO_NOT_LOG\n' > sample.rs
+git add sample.rs
+printf 'sleep(10);\n' >> sample.rs
+luajit "$root/bin/git-timing-advisory.lua" 2>"$work/advisory"
+grep -q 'Timing advisory' "$work/advisory"
+"$stats" --rule wall-clock --events --json | jq -e '
+    length==1 and .[0].action=="advisory" and .[0].construct=="Instant::now" and
+    .[0].path=="sample.rs" and .[0].line==1 and .[0].harness=="codex"' >/dev/null
+test "$("$stats" --rule sleep --json)" = '[]'
+if grep -q 'DO_NOT_LOG' "$log"; then exit 1; fi
+# Fill the log with blank lines. One more event must rotate it and preserve the previous data.
+printf '%2097152s' '' | tr ' ' '\n' >> "$log"
+ALLOW_GIT_CONFLICT_MARKERS=1 "$root/bin/git-conflict-marker-gate" 2>/dev/null
+test -s "$log.1"
+"$stats" --rule conflict-markers --json | jq -e '.[0].hits==2' >/dev/null
+printf 'partial record\n' >> "$log"
+"$stats" --rule store-walk --json 2>"$work/diagnostic" | jq -e '.[0].hits==2' >/dev/null
+grep -q '1 malformed' "$work/diagnostic"
+if "$stats" --feedback deadbeef0000 useful 2>/dev/null; then exit 1; fi
+# The Codex adapter must retain the native ID even if the log arrives later.
+unset CODEX_HOME CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID
+export XDG_STATE_HOME="$work/locators"
+adapter="$root/bin/codex-bash-safety-hook"
+payload='{"session_id":"thread-7","tool_use_id":"exec-5","tool_input":{"command":"ls /nix/store"}}'
+rc=0
+"$adapter" <<<"$payload" 2>"$work/note" || rc=$?
+test "$rc" = 2
+id=$("$stats" --events --json | jq -er '.[0].id')
+"$stats" --locate "$id" --json | jq -e '.match=="missing" and .line==null' >/dev/null
+mkdir -p "$HOME/.codex/sessions/2026/12/15"
+transcript="$HOME/.codex/sessions/2026/12/15/rollout-date-thread-7.jsonl"
+printf '%s\n' '{"type":"message","text":"exec-5"}' > "$transcript"
+"$stats" --locate "$id" --json | jq -e '.match=="unresolved" and .line==null' >/dev/null
+printf '%s\n' '{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-5"}}}' >> "$transcript"
+"$stats" --locate "$id" --json | jq -e '.match=="exact" and .line==2' >/dev/null
+if grep -q '/nix/store' "$XDG_STATE_HOME/gate-stats/events.jsonl"; then exit 1; fi
+printf 'PASS gate-stats CLI, storage, overrides, privacy and unchanged block status\n'

@@ -84,6 +84,16 @@ local function emit(list, label)
 	end
 end
 
+if #warned+#blocked>0 then
+	pcall(function()
+		local events = dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua")
+		for outcome, findings in pairs({advisory=warned, blocked=blocked}) do
+			for _, f in ipairs(findings) do
+				events.record("shellcheck",outcome,{construct="SC"..f.code,line=f.line})
+			end
+		end
+	end)
+end
 emit(warned, "shellcheck-gate WARNING —")
 if #blocked > 0 then
 	io.stderr:write("BLOCKED by shellcheck-gate —\n")
