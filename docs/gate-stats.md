@@ -32,6 +32,11 @@ and groups them by rule, version, action and construct. Filters combine.
   measurements. An override records use of the bypass even when it short
   circuits the check before inspection.
 
+For the staged-size gate, `ALLOW_LARGE_COMMIT` records an override only
+when the measured changes reach the limit and a reason was supplied.
+The event includes the count and limit. See [repository awareness](repository-awareness.md)
+for the per-commit syntax.
+
 ## Scope and storage
 
 The Git chain covers pending fixes, staged size, conflict markers, file

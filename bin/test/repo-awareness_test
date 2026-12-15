@@ -7,7 +7,7 @@ export HOME="$work/home" XDG_STATE_HOME="$work/state" GIT_CONFIG_NOSYSTEM=1
 # Keep this machine's own configuration repositories out of the hook's host
 # drift report; repo-awareness-host_test covers that report with fixtures.
 export REPO_AWARENESS_NIXOS_DIR="$work/no-nixos" XDG_CONFIG_HOME="$work/home/.config"
-unset REPO_AWARENESS_HOST_REPOS
+unset REPO_AWARENESS_HOST_REPOS ALLOW_LARGE_COMMIT ALLOW_GIT_CONFLICT_MARKERS
 mkdir -p "$HOME" "$work/repo"
 git -C "$work/repo" init -q
 git -C "$work/repo" config user.name Test
@@ -206,5 +206,36 @@ check test "$status" -eq 0
 check test "$(size_git show HEAD:part-8.txt | wc -l)" -eq 499
 check test "$(size_git show HEAD:README.md | wc -l)" -eq 4500
 check test "$(wc -l < "$size_repo/part-8.txt")" -eq 500
+
+# Exercise the exception through Git, including a later gate and the private log.
+ln -s "$root" "$HOME/dotfiles" || exit 1
+export GATE_STATS_DISABLED=0 XDG_STATE_HOME="$work/size-state"
+size_events() { "$root/bin/gate-stats" --rule staged-lines --events --json; }
+ALLOW_LARGE_COMMIT='Unused reason' "$root/bin/repo-awareness" --staged-gate --repo "$size_repo" || exit 1
+check test "$(size_events)" = '[]'
+for n in 1 2 3 4; do
+	seq 501 1000 > "$size_repo/part-$n.txt"
+	size_git add -- "part-$n.txt"
+done
+for reason in '' $' \t' 1; do
+	output=$(ALLOW_LARGE_COMMIT="$reason" size_git commit -qm unjustified 2>&1); status=$?
+	check test "$status" -ne 0
+	check test "${output#*ALLOW_LARGE_COMMIT}" != "$output"
+done
+reason='Regenerate DO_NOT_LOG tables together'
+printf '%s\n' '<<<<<<< ours' '=======' '>>>>>>> theirs' > "$size_repo/conflict.txt"
+size_git add -- conflict.txt
+output=$(ALLOW_LARGE_COMMIT="$reason" size_git commit -qm unresolved 2>&1); status=$?
+check test "$status" -ne 0
+check test "${output#*merge-conflict blocks}" != "$output"
+size_git restore --staged -- conflict.txt
+output=$(ALLOW_LARGE_COMMIT="$reason" size_git commit -qm regenerated 2>&1); status=$?
+check test "$status" -eq 0
+check test "${output#*WARNING:*ALLOW_LARGE_COMMIT}" != "$output"
+check test "${output#*DO_NOT_LOG}" = "$output"
+check test "$(size_git show HEAD:part-4.txt | head -1)" = 501
+check jq -e 'map(.action) == ["blocked","blocked","blocked","overridden","overridden"]
+	and .[-1].value == 4000 and .[-1].limit == 4000' <<< "$(size_events)" >/dev/null
+check test "$(grep -c DO_NOT_LOG "$XDG_STATE_HOME/gate-stats/events.jsonl")" = 0
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

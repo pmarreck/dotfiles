@@ -51,11 +51,20 @@ if mode=='staged-gate' then
 	local added,removed=counts(staged)
 	local changed=added+removed
 	if changed>=staged_limit then
+		-- Require an explanation rather than a Boolean switch. Never log its text.
+		local reason=(os.getenv("ALLOW_LARGE_COMMIT") or ""):match("^%s*(.-)%s*$")
+		local switches={["1"]=true,["0"]=true,yes=true,no=true,["true"]=true,["false"]=true,on=true,off=true}
+		local allowed=reason~="" and not switches[reason:lower()]
 		pcall(function()
 			dofile(os.getenv("HOME").."/dotfiles/bin/src/gate_events.lua").record(
-				"staged-lines","blocked",{value=changed,limit=staged_limit})
+				"staged-lines",allowed and "overridden" or "blocked",{value=changed,limit=staged_limit})
 		end)
+		if allowed then
+			io.stderr:write(string.format('WARNING: ALLOW_LARGE_COMMIT permits %d staged non-Markdown line changes. Other commit gates still apply.\n',changed))
+			os.exit(0)
+		end
 		io.stderr:write(string.format('BLOCKED: %d staged non-Markdown line changes (limit starts at %d). Stage one focused change and its tests, run the required checks for that increment, then commit. Your staged and unstaged changes are preserved.\n',changed,staged_limit))
+		io.stderr:write('For an inseparable change, set ALLOW_LARGE_COMMIT to a reason for this commit only. A blank or Boolean value is insufficient.\n')
 		os.exit(1)
 	end
 	os.exit(0)

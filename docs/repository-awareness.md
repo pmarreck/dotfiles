@@ -15,6 +15,20 @@ index and preserves staged and unstaged work on refusal. It leaves room to
 commit a smaller, independently green subset of a large working tree. The
 line budget measures text churn. It does not run the required checks.
 
+When splitting would break a single change, give the reason on that command:
+
+```sh
+ALLOW_LARGE_COMMIT="Regenerate parser tables together with the grammar" git commit -m "Update grammar and parser tables"
+```
+
+Keep the variable local to that invocation. Exporting it would also exempt
+later commits in the same environment. Blank values and common switches
+such as `1`, `yes` and `true` do not qualify. The gate still measures the
+index and warns when the exception applies. All other gates and required
+tests remain in effect. `gate-stats --rule staged-lines --events` reports
+the decision even if a later gate stops the commit. The log omits the
+reason, but your shell history may retain it.
+
 The primary count is the net diff between HEAD and the working tree, plus
 untracked text. Staged changes are reported separately, because staged edits can
 be undone in the working tree without removing them from the index. Either count
