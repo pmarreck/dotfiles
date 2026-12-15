@@ -302,6 +302,15 @@ check test "$rc" = 0
 # --evidence-commit names the commit whose evidence covers a tip, for other evidence classes to reuse.
 docs_gate --evidence-commit "$documented"; check test "$rc:$output" = "0:$coded"
 docs_gate --evidence-commit "$coded"; check test "$rc:$output" = "0:$coded"
+# ./test at a documentation-only tip builds that tip's own checks, which cover the documentation as well. They
+# pass the tip when its code commit's checks were never built; with neither built it is refused.
+: > "$EVIDENCE_CALLS"
+EVIDENCE_FIRST="$documented" docs_gate --check "$documented"; check test "$rc" = 0
+check test "${output#*"own checks of ${documented:0:12}"}" != "$output"
+check rg -q -- "rev=$coded" "$EVIDENCE_CALLS"
+check rg -q -- "rev=$documented" "$EVIDENCE_CALLS"
+EVIDENCE_FIRST="$zero" docs_gate --check "$documented"; check test "$rc" != 0
+check test "${output#*"own checks"}" = "$output"
 # A code change after documentation needs its own evidence, and so does documentation on top of it.
 printf 'more code\n' >> "$docs/main.lua" && docs_commit code2
 docs_gate --check HEAD; check test "$rc" != 0

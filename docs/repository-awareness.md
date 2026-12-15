@@ -203,6 +203,9 @@ and `#` comments are allowed. `git config --add pushEvidence.testInput PATTERN`
 adds patterns for one clone. A change to a named path keeps the full rule.
 So does a documentation file whose path names tests, fixtures, data or
 examples. A pattern that leaves the tree, or a `**` glob, refuses the push.
+When the code commit's checks were never built, because `./test` ran only at
+the documentation tip, the tip's own checks are accepted instead: they cover
+the documentation too.
 
 Darwin checks follow the fleet's Mac builder switch, which Mechatron Prime CI
 owns. While the Mac builder is included, a declared `checks.*-darwin.*`

@@ -21,7 +21,8 @@ Default: inspect git pre-push ref updates on stdin; never run tests.
 --prepare: explicitly build the required checks for immutable REV.
 --evidence-commit: print the commit whose evidence covers REV: REV itself, or the last code commit
 when every commit since it changes only documentation (Markdown and similar, and .dirtree-state).
-Such a tip reuses that commit's evidence, and the push says so.
+Such a tip reuses that commit's evidence, and the push says so. If that commit's checks were never
+built (./test ran only at the tip), the tip's own checks are accepted instead.
 Checks: git config --add pushEvidence.check checks.SYSTEM.NAME;
 otherwise committed .push-checks, then checks from .mechatron-prime/targets.
 No declaration or no successful cached outputs means refusal.
@@ -386,6 +387,8 @@ local function keeps_upstream_flake(sha)
 	return nil
 end
 local installables,seen,exempt,kept,kept_remote={},{},0,0,nil
+-- The same checks at each documentation-only tip itself: ./test there builds those, which cover the documentation too.
+local own_installables,own_tips={},{}
 -- Outside --prepare, declared Darwin checks are settled last, after every other check (src/push_evidence_darwin.lua).
 local darwin_entries,darwin_updates={},{}
 for _,revision in ipairs(revisions) do
@@ -435,7 +438,11 @@ for _,revision in ipairs(revisions) do
 					local installable=url..'?allRefs=1&rev='..sha..flake_query..'#'..attribute
 					if not prepare and attribute:match('^checks%.[%w_-]+%-darwin%.') then
 						table.insert(darwin_entry.attributes,attribute); table.insert(darwin_entry.installables,installable)
-					else installables[#installables+1]=installable end
+					else
+						installables[#installables+1]=installable
+						own_installables[#installables]=url..'?allRefs=1&rev='..tip..flake_query..'#'..attribute
+						if tip~=sha then own_tips[tip]=true end
+					end
 				end
 			end
 		end
@@ -496,6 +503,19 @@ local function refuse(output,result)
 end
 if #installables>0 then
 	local output,result=query(installables)
+	-- A code commit's checks may never have been built when ./test ran only at the documentation tip above it.
+	-- Then the tip's own checks are the evidence. A timeout judged nothing, so it is still refused.
+	if result~=0 and result~=124 and result~=137 and next(own_tips) then
+		local own_output,own_result=query(own_installables)
+		if own_result==0 then
+			local tips={}
+			for tip in pairs(own_tips) do tips[#tips+1]=tip:sub(1,12) end
+			table.sort(tips)
+			io.stderr:write("Push evidence: the code commit's checks are not built; using the own checks of "..
+				table.concat(tips,', ')..', which include its documentation.\n')
+			output,result=own_output,own_result
+		end
+	end
 	if result~=0 then refuse(output,result) end
 	-- Do not accept an empty successful adapter response as positive evidence.
 	if not output:match('/nix/store/[a-z0-9]+%-[^\r\n]+') then fail('Nix returned no successful check output') end
