@@ -35,6 +35,9 @@
 -- shell's own globbing and follow the script rule.
 
 local cjson = require("cjson")
+local ffi = require("ffi")
+ffi.cdef[[int access(const char *path, int mode);]]
+local X_OK = 1
 
 local HELP = [=[
 Usage: glob-state-check [PATH...]
@@ -59,6 +62,9 @@ told apart from text otherwise. Other files are skipped.
 
 Exit status: 0 when every glob is declared, 1 when one is not, 2 when shfmt is
 missing or a file cannot be read.
+
+Up to GLOB_STATE_CHECK_JOBS shfmt parses (default 8) run at once; reports
+still come in path order.
 
   -h, --help   Show this help
 ]=]
@@ -284,14 +290,21 @@ end
 -- and Go sizes its runtime to every CPU: on a 128-CPU host its parallel garbage
 -- collector cost more than the parse itself. One thread cut a sweep of this
 -- repository's 688 scripts from 50 to 31 s of CPU time (2026-12-15).
-local function parse(path, lang)
-	local pipe = assert(io.popen("GOMAXPROCS=1 shfmt -ln " .. lang .. " --to-json < " .. shell_quote(path) .. " 2>&1"))
+-- A parse starts as soon as a slot is free and finishes when its script's
+-- turn comes, so several shfmt processes run while one result is checked.
+local function start_parse(path, lang)
+	return assert(io.popen("GOMAXPROCS=1 shfmt -ln " .. lang .. " --to-json < " .. shell_quote(path) .. " 2>&1"))
+end
+
+local function finish_parse(pipe)
 	local json = pipe:read("*a")
 	pipe:close()
 	local ok, tree = pcall(cjson.decode, json)
 	if ok and type(tree) == "table" then return tree end
 	return nil, (json:gsub("%s+$", ""))
 end
+
+local function parse(path, lang) return finish_parse(start_parse(path, lang)) end
 
 -- For a script shfmt cannot parse: "set" when it sets globbing before any
 -- command other than set and shopt, reading one command per line, or
@@ -317,9 +330,10 @@ local function sets_first(source)
 	return false
 end
 
--- Report each glob that comes before any glob setting.
-local function check_script(path, lang, source, out, in_caller)
-	local tree, err = parse(path, lang)
+-- Report each glob that comes before any glob setting. PENDING is the
+-- script's started parse.
+local function check_script(path, lang, source, out, in_caller, pending)
+	local tree, err = finish_parse(pending)
 	if not tree and lang == "posix" then tree = parse(path, "bash") end
 	if not tree then
 		local first = sets_first(source)
@@ -395,14 +409,24 @@ local function default_paths()
 	return paths, executable
 end
 
--- Which of the given paths are executable.
+-- Which of the given paths are executable, asked of the kernel rather than
+-- through a shell and test(1) per path.
 local function executable_paths(paths)
 	local executable = {}
 	for _, path in ipairs(paths) do
-		local status = os.execute("test -x " .. shell_quote(path))
-		executable[path] = status == 0 or status == true
+		executable[path] = ffi.C.access(path, X_OK) == 0
 	end
 	return executable
+end
+
+-- How many shfmt parses may run at once.
+local function parse_slots()
+	local value = os.getenv("GLOB_STATE_CHECK_JOBS")
+	local n = value and value:match("^%d+$") and tonumber(value)
+	if value and not (n and n >= 1) then
+		io.stderr:write("glob-state-check: GLOB_STATE_CHECK_JOBS must be a positive integer; using 8\n")
+	end
+	return (n and n >= 1) and n or 8
 end
 
 local function main(argv)
@@ -422,12 +446,35 @@ local function main(argv)
 		paths, executable = default_paths()
 	end
 	local out = { globs = 0, scripts = 0, errors = 0 }
-	for _, path in ipairs(paths) do
+	local items = {}
+	for i, path in ipairs(paths) do
 		local source = read_file(path)
-		local lang = source and dialect(source:match("^[^\n]*"))
+		items[i] = { path = path, source = source, lang = source and dialect(source:match("^[^\n]*")) }
+	end
+	-- Keep up to `slots` parses running ahead of the script being checked.
+	local slots, running, started = parse_slots(), 0, 0
+	local function fill()
+		while running < slots and started < #items do
+			started = started + 1
+			local item = items[started]
+			if item.lang then item.pending, running = start_parse(item.path, item.lang), running + 1 end
+		end
+	end
+	for _, item in ipairs(items) do
+		fill()
+		local path, source, lang = item.path, item.source, item.lang
 		if lang then
-			check_script(path, lang, source, out, runs_in_caller(path, source, executable[path]))
-		elseif source and source:sub(1, 2) ~= "#!" and (path:match("%.sh$") or path:match("%.bash$")) then
+			running = running - 1
+			check_script(path, lang, source, out, runs_in_caller(path, source, executable[path]), item.pending)
+			item.pending, item.source = nil, nil
+		elseif not source then
+			-- A named path must be readable. The sweep skips a tracked file
+			-- deleted from the work tree, but not one it cannot read.
+			if #argv > 0 or ffi.C.access(path, 0) == 0 then
+				out.errors = out.errors + 1
+				io.stderr:write(("glob-state-check: cannot read %s\n"):format(path))
+			end
+		elseif source:sub(1, 2) ~= "#!" and (path:match("%.sh$") or path:match("%.bash$")) then
 			-- Shell code named as such must say what runs it, or this check
 			-- (and file(1)) cannot tell it is shell code at all.
 			out.globs, out.scripts = out.globs + 1, out.scripts + 1

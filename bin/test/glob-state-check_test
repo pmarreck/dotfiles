@@ -10,6 +10,12 @@ CHECK="${GLOB_STATE_CHECK:-$here/../glob-state-check}"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/glob-state-check-test.XXXXXX") || exit 1
 trap 'command rm -r -- "$scratch"' EXIT
 fail=0 n=0
+# Fixture modes use native chmod. In the hermetic suite chmod is the dotfiles
+# audit wrapper, about 110 ms of CPU per call against 5 ms (2026-12-15), and a
+# fixture needs no audit record. A new file starts without execute permission.
+# shellcheck source=../src/wrapper_depth.bash
+. "$here/../src/wrapper_depth.bash"
+native_chmod=$(dotfiles_native_tool chmod "$here/../chmod") || { echo "glob-state-check_test: no native chmod" >&2; exit 1; }
 
 # expect LABEL STATUS TEXT SCRIPT: run the check on SCRIPT, an executable;
 # require the exit status, and TEXT in the output when TEXT is not empty.
@@ -23,7 +29,7 @@ expect_file() {
 	file="$scratch/${NAME:-case$n}"
 	[[ -n ${NAME:-} ]] && file="$scratch/case$n/$NAME" && mkdir -p "${file%/*}"
 	printf '%s' "$body" >"$file"
-	chmod "$mode" "$file"
+	if [[ $mode == +x ]]; then "$native_chmod" +x "$file"; fi
 	out=$("$CHECK" "$file" 2>&1)
 	rc=$?
 	if [[ $rc == "$want" && ( -z $text || $out == *"$text"* ) ]]; then
@@ -136,6 +142,40 @@ expect "unparseable, no globs with a reason" 0 '' "${bash_head}# glob-state-chec
 expect "unparseable, no globs without reason" 1 'cannot parse' "${bash_head}# glob-state-check: no globs"$'\n'"if then fi"$'\n'
 expect "unparseable, no globs after code"  1 'cannot parse' "${bash_head}echo hi"$'\n'"# glob-state-check: no globs (late)"$'\n'"if then fi"$'\n'
 expect "parseable files ignore no globs"   1 '*.md' "${bash_head}# glob-state-check: no globs (wrong)"$'\n'"ls *.md"$'\n'
+
+# --- Several files: parses run ahead, reports keep argument order ---
+# expect_run LABEL STATUS EXPECTED COMMAND...: exact output and status.
+expect_run() {
+	local label="$1" want="$2" expected="$3" out rc
+	shift 3
+	out=$("$@" 2>&1)
+	rc=$?
+	if [[ $rc == "$want" && $out == "$expected" ]]; then
+		printf '✓  %-55s → %s\n' "$label" "$rc"
+	else
+		printf '✗  %-55s → got %s expected %s | %q\n' "$label" "$rc" "$want" "$out"
+		fail=1
+	fi
+}
+multi="$scratch/multi"
+mkdir -p "$multi"
+printf '%sls *.md\n' "$bash_head" >"$multi/a"
+printf '%sset -f\nls *.md\n' "$bash_head" >"$multi/b"
+printf 'plain text, not a script\n' >"$multi/c.txt"
+printf '%scat ?.txt\n' "$bash_head" >"$multi/d"
+printf '%secho [ab].log\n' "$bash_head" >"$multi/e"
+"$native_chmod" +x "$multi/a" "$multi/b" "$multi/d" "$multi/e"
+files=("$multi/a" "$multi/b" "$multi/c.txt" "$multi/d" "$multi/e")
+serial=$(GLOB_STATE_CHECK_JOBS=1 "$CHECK" "${files[@]}" 2>&1)
+reported=$(grep -o "^$multi/[a-z]*:[0-9]*:[0-9]*: [^ ]*" <<<"$serial")
+expect_run "one parse at a time reports in argument order" 0 \
+	"$multi/a:2:4: *.md"$'\n'"$multi/d:2:5: ?.txt"$'\n'"$multi/e:2:6: [ab].log" printf '%s' "$reported"
+expect_run "two parses at once match one at a time exactly" 1 "$serial" env GLOB_STATE_CHECK_JOBS=2 "$CHECK" "${files[@]}"
+expect_run "the default parses match one at a time exactly" 1 "$serial" "$CHECK" "${files[@]}"
+expect_run "a named path that cannot be read is an error" 2 \
+	"glob-state-check: cannot read $multi/missing" "$CHECK" "$multi/missing"
+expect_run "a bad GLOB_STATE_CHECK_JOBS warns and still checks" 0 \
+	"glob-state-check: GLOB_STATE_CHECK_JOBS must be a positive integer; using 8" env GLOB_STATE_CHECK_JOBS=0 "$CHECK" "$multi/b"
 
 # --- Every shell script in this repository declares its globbing ---
 out=$(cd "$here/../.." && "$CHECK" 2>&1)
