@@ -213,22 +213,44 @@ local function report(action, path, new_path, detail)
 	end
 end
 
--- old -> unique temp -> new, each step refusing to overwrite. The temp hop is
--- needed on normalization-insensitive file systems (APFS), where the old and
+-- SOURCE -> unique temp -> NEW, each step refusing to overwrite; on failure the
+-- file goes back to ORIGINAL. The temp hop is needed on normalization-
+-- insensitive file systems (APFS, ZFS normalization=formD), where the old and
 -- new spellings name the same entry and a direct exclusive rename says EEXIST.
-local function perform_rename(path, new_path)
+local function rename_via_temp(source, new_path, original)
 	seq = seq + 1
-	local parent = path:match("^(.*)/[^/]*$")
+	local parent = original:match("^(.*)/[^/]*$")
 	local temp = string.format("%s/.normalize-filenames-%d-%d", parent, ffi.C.getpid(), seq)
-	if not rename_exclusive(path, temp) then
+	if not rename_exclusive(source, temp) then
 		return "error", (errno_message())
 	end
 	if rename_exclusive(temp, new_path) then return "renamed" end
 	local msg, e = errno_message()
-	if not rename_exclusive(temp, path) then
+	if not rename_exclusive(temp, original) then
 		return "error", msg .. "; could not restore the original name, file is now " .. temp
 	end
 	return e == EEXIST and "collision" or "error", msg
+end
+
+-- The inode number of PATH itself, or nil. Both spellings are in one
+-- directory, so equal numbers mean one file. ls -di is the same on GNU and BSD.
+local function inode(path)
+	local p = io.popen("ls -di -- " .. shell_quote(path) .. " 2>/dev/null")
+	local out = p:read("*a")
+	p:close()
+	return out:match("^%s*(%d+)%s")
+end
+
+local function perform_rename(path, new_path)
+	local outcome, detail = rename_via_temp(path, new_path, path)
+	if outcome ~= "collision" then return outcome, detail end
+	local number = inode(path)
+	if not number or number ~= inode(new_path) then return outcome, detail end
+	-- Both spellings name the one file, so the new name is really free. ZFS
+	-- with normalization=formD keeps an earlier lookup of the composed spelling
+	-- cached after the decomposed entry moves, and refuses the last step.
+	-- Renaming from the composed spelling moves that cached entry as well.
+	return rename_via_temp(new_path, new_path, path)
 end
 
 local scanned = { n = 0 }
