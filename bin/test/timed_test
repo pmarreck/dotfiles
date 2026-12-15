@@ -374,17 +374,20 @@ EOF
 test_times_live_pty() {
 	printf "\n=== Testing times live PTY display ===\n"
 
+	# The PTY tests wait for each event (a timestamp, aligned output, end of file)
+	# with no wall-clock limit (timeout -1). Startup under heavy load can take many
+	# seconds, and a timing limit would fail a healthy run. An early exit still fails
+	# through each eof branch; a hang is caught by the test runner's watchdog.
 	local output
 	output=$(TIMES_COMMAND="$REPO_ROOT/bin/times" expect <<'EOF' 2>"$TEST_TEMP_DIR/times-pty.err"
 log_user 0
-set timeout 2
+set timeout -1
 spawn -noecho $env(TIMES_COMMAND) --interactive --no-color --no-resources bash -c {IFS= read -r line}
 expect {
 	-re {([0-9]{14}\.[0-9]) } {
 		puts $expect_out(1,string)
 		send -- "\r"
 	}
-	timeout { exit 124 }
 	eof { exit 125 }
 }
 expect eof
@@ -488,16 +491,14 @@ test_prefix_live_pty() {
 	local output
 	output=$(TIMES_COMMAND="$REPO_ROOT/bin/times" expect <<'EOF' 2>"$TEST_TEMP_DIR/prefix-pty.err"
 log_user 0
-set timeout 3
+set timeout -1
 spawn -noecho $env(TIMES_COMMAND) --prefix 17 --interactive --no-color --no-resources bash -c {stty -echo; printf al; IFS= read -r gate; printf "pha\nbeta\n"; exit 42}
 expect {
 	-re {[0-9]{14}\.[0-9] } { send -- "\r" }
-	timeout { exit 124 }
 	eof { exit 125 }
 }
 expect {
 	-re {[0-9]{14}\.[0-9] alpha\r\n {17}beta\r\n} { puts "aligned" }
-	timeout { exit 126 }
 	eof { exit 127 }
 }
 expect eof
@@ -534,13 +535,12 @@ EOF
 		FIXTURE_COMMAND="$TEST_TEMP_DIR/stdout-kind" expect <<'EOF' \
 		2>"$TEST_TEMP_DIR/prefix-child-tty.err"
 log_user 0
-set timeout 3
+set timeout -1
 spawn -noecho $env(TIMED_COMMAND) --prefix 8 --interactive --quiet --no-color --no-resources $env(FIXTURE_COMMAND)
 expect {
 	-re { {8}child-stdout=([a-z]+)\r\n {8}second-line\r\n} {
 		puts $expect_out(1,string)
 	}
-	timeout { exit 124 }
 	eof { exit 125 }
 }
 expect eof
