@@ -5,6 +5,12 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 PATH="$root/bin:$PATH"
 work=$(mktemp -d "${TMPDIR:-/tmp}/push-evidence.XXXXXXXX") || exit 1
 trap 'command rm -rf -- "$work"' EXIT
+# Native Git for the fixtures and the gate's own queries. The checkout's bin/git launcher adds
+# its branch-budget lock and hook proxy to every commit and checkout, several processes each,
+# which took most of this test's time on a loaded host. The launcher has its own tests. The
+# real pushes below still name it, because its hook proxy is what applies the shared gate.
+mkdir -p "$work/native-git" && ln -s "$(git --exec-path)/git" "$work/native-git/git" || exit 1
+PATH="$work/native-git:$PATH"
 export HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset -f rg 2>/dev/null
 mkdir -p "$HOME" "$work/repo with space" "$work/bin"
@@ -89,22 +95,22 @@ mkdir "$repo/custom-hooks"
 printf '#!%s\ncat > .git/delegate-input\nprintf "%%s\\n" "$@" > .git/delegate-args\nexit "${DELEGATE_STATUS:-0}"\n' "$BASH" > "$repo/custom-hooks/pre-push"
 chmod +x "$repo/custom-hooks/pre-push"
 git -C "$repo" config core.hooksPath custom-hooks
-output=$(git -C "$repo" push "$work/remote.git" "$first:refs/heads/release" 2>&1); rc=$?
+output=$("$root/bin/git" -C "$repo" push "$work/remote.git" "$first:refs/heads/release" 2>&1); rc=$?
 check test "$rc" = 0
 check test -s "$repo/.git/delegate-input"
 first_input=$(cat "$repo/.git/delegate-input")
-output=$(git -C "$repo" push "$work/remote.git" "$second:refs/heads/release" 2>&1); rc=$?
+output=$("$root/bin/git" -C "$repo" push "$work/remote.git" "$second:refs/heads/release" 2>&1); rc=$?
 check test "$rc" != 0
 check test "$(cat "$repo/.git/delegate-input")" = "$first_input"
 check test "$(git --git-dir="$work/remote.git" rev-parse refs/heads/release)" = "$first"
-output=$(DELEGATE_STATUS=19 git -C "$repo" push "$work/remote.git" "$first:refs/heads/other" 2>&1); rc=$?
+output=$(DELEGATE_STATUS=19 "$root/bin/git" -C "$repo" push "$work/remote.git" "$first:refs/heads/other" 2>&1); rc=$?
 check test "$rc" != 0
 # The hook runs on every push and `rm` may move files to the Trash, so its input stays in memory.
 mkdir -p "$work/rm-bin" "$work/hook-tmp"
 printf '#!%s\nprintf "%%s\\n" "$*" >> %q\n' "$BASH" "$work/rm-calls" > "$work/rm-bin/rm"
 chmod +x "$work/rm-bin/rm"
 : > "$work/rm-calls"
-output=$(PATH="$work/rm-bin:$PATH" TMPDIR="$work/hook-tmp" git -C "$repo" push "$work/remote.git" "$first:refs/heads/memory" 2>&1); rc=$?
+output=$(PATH="$work/rm-bin:$PATH" TMPDIR="$work/hook-tmp" "$root/bin/git" -C "$repo" push "$work/remote.git" "$first:refs/heads/memory" 2>&1); rc=$?
 check test "$rc" = 0
 check grep -q ' refs/heads/memory ' "$repo/.git/delegate-input"
 check test "$(cat "$work/rm-calls")" = ''

@@ -9,6 +9,11 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 PATH="$root/bin:$PATH"
 work=$(mktemp -d "${TMPDIR:-/tmp}/push-evidence-darwin.XXXXXXXX") || exit 1
 trap 'command rm -rf -- "$work"' EXIT
+# Native Git for the fixtures and the gate's own queries. The checkout's bin/git launcher adds
+# its branch-budget lock and hook proxy to every commit and checkout, several processes each,
+# which took most of this test's time on a loaded host. The launcher has its own tests.
+mkdir -p "$work/native-git" && ln -s "$(git --exec-path)/git" "$work/native-git/git" || exit 1
+PATH="$work/native-git:$PATH"
 export HOME="$work/home" XDG_STATE_HOME="$work/state" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset PUSH_EVIDENCE_DARWIN_OVERRIDE REPO_PUSH_EVIDENCE_CHECKED
 mkdir -p "$HOME" "$work/repo" "$work/bin"
