@@ -124,6 +124,15 @@
               export XDG_STATE_HOME="$HOME/.local/state"
               mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
               PATH="$HOME/bin:$PATH"
+              # Native Git ahead of the checkout's bin/git launcher. The launcher adds
+              # its branch-budget lock, hook proxy and post-commit checkpoint to every
+              # fixture commit, which doubled to quadrupled the CPU time of Git-heavy
+              # tests and ran them into the watchdog on a loaded host (2026-12-15).
+              # The launcher's own tests and the pushes that check its hook proxy
+              # call it by path.
+              mkdir -p "$NIX_BUILD_TOP/native-git"
+              ln -s "${pkgs.git}/bin/git" "$NIX_BUILD_TOP/native-git/git"
+              PATH="$NIX_BUILD_TOP/native-git:$PATH"
               # unicode_nfc_test's oracle (NormalizationTest.txt); outside the
               # sandbox the test finds the same pinned package through nix.
               export UNICODE_UCD_DIR="${pkgs.unicode-character-database}/share/unicode"
