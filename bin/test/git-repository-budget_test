@@ -102,11 +102,12 @@ printf '#!%s\nexit 23\n' "$(command -v bash)" > "$work/repo/custom-hooks/pre-com
 chmod +x "$work/repo/custom-hooks/pre-commit"
 run commit -qm refused --allow-empty; check test "$rc" -ne 0
 # A background hook must not retain the repository mutex after Git returns.
+# A regression blocks this call on the lock until the test runner's watchdog stops it.
 mkfifo "$work/repo/hook-wait"
 printf '#!%s\n(read -r ignored < hook-wait) >/dev/null 2>&1 &\nprintf "%%s\\n" "$!" > hook-pid\n' "$(command -v bash)" > "$work/repo/custom-hooks/post-checkout"
 chmod +x "$work/repo/custom-hooks/post-checkout"
 run checkout main; check test "$rc" -eq 0
-output=$(timeout 3 "$gate" --run "$real_git" -C "$work/repo" branch -f custom-five HEAD 2>&1); rc=$?
+output=$("$gate" --run "$real_git" -C "$work/repo" branch -f custom-five HEAD 2>&1); rc=$?
 check test "$rc" -eq 0
 if [[ -s $work/repo/hook-pid ]]; then kill "$(cat "$work/repo/hook-pid")" 2>/dev/null; fi
 

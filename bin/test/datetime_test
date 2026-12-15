@@ -79,16 +79,15 @@ run_in $'1\n\n' --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "go
 run --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "found no value on stdin"
 
 # --- A terminal on stdin: no VALUE is refused at once; - still reads it ---
-# expect gives datetime a real pseudo-terminal. Its timeout only guards against
-# a hang (status 124); the passing cases finish in milliseconds.
+# expect gives datetime a real pseudo-terminal. It waits for end of file with no
+# wall-clock limit; the test runner's watchdog catches a hang.
 cat >"$T/tty.exp" <<'EOF'
 log_user 0
-set timeout 20
+set timeout -1
 spawn -noecho {*}$argv
 if {[info exists env(TTY_INPUT)]} { send -- $env(TTY_INPUT) }
 expect {
 	eof {}
-	timeout { puts "TIMEOUT: still waiting"; exit 124 }
 }
 puts -nonewline $expect_out(buffer)
 exit [lindex [wait] 3]

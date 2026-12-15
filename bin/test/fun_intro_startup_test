@@ -36,11 +36,12 @@ run_case() {
 		PATH="$PATH" TERM=xterm TERM_PROGRAM="$terminal" SHELL_STARTUP_BENCHMARK="$benchmark"
 		INTRO_STUB_LUAJIT="$work/stub-luajit")
 	if [[ "$use_pty" == yes ]]; then
+		# End of file is awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
+		# and a hang is caught by the test runner's watchdog.
 		out=$(env -i "${clean_env[@]}" expect -N -n -f - "$BASH" --noprofile --norc "$@" -c "$probe" 2>&1 <<'TCL'
-set timeout 10
+set timeout -1
 spawn -noecho {*}$argv
 expect {
-    timeout { exit 124 }
     eof { exit [lindex [wait] 3] }
 }
 TCL

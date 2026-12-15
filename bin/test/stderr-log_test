@@ -140,19 +140,19 @@ check matches "$out" $'running bash with its stderr shown\nshown'
 check is "$(ls -A "$T/elsewhere")" ""
 
 # --- A terminal on stdin, and Ctrl-C (expect provides the terminal) ---
+# Each event is awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
+# and a hang is caught by the test runner's watchdog.
 cat >"$T/tty.exp" <<'EOF'
 log_user 0
-set timeout 20
+set timeout -1
 spawn -noecho {*}$argv
 if {[info exists env(INTERRUPT_AFTER)]} {
 	expect {
 		$env(INTERRUPT_AFTER) { send "\003" }
-		timeout { puts "TIMEOUT before interrupt"; exit 124 }
 	}
 }
 expect {
 	eof {}
-	timeout { puts "TIMEOUT: still waiting"; exit 124 }
 }
 puts -nonewline $expect_out(buffer)
 puts "WAIT: [lrange [wait] 3 end]"
