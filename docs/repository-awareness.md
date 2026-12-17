@@ -47,7 +47,10 @@ commits, 10 minutes for 10–15, and 5 minutes for 16 or more.
 
 The post-commit hook reports current counts and uses the same push checkpoint.
 Git's branch update gate permits up to eight unpushed commits on a branch with
-a cached remote-tracking upstream. It refuses a branch update that would grow
+a cached remote-tracking upstream. It counts commits unreachable from any
+remote-tracking ref. For example, merging ten commits from a fork's upstream
+adds only the new merge commit to the count. A fast-forward to that same
+upstream adds none. The gate refuses a branch update that would grow
 the backlog beyond eight, including a ninth commit. A branch already over the
 limit can still reduce its backlog or replace its tip without increasing it.
 Fetching and pushing can advance the cached upstream. A missing upstream

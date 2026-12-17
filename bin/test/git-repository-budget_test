@@ -161,6 +161,43 @@ output=$("$gate" --run "$real_git" -C "$drift_repo" update-ref refs/heads/main H
 check test "$rc" -eq 0
 check test "$(ahead)" -eq 8
 
+# A fork tracks origin/main, but its other remote already has ten commits.
+# Both a fast-forward and a merge should fit, with only the merge unpublished.
+budget_git() { "$gate" --run "$real_git" -C "$drift_repo" "$@"; }
+drift_git commit -qm "include staged change" || exit 1
+fork_base=$(drift_git rev-parse HEAD)
+drift_git update-ref refs/remotes/origin/main "$fork_base" || exit 1
+published=$fork_base
+for ((n=1; n<=10; n++)); do
+	published=$(drift_git commit-tree 'HEAD^{tree}' -p "$published" -m "published $n") || exit 1
+done
+drift_git update-ref refs/remotes/upstream/main "$published" || exit 1
+output=$(budget_git merge -q --ff-only upstream/main 2>&1); rc=$?
+if ((rc)); then printf '%s\n' "$output" >&2; fi
+check test "$rc" -eq 0
+check test "$(drift_git rev-parse HEAD)" = "$published"
+fork_tip=$(drift_git commit-tree 'HEAD^{tree}' -p "$fork_base" -m fork) || exit 1
+drift_git update-ref refs/heads/main "$fork_tip" || exit 1
+drift_git update-ref refs/remotes/origin/main "$fork_tip" || exit 1
+output=$(budget_git merge -q --no-edit upstream/main 2>&1); rc=$?
+if ((rc)); then printf '%s\n' "$output" >&2; fi
+check test "$rc" -eq 0
+check test "$(ahead)" -eq 11
+check test "$(drift_git rev-list --count HEAD --not --remotes)" -eq 1
+
+# The published history must also be excluded from the current count. Counting
+# it only on the old side would let the ninth local commit through.
+for ((n=2; n<=8; n++)); do
+	output=$(drift_commit -qm "fork $n" --allow-empty 2>&1); rc=$?
+	check test "$rc" -eq 0
+done
+before=$(drift_git rev-parse HEAD)
+output=$(drift_commit -qm "fork nine" --allow-empty 2>&1); rc=$?
+check test "$rc" -ne 0
+check test "${output#*8 unpushed commits}" != "$output"
+check test "${output#*would leave 9 }" != "$output"
+check test "$(drift_git rev-parse HEAD)" = "$before"
+
 # Nix 2.35 fetches a flake input with `git -C CACHE --git-dir . fetch` into a
 # bare mirror at $XDG_CACHE_HOME/nix/gitv3/<nix32> (or ~/.cache/nix/..., and
 # gitv2 before that). One prepared transaction writes every remote head.

@@ -216,19 +216,24 @@ local function run(raw, args)
 	release_lock()
 	return code
 end
+-- A fork can be far ahead of its tracking branch just by following another
+-- remote. Only commits absent from every cached remote count toward the cap.
+local function unpushed(base, tip)
+	return assert(tonumber(get(base,"rev-list","--count",tip,"--not","--remotes")))
+end
 local function backlog_allowed(base, name, upstream, old, new)
 	if not upstream:match("^refs/remotes/") or old==new then return true end
 	local remote,status=capture(extend(base,"rev-parse","--verify","--quiet",upstream.."^{commit}"))
 	if status==1 then return true end -- No cached remote commit to compare.
 	assert(status==0, "cannot resolve cached upstream")
-	remote=assert(remote:match("^(%x+)\n$"), "invalid cached upstream commit")
-	local projected=assert(tonumber(get(base,"rev-list","--count",remote..".."..new)))
+	assert(remote:match("^%x+\n$"), "invalid cached upstream commit")
+	local projected=unpushed(base,new)
 	if projected<=max_unpushed then return true end
-	local current=assert(tonumber(get(base,"rev-list","--count",remote..".."..old)))
+	local current=unpushed(base,old)
 	if projected<=current then return true end
 	io.stderr:write(string.format(
-		"BLOCKED: %s has %d unpushed commits against cached %s; this update would leave %d (limit %d). Run the required checks and push authorized work, or tell the owner what is blocking the push.\n",
-		name:sub(#"refs/heads/"+1),current,upstream:sub(#"refs/remotes/"+1),projected,max_unpushed))
+		"BLOCKED: %s has %d unpushed commits across all cached remotes. This update would leave %d (limit %d). Run the required checks and push authorized work, or tell the owner what is blocking the push.\n",
+		name:sub(#"refs/heads/"+1),current,projected,max_unpushed))
 	return false
 end
 -- Nix fetches flake inputs by running git inside a bare mirror. The mirror lives
