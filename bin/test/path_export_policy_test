@@ -84,6 +84,38 @@ if (( scan_status > 1 )); then
 	exit 2
 fi
 
+# Documentation never runs, so the policy covers code only (owner 2026-12-17).
+# bin/documentation-filter applies the rules that the push gate and the Nix
+# check's source share, so the host and the Nix sandbox scan the same files.
+code_hits() {
+	local hits hit path
+	local -A code=()
+	hits=$(cat)
+	while IFS= read -r path; do
+		code[$path]=1
+	done < <(
+		while IFS= read -r hit; do
+			[ -n "$hit" ] || continue
+			path=${hit%%:*}
+			printf '%s\n' "${path#./}"
+		done <<<"$hits" | LC_ALL=C sort -u | "$repo_root/bin/documentation-filter" --root "$repo_root"
+	)
+	while IFS= read -r hit; do
+		[ -n "$hit" ] || continue
+		path=${hit%%:*}
+		[ -n "${code[${path#./}]:-}" ] && printf '%s\n' "$hit"
+	done <<<"$hits"
+}
+
+((tests++))
+scoped=$(printf '%s\n' "docs/guide.md:3:$export_word PATH=/tmp" "./bin/tool:7:$export_word PATH=/tmp" | code_hits)
+if [[ "$scoped" == "./bin/tool:7:$export_word PATH=/tmp" ]]; then
+	pass 'the scan covers code and skips documentation'
+else
+	fail "documentation scoping kept the wrong hits: $scoped"
+fi
+matches=$(code_hits <<<"$matches")
+
 # The LuaJIT PATH engine's differential oracle is a frozen copy of the pre-port
 # .pathconfig. It never runs during startup, so its one canonical export is not
 # a second construction site; it gets the same one-export allowance and nothing

@@ -1,0 +1,42 @@
+#!/usr/bin/env luajit
+-- Sort repository paths by the shared documentation rules (src/documentation-rules), as the push gate, the code
+-- hash and the Nix check's source do. Prints the paths the checks read, or with --documentation the ones they leave
+-- out.
+local function q(s) return "'"..s:gsub("'","'\\''").."'" end
+local function usage(out)
+	out:write([=[
+Usage: documentation-filter [--documentation] [--root DIR] < PATHS
+
+Reads repository-relative paths, one per line, and prints those that are code:
+anything but documentation, plus documentation a check reads. With
+--documentation it prints the rest, which the checks leave out. Declared test
+inputs come from DIR/.push-test-inputs (DIR defaults to the current directory)
+and, in a Git checkout, from git config pushEvidence.testInput.
+]=])
+end
+local documentation,root=false,'.'
+local i=1
+while i<=#arg do
+	local a=arg[i]
+	if a=='--documentation' then documentation=true
+	elseif a=='--root' and arg[i+1] then root=arg[i+1]; i=i+1
+	elseif a=='-h' or a=='--help' then usage(io.stdout); os.exit(0)
+	else usage(io.stderr); os.exit(2) end
+	i=i+1
+end
+local function fail(message) io.stderr:write('documentation-filter: '..message..'\n'); os.exit(2) end
+package.path=(arg[0]:match('^(.*)/[^/]*$') or '.')..'/src/?.lua;'..package.path
+local loaded,docs=pcall(require,'push_evidence_docs')
+if not loaded then fail('cannot load the documentation rules ('..tostring(docs):match('[^\n]*')..')') end
+docs=docs.new(function(arguments)
+	local p=assert(io.popen('git -C '..q(root)..' '..arguments..' 2>/dev/null; printf "\\0%s" "$?"','r'))
+	local data=p:read('*a'); p:close(); local body,status=data:match('^(.*)%z(%d+)$')
+	return body,tonumber(status)
+end,fail)
+local inputs=io.open(root..'/.push-test-inputs','rb')
+local text=inputs and inputs:read('*a') or ''
+if inputs then inputs:close() end
+local patterns=docs.file_test_input_patterns(text,root..'/.push-test-inputs')
+for path in io.stdin:lines() do
+	if path~='' and docs.excluded(path,patterns)==documentation then print(path) end
+end

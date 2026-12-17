@@ -135,13 +135,19 @@ check test "$rc" != 0
 check test "$(cat "$XDG_STATE_HOME/dotfiles-host-evidence/$during_key")" = pending
 g checkout -q -- flake.nix
 
-# Untracked files must be added or ignored first: Nix tests only tracked files.
+# Untracked documentation, such as a log or a scratch note, neither blocks nor
+# changes the hash.
+clean=$(g rev-parse HEAD)
+clean_hash=$("$gate" --hash "$repo" "$clean")
+printf 'run output\n' >"$repo/run.log"
+printf 'scratch\n' >"$repo/notes.md"
+check test "$(hash_now)" = "$clean_hash"
+command rm -- "$repo/run.log" "$repo/notes.md"
+# Untracked code must be added or ignored first: Nix tests only tracked files.
 printf 'untracked\n' >"$repo/new-file"
 hash_now >/dev/null; rc=$?
 check test "$rc" != 0
-check rg -q 'untracked files' "$work/hash-error"
-clean=$(g rev-parse HEAD)
-clean_hash=$("$gate" --hash "$repo" "$clean")
+check rg -q 'untracked code files are present \(new-file\)' "$work/hash-error"
 clean_key=$("$gate" --key "$repo" "$clean_hash")
 "$gate" --invalidate "$repo" "$clean_hash"
 "$gate" --record "$repo" "$clean_hash" "$clean_key" >"$work/output" 2>&1; rc=$?

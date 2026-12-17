@@ -69,6 +69,16 @@ mapfile -t named < <(
 	rg -N --no-filename --hidden "$doc_path" bin/test bin/src lib |
 	rg -v '^\s*(#|--|//)' | rg -o "$doc_path" | LC_ALL=C sort -u
 )
+# The Nix check's source leaves out documentation no check reads, and names it
+# in DOTFILES_EXCLUDED_DOCUMENTATION. Such a path counts as present here, so a
+# check that reads it still has to declare it.
+declare -A left_out=()
+if [ -n "${DOTFILES_EXCLUDED_DOCUMENTATION:-}" ]; then
+	while IFS= read -r path; do
+		[ -n "$path" ] && left_out[$path]=1
+	done <"$DOTFILES_EXCLUDED_DOCUMENTATION"
+fi
+present() { [ -f "$root/$1" ] || [ -n "${left_out[$1]:-}" ]; }
 declare -A resolved=()
 for mention in "${named[@]}"; do
 	candidate=$mention
@@ -77,10 +87,10 @@ for mention in "${named[@]}"; do
 	done
 	# "$root/docs/x.md" is matched from "root/docs/x.md"; drop leading
 	# components until a file exists, keeping at least one directory.
-	while [ ! -f "$root/$candidate" ] && [ "${candidate#*/}" != "${candidate##*/}" ]; do
+	while ! present "$candidate" && [ "${candidate#*/}" != "${candidate##*/}" ]; do
 		candidate=${candidate#*/}
 	done
-	[ -f "$root/$candidate" ] && [ "${candidate#*/}" != "$candidate" ] || continue
+	present "$candidate" && [ "${candidate#*/}" != "$candidate" ] || continue
 	lower=${candidate,,}
 	case $lower in *test* | *fixture* | *data* | *example*) continue ;; esac
 	[ -n "${resolved[$candidate]:-}" ] && continue

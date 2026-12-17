@@ -82,12 +82,22 @@
             romantic_collation.packages.${system}.default
             printableBinary
           ];
+        # The check's source without the documentation no check reads; the push
+        # gate and host test evidence share its rules (bin/src/documentation-rules).
+        codeSource = import ./nix/code-source.nix { inherit (pkgs) lib; root = ./.; };
       in {
         checks = {
           test = pkgs.stdenv.mkDerivation {
             pname = "dotfiles-test";
             version = "0.1.0";
-            src = ./.;
+            # The repository without the documentation no check reads, so a
+            # documentation edit keeps this derivation and its cached result.
+            src = codeSource.source;
+            # The paths left out, one per line. The check phase compares them
+            # with the push gate's rules, and push-test-inputs_test counts them
+            # as present.
+            excludedDocumentation = pkgs.lib.concatMapStrings (path: path + "\n") codeSource.excludedPaths;
+            passAsFile = [ "excludedDocumentation" ];
             nativeBuildInputs = suiteTools;
             dontConfigure = true;
             dontBuild = true;
@@ -153,6 +163,19 @@
               ''}
 
               cd "$HOME/dotfiles"
+
+              # nix/code-source.nix and the push gate's Lua rules read one rules
+              # file, and must agree on every path: each file the source kept is
+              # code to bin/documentation-filter, and each one it left out is
+              # documentation.
+              export DOTFILES_EXCLUDED_DOCUMENTATION="$excludedDocumentationPath"
+              kept=$(find . \( -type f -o -type l \) -print | sed 's#^\./##' | bin/documentation-filter --documentation)
+              left_out=$(bin/documentation-filter <"$DOTFILES_EXCLUDED_DOCUMENTATION")
+              if [ -n "$kept$left_out" ]; then
+                printf 'nix/code-source.nix and bin/documentation-filter disagree.\nKept documentation:\n%s\nLeft out code:\n%s\n' \
+                  "$kept" "$left_out" >&2
+                exit 1
+              fi
 
               # The unified entry point owns report validation and uses the same
               # strict manifest parser as the later host phase. This internal mode

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# documentation-filter sorts paths by the rules the push gate, the code hash and
+# the Nix check's source share (bin/src/documentation-rules).
+set -u
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+filter="$root/bin/documentation-filter"
+work=$(mktemp -d "${TMPDIR:-/tmp}/documentation-filter.XXXXXXXX") || exit 1
+trap 'command rm -rf -- "$work"' EXIT
+export HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+mkdir -p "$HOME" "$work/tree"
+checks=0 failures=0
+check() { checks=$((checks+1)); if "$@"; then return; fi; printf 'FAIL %s\n' "$*" >&2; failures=$((failures+1)); }
+
+printf '%s\n' \
+	'# Wording a check asserts' \
+	'docs/asserted.md' \
+	'notes/*.org   # every org file directly in notes/' >"$work/tree/.push-test-inputs"
+paths=(
+	README.md docs/guide.MARKDOWN notes.txt run.log docs/x.rst docs/x.adoc docs/x.asciidoc docs/x.mdx plan.org
+	README LICENSE readme .dirtree-state
+	docs/asserted.md notes/today.org
+	bin/test/fixtures/sample.md share/data/words.txt examples/demo.md
+	bin/tool src/main.lua flake.nix Makefile tool.dirtree-state notes/deeper/today.org .push-test-inputs
+)
+documentation=(
+	README.md docs/guide.MARKDOWN notes.txt run.log docs/x.rst docs/x.adoc docs/x.asciidoc docs/x.mdx plan.org
+	README LICENSE readme .dirtree-state notes/deeper/today.org
+)
+expected_documentation=$(printf '%s\n' "${documentation[@]}" | LC_ALL=C sort)
+listed=$(printf '%s\n' "${paths[@]}")
+actual_documentation=$(printf '%s\n' "$listed" | "$filter" --root "$work/tree" --documentation | LC_ALL=C sort)
+actual_code=$(printf '%s\n' "$listed" | "$filter" --root "$work/tree" | LC_ALL=C sort)
+expected_code=$(printf '%s\n' "${paths[@]}" | LC_ALL=C sort | LC_ALL=C comm -23 - <(printf '%s\n' "$expected_documentation"))
+check test "$actual_documentation" = "$expected_documentation"
+check test "$actual_code" = "$expected_code"
+# Every path lands on exactly one side.
+check test "$(printf '%s\n%s\n' "$actual_documentation" "$actual_code" | LC_ALL=C sort)" = "$(printf '%s\n' "${paths[@]}" | LC_ALL=C sort)"
+
+# Without .push-test-inputs, a declared path is documentation again.
+check test "$(printf 'docs/asserted.md\n' | "$filter" --root "$work/home" --documentation)" = docs/asserted.md
+# The default root is the current directory.
+check test "$(cd "$work/tree" && printf 'docs/asserted.md\n' | "$filter" --documentation)" = ''
+
+"$filter" --help >"$work/help" 2>&1; rc=$?
+check test "$rc" = 0
+check rg -q -- '--documentation' "$work/help"
+"$filter" --bogus >"$work/usage" 2>&1 </dev/null; rc=$?
+check test "$rc" = 2
+"$filter" --root >"$work/usage" 2>&1 </dev/null; rc=$?
+check test "$rc" = 2
+
+printf '%s checks, %s failures\n' "$checks" "$failures"
+test "$failures" = 0

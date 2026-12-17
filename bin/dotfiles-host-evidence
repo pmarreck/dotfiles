@@ -31,21 +31,31 @@ local function revision_hash(revision)
 	if not sha then refuse('invalid revision') end
 	return docs.code_hash(sha),sha
 end
--- The content under test is the tracked files as they are now, staged or not. Nix tests only tracked files, so an
--- untracked file must be added or ignored first: the host phase could otherwise pass because of a file the commit
--- lacks. A scratch copy of the index takes the snapshot, so the real index is left alone.
+-- The content under test is the tracked files as they are on disk, staged or not. Nix tests only tracked files, so
+-- an untracked code file must be added or ignored first: the host phase could otherwise pass because of a file the
+-- pushed code lacks, and unstaging a new file would not get around that. Untracked documentation, such as a log or
+-- a scratch note, is outside the code hash and never blocks. A scratch copy of the index takes the snapshot, so
+-- the real index is left alone.
 local function worktree_hash()
-	local status=run('git -C '..q(root)..' status --porcelain --untracked-files=normal')
-	if not status then refuse('cannot inspect the checkout') end
-	if status:match('^%?%?') or status:match('\n%?%?') then
-		refuse('untracked files are present; add or ignore them before testing so the tested content can be recorded')
+	local untracked=run('git -C '..q(root)..' ls-files --others --exclude-standard -z')
+	if not untracked then refuse('cannot list untracked files') end
+	local inputs=io.open(root..'/.push-test-inputs','rb')
+	local patterns=docs.file_test_input_patterns(inputs and inputs:read('*a') or '',root..'/.push-test-inputs')
+	if inputs then inputs:close() end
+	local code={}
+	for path in untracked:gmatch('([^%z]+)') do
+		if not docs.excluded(path,patterns) then code[#code+1]=path end
+	end
+	if #code>0 then
+		refuse('untracked code files are present ('..table.concat(code,', ',1,math.min(#code,5))..
+			(#code>5 and ', ...' or '')..'); add or ignore them before testing so the tested content can be recorded')
 	end
 	local index=run('git -C '..q(root)..' rev-parse --path-format=absolute --git-path index')
 	local scratch=run('mktemp -d "${TMPDIR:-/tmp}/host-evidence.XXXXXXXX"')
 	if not index or not scratch then refuse('cannot prepare a scratch index') end
 	local env='GIT_INDEX_FILE='..q(scratch..'/index')..' '
 	local tree=run('if [ -e '..q(index)..' ]; then cp -- '..q(index)..' '..q(scratch..'/index')..'; fi && '..
-		env..'git -C '..q(root)..' add -A && '..env..'git -C '..q(root)..' write-tree')
+		env..'git -C '..q(root)..' add -u && '..env..'git -C '..q(root)..' write-tree')
 	run('rm -rf -- '..q(scratch))
 	if not tree or not tree:match('^%x+$') then refuse('cannot snapshot the checkout content') end
 	return docs.code_hash(tree)

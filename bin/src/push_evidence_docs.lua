@@ -23,9 +23,21 @@ function M.new(git, fail)
 	-- being classified, so the declaration travels with that tree. A star matches one path component and does not
 	-- cross a slash. A pattern that leaves the tree refuses the push: a missed input would reuse evidence for a tip
 	-- the checks can reject.
-	local doc_extensions={md=true,markdown=true,mdx=true,rst=true,adoc=true,asciidoc=true,org=true}
-	local doc_names={README=true,CHANGELOG=true,CONTRIBUTING=true,LICENSE=true,COPYING=true,NOTICE=true,AUTHORS=true}
-	local doc_exact_names={['.dirtree-state']=true}
+	-- The rules live in documentation-rules beside this module, which nix/code-source.nix also reads.
+	local rules_path=(debug.getinfo(1,'S').source:match('^@(.*)/[^/]*$') or '.')..'/documentation-rules'
+	local doc_extensions,doc_names,doc_exact_names,input_words={},{},{},{}
+	do
+		local f=io.open(rules_path,'rb')
+		if not f then fail('cannot read the documentation rules at '..rules_path) end
+		local sets={extension=doc_extensions,name=doc_names,exact=doc_exact_names}
+		for line in f:read('*a'):gmatch('[^\n]+') do
+			local kind,value=line:match('^(%S+) (%S+)$')
+			if kind=='input-word' then input_words[#input_words+1]=value
+			elseif kind and sets[kind] then sets[kind][value]=true
+			elseif line:match('%S') and not line:match('^#') then fail('unreadable documentation rule: '..line) end
+		end
+		f:close()
+	end
 	local function valid_test_input_pattern(pattern)
 		if pattern=='' or pattern:sub(1,1)=='/' or pattern:find('\\',1,true) or pattern:find('**',1,true) then return false end
 		for component in (pattern..'/'):gmatch('([^/]*)/') do
@@ -78,7 +90,7 @@ function M.new(git, fail)
 	end
 	local function path_names_test_input(path)
 		local lower=path:lower()
-		for _,word in ipairs({'test','fixture','data','example'}) do
+		for _,word in ipairs(input_words) do
 			if lower:find(word,1,true) then return true end
 		end
 		return false
@@ -87,11 +99,21 @@ function M.new(git, fail)
 		local name=path:match('([^/]+)$'); local extension=name:match('%.([^.]+)$')
 		if doc_exact_names[name] then return true end
 		if not extension then return doc_names[name:upper()]==true end
-		extension=extension:lower()
-		if extension=='txt' or doc_extensions[extension] then
+		if doc_extensions[extension:lower()] then
 			return not path_names_test_input(path)
 		end
 		return false
+	end
+	-- Documentation the checks leave out: neither a declared test input nor anything but documentation.
+	local function excluded(path,patterns)
+		return is_documentation(path) and not is_declared_test_input(path,patterns)
+	end
+	-- Test input patterns from .push-test-inputs text on disk, plus this clone's pushEvidence.testInput.
+	local function file_test_input_patterns(text,origin)
+		local patterns={}
+		for _,pattern in ipairs(configured_test_inputs()) do patterns[#patterns+1]=pattern end
+		add_test_input_patterns(text,patterns,origin)
+		return patterns
 	end
 	local function documentation_only(parent,commit)
 		local patterns=test_input_patterns(commit)
@@ -125,7 +147,7 @@ function M.new(git, fail)
 		for entry in listing:gmatch('([^%z]+)') do
 			local path=entry:match('^%d+ %a+ %x+\t(.*)$')
 			if not path then fail('cannot read the tree listing of '..treeish) end
-			if is_declared_test_input(path,patterns) or not is_documentation(path) then kept[#kept+1]=entry end
+			if not excluded(path,patterns) then kept[#kept+1]=entry end
 		end
 		local temp=os.tmpname()
 		local f=io.open(temp,'wb')
@@ -138,7 +160,8 @@ function M.new(git, fail)
 		if hrc~=0 or not hash:match('^%x+$') then fail('cannot hash the code listing of '..treeish) end
 		return hash
 	end
-	return {blob=blob,is_documentation=is_documentation,documentation_only=documentation_only,
+	return {blob=blob,is_documentation=is_documentation,documentation_only=documentation_only,excluded=excluded,
+		file_test_input_patterns=file_test_input_patterns,
 		evidence_commit=evidence_commit,code_hash=code_hash}
 end
 return M

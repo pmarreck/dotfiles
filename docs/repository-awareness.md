@@ -281,8 +281,9 @@ the tracked files as they are, committed or not, without the documentation no
 check reads: the same classifier and `.push-test-inputs` declarations the push
 gate uses (`bin/src/push_evidence_docs.lua`). So the suite runs once, before
 committing, and the push gate accepts that qualification for the commit of the
-same content and for documentation-only commits after it. Untracked files must
-be added or ignored before testing, since Nix tests only tracked files. Raw PATH
+same content and for documentation-only commits after it. Untracked code files
+must be added or ignored before testing, since Nix tests only tracked files;
+untracked documentation, such as a log or a scratch note, never blocks. Raw PATH
 and wrapper ordering are not identity when they report those same runtime
 versions: the code hash already binds repository wrappers, and the system
 profile binds system packages. The key does not evaluate an unused development
@@ -298,10 +299,15 @@ derivations with available successful outputs can therefore reuse results;
 different platforms, source inputs or test definitions still need their own
 results. A cached derivation proves its declared check succeeded, not that its
 author declared a complete suite or preserved every important assertion.
-Source filtering matters: the current dotfiles check uses the entire flake source,
-so even a changed bookkeeping file changes its derivation. A cached-evidence gate
-cannot pretend that result still matches. Source filtering would need its own
-review to exclude only inputs that truly cannot affect the check.
+The dotfiles check builds from `nix/code-source.nix`: the flake source without
+the documentation no check reads (owner 2026-12-17), so a documentation edit
+keeps the check's derivation and its cached result. `bin/src/documentation-rules`
+defines that documentation for every reader: the Nix source, the push gate, the
+code hash and `bin/documentation-filter`. The check phase compares the Nix side
+with the Lua side over every path and fails on any disagreement. A
+documentation file a check reads is declared in `.push-test-inputs`, which
+`push-test-inputs_test` enforces in the sandbox too, and stays in the source.
+The PATH export policy covers code only, since documentation never runs.
 
 References: [Codex hooks](https://learn.chatgpt.com/docs/hooks),
 [Claude Code hooks](https://code.claude.com/docs/en/hooks),
