@@ -1,21 +1,66 @@
 #!/usr/bin/env luajit
--- Additional qualification for the host-only suites excluded from the Nix check.
+-- Additional qualification for the host-only suites excluded from the Nix check. A receipt is keyed by the code
+-- hash of the content tested: its files without the documentation no check reads (src/push_evidence_docs.lua).
+-- So a run before committing covers the commit of that content, and later documentation-only commits keep it.
 local function q(s) return "'"..s:gsub("'","'\\''").."'" end
 local function run(s)
 	local p=assert(io.popen('('..s..') 2>/dev/null; printf "\\0%s" "$?"','r'))
 	local data=p:read('*a'); p:close(); local body,status=data:match('^(.*)%z(%d+)$')
-	if status=='0' then return body:gsub('[\r\n]+$','') end
+	if status=='0' then return (body:gsub('[\r\n]+$','')) end
 end
 local function refuse(s) io.stderr:write('Host test evidence: '..s..'\n'); os.exit(1) end
 local action=arg[1]
-if not ((action=='--key' or action=='--verify' or action=='--invalidate') and #arg==3)
-	and not (action=='--record' and #arg==4) then
-	refuse('usage: dotfiles-host-evidence --key|--verify|--invalidate ROOT REV; --record ROOT REV EXPECTED_KEY')
+local arity={['--hash']={2,3},['--key']={3,3},['--invalidate']={3,3},['--record']={4,4},['--verify']={3,3}}
+local range=arity[action or '']
+if not range or #arg<range[1] or #arg>range[2] then
+	refuse('usage: dotfiles-host-evidence --hash ROOT [REV]; --key|--invalidate ROOT HASH; '..
+		'--record ROOT HASH EXPECTED_KEY; --verify ROOT REV')
 end
 local root=run('git -C '..q(arg[2])..' rev-parse --show-toplevel')
 if not root then refuse('not a Git checkout') end
-local sha=run('git -C '..q(root)..' rev-parse --verify --end-of-options '..q(arg[3]..'^{commit}'))
-if not sha then refuse('invalid revision') end
+package.path=(arg[0]:match('^(.*)/[^/]*$') or '.')..'/src/?.lua;'..package.path
+local loaded,docs=pcall(require,'push_evidence_docs')
+if not loaded then refuse('cannot load the documentation rules ('..tostring(docs):match('[^\n]*')..')') end
+docs=docs.new(function(arguments)
+	local p=assert(io.popen('git -C '..q(root)..' '..arguments..' 2>/dev/null; printf "\\0%s" "$?"','r'))
+	local data=p:read('*a'); p:close(); local body,status=data:match('^(.*)%z(%d+)$')
+	return body,tonumber(status)
+end,refuse)
+local function revision_hash(revision)
+	local sha=run('git -C '..q(root)..' rev-parse --verify --end-of-options '..q(revision..'^{commit}'))
+	if not sha then refuse('invalid revision') end
+	return docs.code_hash(sha),sha
+end
+-- The content under test is the tracked files as they are now, staged or not. Nix tests only tracked files, so an
+-- untracked file must be added or ignored first: the host phase could otherwise pass because of a file the commit
+-- lacks. A scratch copy of the index takes the snapshot, so the real index is left alone.
+local function worktree_hash()
+	local status=run('git -C '..q(root)..' status --porcelain --untracked-files=normal')
+	if not status then refuse('cannot inspect the checkout') end
+	if status:match('^%?%?') or status:match('\n%?%?') then
+		refuse('untracked files are present; add or ignore them before testing so the tested content can be recorded')
+	end
+	local index=run('git -C '..q(root)..' rev-parse --path-format=absolute --git-path index')
+	local scratch=run('mktemp -d "${TMPDIR:-/tmp}/host-evidence.XXXXXXXX"')
+	if not index or not scratch then refuse('cannot prepare a scratch index') end
+	local env='GIT_INDEX_FILE='..q(scratch..'/index')..' '
+	local tree=run('if [ -e '..q(index)..' ]; then cp -- '..q(index)..' '..q(scratch..'/index')..'; fi && '..
+		env..'git -C '..q(root)..' add -A && '..env..'git -C '..q(root)..' write-tree')
+	run('rm -rf -- '..q(scratch))
+	if not tree or not tree:match('^%x+$') then refuse('cannot snapshot the checkout content') end
+	return docs.code_hash(tree)
+end
+if action=='--hash' then
+	print(arg[3] and (revision_hash(arg[3])) or worktree_hash())
+	os.exit(0)
+end
+local hash,sha
+if action=='--verify' then
+	hash,sha=revision_hash(arg[3])
+else
+	hash=arg[3]
+	if not hash:match('^%x+$') then refuse('invalid code hash: '..hash) end
+end
 local osname=({Linux='linux',OSX='darwin'})[jit.os]
 local arch=({x64='x86_64',arm64='aarch64'})[jit.arch]
 if not osname or not arch then refuse('unsupported Nix host platform') end
@@ -34,7 +79,7 @@ local runtimes=table.concat({
 },'\n')
 local kernel=run('uname -a'); if not kernel then refuse('cannot identify host kernel') end
 local profile=run('readlink -f /run/current-system') or ''
-local identity=table.concat({'host-tests-v6',root,sha,osname,arch,runtimes,kernel,profile},'\n')
+local identity=table.concat({'host-tests-v7',root,hash,osname,arch,runtimes,kernel,profile},'\n')
 local key=run('printf %s '..q(identity)..' | git hash-object --stdin'); if not key then refuse('cannot hash test identity') end
 if action=='--key' then print(key); os.exit(0) end
 local directory=(os.getenv('XDG_STATE_HOME') or (assert(os.getenv('HOME'))..'/.local/state'))..'/dotfiles-host-evidence'
@@ -42,11 +87,6 @@ local receipt=directory..'/'..key
 local function read_receipt()
 	local f=io.open(receipt,'rb'); local data=f and f:read('*a'); if f then f:close() end
 	return data
-end
-local function require_clean()
-	local status=run('git -C '..q(root)..' status --porcelain --untracked-files=normal')
-	if status==nil then refuse('cannot inspect checkout cleanliness') end
-	if status~='' then refuse('checkout is dirty; committed host evidence is forbidden') end
 end
 local function write_receipt(value)
 	if not run('mkdir -p '..q(directory)) then refuse('cannot create evidence directory') end
@@ -58,17 +98,18 @@ local function write_receipt(value)
 end
 if action=='--verify' then
 	if read_receipt()~='valid-pass\n' then
-		refuse('missing matching supplemental host result for '..sha..'. No tests were run. In the clean checkout of that revision, run ./test explicitly.')
+		refuse('missing matching supplemental host result for '..sha..' (code hash '..hash..'). No tests were run. '..
+			'Run ./test on that content, before or after committing it.')
 	end
 	io.stderr:write('Host test evidence: matching supplemental result for '..sha..'.\n')
 	os.exit(0)
 end
-require_clean()
 if action=='--invalidate' then
 	write_receipt('pending\n')
 	os.exit(0)
 end
-if arg[4]~=key then refuse('runtime or commit identity changed during testing') end
+if arg[4]~=key then refuse('runtime identity changed during testing') end
+if worktree_hash()~=hash then refuse('the checkout content changed during testing; run ./test again') end
 if read_receipt()~='pending\n' then refuse('no invalidated receipt exists for this test run') end
 write_receipt('valid-pass\n')
-io.stderr:write('Host test evidence: recorded supplemental result for '..sha..'.\n')
+io.stderr:write('Host test evidence: recorded supplemental result for code hash '..hash..'.\n')

@@ -12,8 +12,12 @@ usage() {
 Usage: ./test
 
 Build or reuse the hermetic Nix check, then run only the supplemental host
-checks declared in bin/test/NOT_HERMETIC. A clean committed run records the
-host evidence required by the read-only pre-push gate.
+checks declared in bin/test/NOT_HERMETIC. A passing run records host evidence
+for the code hash of the tested content: the tracked files as they are, minus
+documentation no check reads. Run it before committing; the read-only
+pre-push gate accepts that evidence for any commit with the same code hash,
+including later documentation-only commits. Untracked files must be added or
+ignored first, and the content must not change while the tests run.
 
 ./test --inventory prints the test-file count and the hash the Nix evidence
 must match.
@@ -276,27 +280,18 @@ host_system() {
 
 run_complete() {
 	local total_start build_start build_end host_start host_end total_end
-	local checkout_status='' commit='' evidence_key='' system nix_output nix_status
-	local code_commit='' code_commit_key=''
+	local evidence_hash='' evidence_key='' system nix_output nix_status
 	local nix_result='' output_path='' extra_output=false current_manifest_hash minimum combined
 
 	total_start=$(now_ns) || return 1
-	if git -C "$repo_root" rev-parse --verify HEAD >/dev/null 2>&1; then
-		checkout_status=$(git -C "$repo_root" status --porcelain --untracked-files=normal) || return 1
-		if [[ -z "$checkout_status" ]]; then
-			commit=$(git -C "$repo_root" rev-parse HEAD) || return 1
-			evidence_key=$("$evidence_command" --key "$repo_root" "$commit") || return 1
-			"$evidence_command" --invalidate "$repo_root" "$commit" || return 1
-			# A tip that changes only documentation since its last code commit reuses that commit's evidence when
-			# pushed (git-push-evidence --evidence-commit). This run tests the same code, so it records that commit too.
-			code_commit=$("$repo_root/bin/git-push-evidence" --evidence-commit "$commit" </dev/null) || return 1
-			if [[ "$code_commit" != "$commit" ]]; then
-				code_commit_key=$("$evidence_command" --key "$repo_root" "$code_commit") || return 1
-				"$evidence_command" --invalidate "$repo_root" "$code_commit" || return 1
-			fi
-		else
-			printf 'test: dirty checkout; tests will run but cannot record committed host evidence.\n' >&2
-		fi
+	# Evidence is keyed by the code hash of the content tested, committed or not, so testing before committing
+	# covers the commit. dotfiles-host-evidence says why when it cannot take the hash, such as untracked files.
+	if evidence_hash=$("$evidence_command" --hash "$repo_root"); then
+		evidence_key=$("$evidence_command" --key "$repo_root" "$evidence_hash") || return 1
+		"$evidence_command" --invalidate "$repo_root" "$evidence_hash" || return 1
+	else
+		evidence_hash=''
+		printf 'test: tests will run but cannot record host evidence for this content.\n' >&2
 	fi
 
 	system=$(host_system) || {
@@ -347,10 +342,7 @@ run_complete() {
 	fi
 
 	if [[ -n "$evidence_key" ]]; then
-		"$evidence_command" --record "$repo_root" "$commit" "$evidence_key" || return 1
-	fi
-	if [[ -n "$code_commit_key" ]]; then
-		"$evidence_command" --record "$repo_root" "$code_commit" "$code_commit_key" || return 1
+		"$evidence_command" --record "$repo_root" "$evidence_hash" "$evidence_key" || return 1
 	fi
 	total_end=$(now_ns) || return 1
 	printf 'Nix setup/build: %s\n' "$(format_ns "$((build_end - build_start))")"

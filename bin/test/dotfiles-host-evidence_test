@@ -4,15 +4,21 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/host-evidence.XXXXXXXX") || exit 1
 trap 'command rm -rf -- "$work"' EXIT
 export HOME="$work/home" XDG_STATE_HOME="$work/state" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-mkdir -p "$HOME" "$work/repo" "$work/bin"
-git -C "$work/repo" init -q
-git -C "$work/repo" config core.hooksPath /dev/null
-git -C "$work/repo" config user.name Test
-git -C "$work/repo" config user.email test@example.invalid
-printf 'source\n' > "$work/repo/flake.nix"
-git -C "$work/repo" add .
-git -C "$work/repo" commit -qm initial > "$work/commit.log" 2>&1 || exit 1
-first=$(git -C "$work/repo" rev-parse HEAD)
+repo="$work/repo"
+mkdir -p "$HOME" "$repo/docs" "$work/bin"
+g() { git -C "$repo" "$@"; }
+g init -q
+g config core.hooksPath /dev/null
+g config user.name Test
+g config user.email test@example.invalid
+printf 'source\n' >"$repo/flake.nix"
+printf 'Read me\n' >"$repo/README.md"
+printf 'Guide\n' >"$repo/docs/guide.md"
+printf 'Wording a test asserts\n' >"$repo/docs/asserted.md"
+printf 'docs/asserted.md\n' >"$repo/.push-test-inputs"
+g add .
+g commit -qm initial >"$work/commit.log" 2>&1 || exit 1
+first=$(g rev-parse HEAD)
 # shellcheck disable=SC2016 # Generated adapter expands these at runtime.
 printf '#!%s\nif [[ $1 == eval ]]; then printf "%%s" "${FAKE_SHELL_DRV:-/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shell.drv}"; exit; fi\nif [[ $1 == --version ]]; then printf "%%s\\n" "${FAKE_NIX_VERSION:-nix fixture 1}"; exit; fi\nexit 99\n' "$BASH" > "$work/bin/nix"
 chmod +x "$work/bin/nix"
@@ -20,25 +26,63 @@ PATH="$work/bin:$PATH"
 gate="$root/bin/dotfiles-host-evidence"
 checks=0 failures=0
 check() { checks=$((checks+1)); if "$@"; then return; fi; printf 'FAIL %s\n' "$*" >&2; failures=$((failures+1)); }
-key=$("$gate" --key "$work/repo" "$first" 2> "$work/error"); rc=$?
+hash_now() { "$gate" --hash "$repo" 2>"$work/hash-error"; }
+# Record a passing run for the checkout as it is now, as ./test does.
+record_now() {
+	local hash key
+	hash=$(hash_now) || return 1
+	key=$("$gate" --key "$repo" "$hash") || return 1
+	"$gate" --invalidate "$repo" "$hash" || return 1
+	"$gate" --record "$repo" "$hash" "$key" 2>"$work/record-error"
+}
+verify() { "$gate" --verify "$repo" "$1" >"$work/output" 2>&1; }
+
+# The code hash covers code and declared test inputs, and leaves other documentation out.
+first_hash=$("$gate" --hash "$repo" "$first"); rc=$?
+check test "$rc" = 0
+check test "${#first_hash}" = 40
+check test "$(hash_now)" = "$first_hash"
+printf 'More\n' >>"$repo/README.md"
+printf 'More\n' >>"$repo/docs/guide.md"
+check test "$(hash_now)" = "$first_hash"
+printf 'More\n' >>"$repo/docs/asserted.md"
+check test "$(hash_now)" != "$first_hash"
+g checkout -q -- docs/asserted.md
+printf 'changed\n' >>"$repo/flake.nix"
+check test "$(hash_now)" != "$first_hash"
+g checkout -q -- flake.nix README.md docs/guide.md
+check test "$(hash_now)" = "$first_hash"
+# Taking the hash leaves the real index alone.
+printf 'staged\n' >>"$repo/flake.nix"
+g add flake.nix
+printf 'unstaged\n' >>"$repo/flake.nix"
+before=$(g status --porcelain)
+staged=$(g diff --cached)
+hash_now >/dev/null
+check test "$(g status --porcelain)" = "$before"
+check test "$(g diff --cached)" = "$staged"
+g reset -q
+g checkout -q -- flake.nix
+
+# A receipt is pending until a run records it, and a wrong key never records.
+key=$("$gate" --key "$repo" "$first_hash" 2>"$work/error"); rc=$?
 check test "$rc" = 0
 check test "${#key}" = 40
-"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+verify "$first"; rc=$?
 check test "$rc" != 0
-"$gate" --invalidate "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+"$gate" --invalidate "$repo" "$first_hash" >"$work/output" 2>&1; rc=$?
 check test "$rc" = 0
 check test "$(cat "$XDG_STATE_HOME/dotfiles-host-evidence/$key")" = pending
-"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+verify "$first"; rc=$?
 check test "$rc" != 0
-"$gate" --record "$work/repo" "$first" wrong-key >"$work/output" 2>&1; rc=$?
+"$gate" --record "$repo" "$first_hash" wrong-key >"$work/output" 2>&1; rc=$?
 check test "$rc" != 0
-"$gate" --record "$work/repo" "$first" "$key" >"$work/output" 2>&1; rc=$?
+"$gate" --record "$repo" "$first_hash" "$key" >"$work/output" 2>&1; rc=$?
 check test "$rc" = 0
-"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+verify "$first"; rc=$?
 check test "$rc" = 0
 mkdir -p "$work/empty-path-prefix"
-PATH="$work/empty-path-prefix:$PATH" \
-	"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+PATH="$work/empty-path-prefix:$PATH" verify "$first"; rc=$?
 check test "$rc" = 0
 native_git=''
 while IFS= read -r candidate; do
@@ -49,28 +93,67 @@ done < <(type -a -p git)
 mkdir -p "$work/alternate-git"
 printf '#!%s\nexec %q "$@"\n' "$BASH" "$native_git" >"$work/alternate-git/git"
 chmod +x "$work/alternate-git/git"
-PATH="$work/alternate-git:$PATH" \
-	"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+PATH="$work/alternate-git:$PATH" verify "$first"; rc=$?
 check test "$rc" = 0
 resolved_bash=$(command -v bash)
 mkdir -p "$work/alternate-bash"
 printf '#!%s\nexec %q "$@"\n' "$BASH" "$resolved_bash" >"$work/alternate-bash/bash"
 chmod +x "$work/alternate-bash/bash"
-PATH="$work/alternate-bash:$PATH" \
-	"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+PATH="$work/alternate-bash:$PATH" verify "$first"; rc=$?
 check test "$rc" = 0
-FAKE_NIX_VERSION='nix fixture 2' \
-	"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+FAKE_NIX_VERSION='nix fixture 2' verify "$first"; rc=$?
 check test "$rc" != 0
-git -C "$work/repo" commit -qm second --allow-empty > "$work/commit.log" 2>&1 || exit 1
-"$gate" --verify "$work/repo" HEAD >"$work/output" 2>&1; rc=$?
+
+# Testing before committing covers the commit of that content.
+printf 'next\n' >>"$repo/flake.nix"
+record_now; rc=$?
+check test "$rc" = 0
+g commit -qam next
+next=$(g rev-parse HEAD)
+verify "$next"; rc=$?
+check test "$rc" = 0
+# A documentation-only commit after it keeps that evidence; a code commit does not.
+printf 'Docs\n' >>"$repo/README.md"
+g commit -qam docs
+verify HEAD; rc=$?
+check test "$rc" = 0
+printf 'code\n' >>"$repo/flake.nix"
+g commit -qam code
+verify HEAD; rc=$?
 check test "$rc" != 0
+output=$(cat "$work/output")
+check test "${output#*before or after committing}" != "$output"
+
+# Content that changes while the tests run is not recorded.
+printf 'during\n' >>"$repo/flake.nix"
+during=$(hash_now)
+during_key=$("$gate" --key "$repo" "$during")
+"$gate" --invalidate "$repo" "$during"
+printf 'more\n' >>"$repo/flake.nix"
+"$gate" --record "$repo" "$during" "$during_key" >"$work/output" 2>&1; rc=$?
+check test "$rc" != 0
+check test "$(cat "$XDG_STATE_HOME/dotfiles-host-evidence/$during_key")" = pending
+g checkout -q -- flake.nix
+
+# Untracked files must be added or ignored first: Nix tests only tracked files.
+printf 'untracked\n' >"$repo/new-file"
+hash_now >/dev/null; rc=$?
+check test "$rc" != 0
+check rg -q 'untracked files' "$work/hash-error"
+clean=$(g rev-parse HEAD)
+clean_hash=$("$gate" --hash "$repo" "$clean")
+clean_key=$("$gate" --key "$repo" "$clean_hash")
+"$gate" --invalidate "$repo" "$clean_hash"
+"$gate" --record "$repo" "$clean_hash" "$clean_key" >"$work/output" 2>&1; rc=$?
+check test "$rc" != 0
+command rm -- "$repo/new-file"
+printf 'new-file\n' >"$repo/.git/info/exclude"
+printf 'ignored\n' >"$repo/new-file"
+check test "$(hash_now)" = "$clean_hash"
+
+# A receipt in any other state never verifies.
 printf 'failed\n' > "$XDG_STATE_HOME/dotfiles-host-evidence/$key"
-"$gate" --verify "$work/repo" "$first" >"$work/output" 2>&1; rc=$?
+verify "$first"; rc=$?
 check test "$rc" != 0
-printf 'dirty\n' >"$work/repo/untracked"
-"$gate" --invalidate "$work/repo" "$first" >"$work/dirty-output" 2>&1; rc=$?
-check test "$rc" != 0
-command rm -- "$work/repo/untracked"
 printf '%s checks, %s failures\n' "$checks" "$failures"
 test "$failures" = 0

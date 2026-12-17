@@ -25,8 +25,6 @@ host_log="$WORK/host-evidence-argv"
 {
 	printf '#!%s\n' "$BASH"
 	# shellcheck disable=SC2016 # Generated adapter expands this at runtime.
-	printf 'if [ "${1:-}" = --evidence-commit ]; then printf "%%s\\n" "${EVIDENCE_BASE:-$2}"; exit 0; fi\n'
-	# shellcheck disable=SC2016 # Generated adapter expands this at runtime.
 	printf 'cat > "$PUSH_EVIDENCE_LOG"\n'
 	# shellcheck disable=SC2016 # Generated adapter expands this at runtime.
 	printf 'exit "${PUSH_EVIDENCE_STATUS:-0}"\n'
@@ -98,12 +96,13 @@ fi
 
 ((tests++))
 rm -f "$_marker" "$push_log" "$host_log"
-_base=3333333333333333333333333333333333333333
-rc=$(EVIDENCE_BASE="$_base" _hook_gate "$_diff" "$_same")
-if [ "$rc" = 0 ] && [ "$(cat "$host_log")" = "--verify $hook_root $_base" ]; then
-	ok "a documentation-only tip verifies host evidence for its last code commit"
+# Host evidence is keyed by each tip's own code hash, so the gate asks about the
+# tip itself and refuses the push with the evidence command's status.
+rc=$(HOST_EVIDENCE_STATUS=23 _hook_gate "$_diff" "$_same")
+if [ "$rc" = 23 ] && [ ! -e "$_marker" ] && [ "$(cat "$host_log")" = "--verify $hook_root $_diff" ]; then
+	ok "missing host evidence for the tip refuses the push without running tests"
 else
-	bad "host evidence ignored the documentation-only evidence commit" "exit=$rc" "$(cat "$host_log" 2>/dev/null)"
+	bad "missing host evidence did not refuse the push" "exit=$rc" "$(cat "$host_log" 2>/dev/null)"
 fi
 
 # ── Legacy explicit-check mode delegates to the one complete entry point ─────

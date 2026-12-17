@@ -273,15 +273,22 @@ removed from child environments; child output that happens to begin with
 reports Nix setup/build time, the hermetic execution time carried by the cached
 result, supplemental host execution time and total wall time separately.
 
-A clean successful `./test` records a host qualification under
+A successful `./test` records a host qualification under
 `$XDG_STATE_HOME/dotfiles-host-evidence` (with the usual HOME fallback), keyed by
-repository, exact commit, kernel, system profile, and the Bash, Nix, Git and
-LuaJIT versions used by the host phase. Raw PATH and wrapper ordering are not
-identity when they report those same runtime versions: the exact commit already
-binds repository wrappers, and the system profile binds system packages. The
-key does not evaluate an unused development shell. A real rerun invalidates the old
-qualification before testing; failure leaves it invalid. Checkout/runtime
-changes prevent recording success. Injected
+repository, the code hash of the tested content, kernel, system profile, and the
+Bash, Nix, Git and LuaJIT versions used by the host phase. The code hash covers
+the tracked files as they are, committed or not, without the documentation no
+check reads: the same classifier and `.push-test-inputs` declarations the push
+gate uses (`bin/src/push_evidence_docs.lua`). So the suite runs once, before
+committing, and the push gate accepts that qualification for the commit of the
+same content and for documentation-only commits after it. Untracked files must
+be added or ignored before testing, since Nix tests only tracked files. Raw PATH
+and wrapper ordering are not identity when they report those same runtime
+versions: the code hash already binds repository wrappers, and the system
+profile binds system packages. The key does not evaluate an unused development
+shell. A real rerun invalidates the old qualification before testing; failure
+leaves it invalid. A change to the content or runtime during the run prevents
+recording success. Injected
 test runners never create qualifications. These local receipts are writable
 accident-prevention records, not signatures or proof that arbitrary host state
 has remained unchanged. The reproducible Nix check remains independently required.

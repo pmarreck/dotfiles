@@ -76,22 +76,21 @@ chmod +x "$repo/bin/run_test_suite"
 printf '#!%s\n' "$BASH" >"$repo/bin/dotfiles-host-evidence"
 cat >>"$repo/bin/dotfiles-host-evidence" <<'EOF'
 printf '%s\n' "$*" >>"$TEST_EVIDENCE_LOG"
+# --hash stands for the code hash of the checkout; TEST_HASH_REFUSAL makes it refuse with that reason.
 case "$1" in
+	--hash)
+		if [[ -n "${TEST_HASH_REFUSAL:-}" ]]; then
+			printf 'Host test evidence: %s\n' "$TEST_HASH_REFUSAL" >&2
+			exit 1
+		fi
+		printf 'fixture-hash\n'
+		;;
 	--key) printf 'fixture-key\n' ;;
 	--invalidate|--record|--verify) ;;
 	*) exit 2 ;;
 esac
 EOF
 chmod +x "$repo/bin/dotfiles-host-evidence"
-
-# --evidence-commit names the commit whose evidence covers a tip: the tip itself unless TEST_CODE_COMMIT says
-# the tip changes only documentation since that commit.
-printf '#!%s\n' "$BASH" >"$repo/bin/git-push-evidence"
-cat >>"$repo/bin/git-push-evidence" <<'EOF'
-[[ $1 == --evidence-commit && $# == 2 ]] || exit 2
-printf '%s\n' "${TEST_CODE_COMMIT:-$2}"
-EOF
-chmod +x "$repo/bin/git-push-evidence"
 
 printf '#!%s\n' "$BASH" >"$adapters/nix"
 cat >>"$adapters/nix" <<'EOF'
@@ -183,32 +182,32 @@ case "$(uname -s)/$(uname -m)" in
 esac
 check rg -F -q -x -- "$repo#$expected_check" "$TEST_NIX_LOG"
 check test "$(tr '\n' ' ' <"$TEST_RUNNER_LOG")" = "--manifest $repo/bin/test/NOT_HERMETIC "
-check rg -q '^--key ' "$TEST_EVIDENCE_LOG"
-check rg -q '^--invalidate ' "$TEST_EVIDENCE_LOG"
-check rg -q '^--record .* fixture-key$' "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--hash $repo" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--key $repo fixture-hash" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--invalidate $repo fixture-hash" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--record $repo fixture-hash fixture-key" "$TEST_EVIDENCE_LOG"
 check test "$(git -C "$repo" status --porcelain)" = ''
 check test "${output#*Nix setup/build:}" != "$output"
 check test "${output#*Hermetic execution evidence:}" != "$output"
 check test "${output#*Supplemental host execution:}" != "$output"
 check test "${output#*All 5 test files passed.}" != "$output"
 
-# Every run so far tested a tip that is its own evidence commit, so only that commit was recorded.
+# Evidence is keyed by the code hash taken before the run, and recorded once after it passes.
 check test "$(rg -c '^--record ' "$TEST_EVIDENCE_LOG")" = 1
-# At a tip that changes only documentation since a code commit, the run records that commit as well.
-code_commit=$(git -C "$repo" rev-parse HEAD)
+# Uncommitted changes to tracked files are tested content like any other. The run records their code hash, so
+# testing before committing covers the commit.
 printf 'Guide\n' >"$repo/guide.md"
 git -C "$repo" add guide.md
-git -C "$repo" commit -qm docs-only
-docs_commit=$(git -C "$repo" rev-parse HEAD)
-TEST_CODE_COMMIT=$code_commit run_default
+run_default
 check test "$rc" = 0
-check rg -F -x -q -- "--invalidate $repo $code_commit" "$TEST_EVIDENCE_LOG"
-check rg -F -x -q -- "--record $repo $docs_commit fixture-key" "$TEST_EVIDENCE_LOG"
-check rg -F -x -q -- "--record $repo $code_commit fixture-key" "$TEST_EVIDENCE_LOG"
-# A failing run records neither, and the code commit's earlier evidence is invalidated with the tip's.
-TEST_CODE_COMMIT=$code_commit HOST_RUNNER_STATUS=7 run_default
+check rg -F -x -q -- "--hash $repo" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--record $repo fixture-hash fixture-key" "$TEST_EVIDENCE_LOG"
+check test "${output#*cannot record}" = "$output"
+git -C "$repo" commit -qm guide
+# A failing run invalidates the hash's evidence and records nothing.
+HOST_RUNNER_STATUS=7 run_default
 check test "$rc" != 0
-check rg -F -x -q -- "--invalidate $repo $code_commit" "$TEST_EVIDENCE_LOG"
+check rg -F -x -q -- "--invalidate $repo fixture-hash" "$TEST_EVIDENCE_LOG"
 check no_recorded_evidence
 
 HOST_RUNNER_STATUS=7 run_default
@@ -243,12 +242,13 @@ printf '5\n' >"$repo/bin/test/MIN_TEST_COUNT"
 git -C "$repo" add bin/test/MIN_TEST_COUNT
 git -C "$repo" commit -qm restore-floor
 
-printf 'dirty\n' >"$repo/dirty-marker"
-run_default
+# When the hash cannot be taken, such as with untracked files, the tests still run but record nothing, and the
+# reason is shown.
+TEST_HASH_REFUSAL='untracked files are present' run_default
 check test "$rc" = 0
-check test ! -s "$TEST_EVIDENCE_LOG"
-check test "${output#*cannot record committed host evidence}" != "$output"
-command rm -- "$repo/dirty-marker"
+check test "$(cat "$TEST_EVIDENCE_LOG")" = "--hash $repo"
+check test "${output#*untracked files are present}" != "$output"
+check test "${output#*cannot record host evidence for this content}" != "$output"
 
 write_nix_result 1
 run_default
