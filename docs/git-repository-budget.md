@@ -52,7 +52,9 @@ are checked before native Git can create their directories or branches.
 
 Git can write the index and working tree before asking the reference hook
 to move a branch. Under the same lock, the wrapper checks explicit branch
-creation with `switch -c` and `checkout -b` and the unpublished commit count
+creation with `switch -c` and `checkout -b`, the branches Git creates itself
+(`switch NAME` guessed from a remote-only branch, and `--track` or
+`--no-track` with a remote branch) and the unpublished commit count
 for a single-target fast-forward merge before starting Git. The hook still
 checks the actual transaction. If a command reaches a late refusal, inspect
 `git status`, `git diff` and `git diff --cached` before committing. Preserve

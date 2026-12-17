@@ -205,6 +205,10 @@ printf 'other branch\n' > "$drift_repo/change.txt"
 drift_git commit -qam other || exit 1
 drift_git switch -q main || exit 1
 for name in b2 b3 b4; do drift_git branch "$name" || exit 1; done
+# A remote-only branch with the other tree. Its parent is already published,
+# so it changes no unpushed count below.
+guessed=$(drift_git commit-tree 'other^{tree}' -p "$fork_base" -m guessed) || exit 1
+drift_git update-ref refs/remotes/origin/guessed "$guessed" || exit 1
 check_refusal() {
 	local message=$1
 	shift
@@ -224,6 +228,15 @@ check_refusal 'local branches' switch --create=sixth other
 check_refusal 'local branches' checkout -b sixth other
 check_refusal 'local branches' checkout -B sixth other
 check_refusal 'local branches' -c 'alias.new=switch -qc' new sixth other
+# Git creates these branches itself: by guessing from a remote-only name, and
+# from the remote name with --track or --no-track.
+check_refusal 'local branches' switch guessed
+check_refusal 'local branches' checkout guessed
+check_refusal 'local branches' checkout guessed --
+check_refusal 'local branches' switch --track origin/guessed
+check_refusal 'local branches' switch --track=direct origin/guessed
+check_refusal 'local branches' checkout --no-track origin/guessed
+check_refusal 'local branches' checkout -qt refs/remotes/origin/guessed
 check_refusal 'would leave 9' merge --ff-only other
 check_refusal 'would leave 9' merge -m 'sync topic' --ff-only other
 check_refusal 'would leave 9' merge other
@@ -254,6 +267,21 @@ output=$(budget_git switch -C b2 other 2>&1); rc=$?
 check test "$rc" -eq 0
 check test "$(drift_git branch --show-current)" = b2
 check test "$(cat "$drift_repo/change.txt")" = 'other branch'
+# At the cap, switching to an existing branch, detaching at a remote branch
+# and restoring a file all still work.
+output=$(budget_git switch main 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(drift_git branch --show-current)" = main
+output=$(budget_git switch -d origin/guessed 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(drift_git rev-parse HEAD)" = "$guessed"
+output=$(budget_git switch main 2>&1); rc=$?
+check test "$rc" -eq 0
+printf 'scribble\n' > "$drift_repo/change.txt"
+output=$(budget_git checkout change.txt 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(cat "$drift_repo/change.txt")" = 'pending change'
+check test "$(drift_git for-each-ref refs/heads | wc -l)" -eq 5
 
 # Nix 2.35 fetches a flake input with `git -C CACHE --git-dir . fetch` into a
 # bare mirror at $XDG_CACHE_HOME/nix/gitv3/<nix32> (or ~/.cache/nix/..., and

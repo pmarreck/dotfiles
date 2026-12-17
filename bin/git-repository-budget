@@ -255,6 +255,36 @@ local function creation_name(command)
 		end
 	end
 end
+-- Git also creates a branch without -c or -b. --track and --no-track name it
+-- after a remote-tracking operand. A lone operand that is no commit but names
+-- a configured remote's branch is Git's guess, for both switch and checkout.
+local function implicit_name(base, command)
+	local operands, track = {}, false
+	for i=2,#command do
+		local a=command[i]
+		if a=="--" then if i<#command then return end; break end -- Paths: checkout restores files.
+		if a=="--detach" or a=="--no-guess" or a:match("^%-%a*d") then return end
+		if a=="--track" or a=="--no-track" or a:match("^%-%-track=") or a:match("^%-%a*t") then track=true
+		elseif a:sub(1,1)~="-" then operands[#operands+1]=a end
+	end
+	local operand=operands[1]
+	if not operand then return end
+	if track then return operand:gsub("^refs/",""):gsub("^remotes/",""):match("^[^/]+/(.+)$") end
+	if #operands~=1 or operand:find("[*?[]") then return end -- Git guesses only a literal lone name.
+	local candidates={}
+	for ref in get(base,"for-each-ref","--format=%(refname)","refs/heads/"..operand,"refs/remotes/**/"..operand):gmatch("[^\n]+") do
+		if ref=="refs/heads/"..operand then return end -- An existing branch.
+		if ref:sub(1,13)=="refs/remotes/" and ref:sub(-#operand-1)=="/"..operand then
+			candidates[#candidates+1]=ref:sub(14,-#operand-2)
+		end
+	end
+	if #candidates==0 then return end
+	local _,resolved=capture(extend(base,"rev-parse","--verify","--quiet","--end-of-options",operand.."^{commit}"))
+	if resolved==0 then return end -- A tag or other commit: Git detaches or refuses.
+	local configured={}
+	for remote in get(base,"remote"):gmatch("[^\n]+") do configured[remote]=true end
+	for _,remote in ipairs(candidates) do if configured[remote] then return operand end end
+end
 local merge_value={
 	["-m"]=true, ["--message"]=true, ["-F"]=true, ["--file"]=true,
 	["-s"]=true, ["--strategy"]=true, ["-X"]=true, ["--strategy-option"]=true,
@@ -277,7 +307,7 @@ local function merge_target(command)
 end
 checkout_allowed=function(base,command)
 	if command[1]=="switch" or command[1]=="checkout" then
-		local name=creation_name(command)
+		local name=creation_name(command) or implicit_name(base,command)
 		if not name then return true end
 		local existing,count=heads(base)
 		if existing["refs/heads/"..name] then return true end
