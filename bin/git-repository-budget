@@ -58,7 +58,7 @@ local function notice(kind, count, maximum, predicted)
 	end
 end
 local function refuse(kind, current, projected, maximum)
-	io.stderr:write(string.format("BLOCKED: %s would grow from %d to %d; maximum is %d per shared repository. Wrap up branch/worktree work, merge or preserve its results, then retire unneeded branches/worktrees first. No work was removed.\n", kind, current, projected, maximum))
+	io.stderr:write(string.format("BLOCKED: %s would grow from %d to %d; maximum is %d per shared repository. Wrap up branch/worktree work, merge or preserve its results, then retire unneeded branches/worktrees first.\n", kind, current, projected, maximum))
 	return 1
 end
 local function heads(base)
@@ -124,6 +124,7 @@ local reads = {status=true, diff=true, log=true, show=true, config=true, version
 	help=true, ["rev-parse"]=true, ["for-each-ref"]=true, ["cat-file"]=true,
 	["ls-files"]=true, ["show-ref"]=true, ["rev-list"]=true, ["merge-base"]=true,
 	add=true, init=true, clone=true}
+local checkout_allowed
 local function run(raw, args)
 	local original=extend({raw}, unpack(args))
 	local base, command=prefix(raw,args)
@@ -165,6 +166,7 @@ local function run(raw, args)
 		assert(ffi.C.setenv("GIT_REPOSITORY_BUDGET_LOCK",ffi.C.getpid()..":"..fd..":"..lock_path,1)==0)
 	end
 	assert(ffi.C.setenv("GIT_REPOSITORY_BUDGET_GIT",raw,1)==0)
+	if not checkout_allowed(base,command) then release_lock(); return 1 end
 	-- Preserve all existing hooks while interposing the reference check even
 	-- when the repository has a custom core.hooksPath. The override is per call.
 	local directory=assert(arg[0]:match("^(.*)/[^/]+$"),"cannot locate budget hook adapter")
@@ -235,6 +237,66 @@ local function backlog_allowed(base, name, upstream, old, new)
 		"BLOCKED: %s has %d unpushed commits across all cached remotes. This update would leave %d (limit %d). Run the required checks and push authorized work, or tell the owner what is blocking the push.\n",
 		name:sub(#"refs/heads/"+1),current,projected,max_unpushed))
 	return false
+end
+-- Git may write the index and working tree before requesting a ref update.
+-- Check explicit branch creation and single-target fast-forwards under the
+-- wrapper lock. The transaction hook still checks the actual updates.
+local function creation_name(command)
+	local switch=command[1]=="switch"
+	local flag=switch and "[cC]" or "[bB]"
+	for i=2,#command do
+		local a=command[i]
+		if a=="--" then break end
+		local short=a:match("^%-[qftm]*"..flag.."(.*)$")
+		if short then return short~="" and short or command[i+1] end
+		local option,value=a:match("^(%-%-[^=]+)=?(.*)$")
+		if option=="--orphan" or (switch and (option=="--create" or option=="--force-create")) then
+			return value~="" and value or command[i+1]
+		end
+	end
+end
+local merge_value={
+	["-m"]=true, ["--message"]=true, ["-F"]=true, ["--file"]=true,
+	["-s"]=true, ["--strategy"]=true, ["-X"]=true, ["--strategy-option"]=true,
+	["--cleanup"]=true, ["--into-name"]=true}
+local function merge_target(command)
+	local target, literal, skip, squash, no_ff
+	for i=2,#command do
+		local a=command[i]
+		if skip then skip=false
+		elseif not literal and a=="--" then literal=true
+		elseif not literal and a:sub(1,1)=="-" then
+			if a=="--abort" or a=="--quit" or a=="--continue" then return end
+			if a=="--squash" or a=="--no-squash" then squash=a=="--squash" end
+			if a=="--ff" or a=="--ff-only" or a=="--no-ff" then no_ff=a=="--no-ff" end
+			skip=merge_value[a] or a:match("^%-[neqv]*[msXF]$")
+		elseif target then return -- More than one operand is not a simple fast-forward.
+		else target=a end
+	end
+	if not squash and not no_ff then return target end
+end
+checkout_allowed=function(base,command)
+	if command[1]=="switch" or command[1]=="checkout" then
+		local name=creation_name(command)
+		if not name then return true end
+		local existing,count=heads(base)
+		if existing["refs/heads/"..name] then return true end
+		local maximum=limit(base,"Branches")
+		if count>=maximum then refuse("local branches",count,count+1,maximum); return false end
+	elseif command[1]=="merge" then
+		local target=merge_target(command)
+		if not target then return true end
+		local refs,status=capture(extend(base,"rev-parse","--symbolic-full-name","HEAD","@{upstream}"))
+		if status~=0 then return true end -- Detached or untracked.
+		local name,upstream=refs:match("^(refs/heads/%S+)\n(refs/remotes/%S+)\n$")
+		if not name then return true end
+		local tip,rc=capture(extend(base,"rev-parse","--verify","--quiet","--end-of-options",target.."^{commit}"))
+		if rc~=0 then return true end -- Let Git diagnose an invalid target.
+		tip=assert(tip:match("^(%x+)\n$"))
+		local _,ancestor=capture(extend(base,"merge-base","--is-ancestor","HEAD",tip))
+		if ancestor==0 then return backlog_allowed(base,name,upstream,"HEAD",tip) end
+	end
+	return true
 end
 -- Nix fetches flake inputs by running git inside a bare mirror. The mirror lives
 -- at $XDG_CACHE_HOME/nix/gitv3/<nix32 SHA-256>, or ~/.cache/nix/... when
@@ -307,7 +369,13 @@ local function main()
 		end
 		io.write(table.concat(restored," ")); return 0
 	end
-	if arg[1]=="--reference" then return reference(arg[2]) end
+	if arg[1]=="--reference" then
+		local result=reference(arg[2])
+		if result~=0 then
+			io.stderr:write("Git may already have changed the index or working tree. Check git status and git diff --cached before continuing. Preserve any local edits.\n")
+		end
+		return result
+	end
 	if arg[1]=="--run" then
 		assert(arg[2] and arg[2]:sub(1,1)=="/","absolute underlying Git path required")
 		local args={}; for i=3,#arg do args[#args+1]=arg[i] end

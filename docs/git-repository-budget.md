@@ -50,6 +50,14 @@ Git's native branch-copy operation can bypass that hook and receives a separate
 preflight check. Worktree additions, including detached/no-checkout additions,
 are checked before native Git can create their directories or branches.
 
+Git can write the index and working tree before asking the reference hook
+to move a branch. Under the same lock, the wrapper checks explicit branch
+creation with `switch -c` and `checkout -b` and the unpublished commit count
+for a single-target fast-forward merge before starting Git. The hook still
+checks the actual transaction. If a command reaches a late refusal, inspect
+`git status`, `git diff` and `git diff --cached` before committing. Preserve
+local edits. The hook cannot reconstruct which edits preceded the command.
+
 A per-invocation hook adapter delegates all existing hooks, retaining their
 arguments, stdin and exit codes. It does not rewrite repository hook settings.
 This also covers repositories with custom `core.hooksPath`. The shared global

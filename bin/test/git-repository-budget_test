@@ -198,6 +198,63 @@ check test "${output#*8 unpushed commits}" != "$output"
 check test "${output#*would leave 9 }" != "$output"
 check test "$(drift_git rev-parse HEAD)" = "$before"
 
+# Git's prepared hook runs after switch, checkout and fast-forward merge can
+# replace the index and files. Use a different tree so a late refusal is visible.
+drift_git switch -qc other || exit 1
+printf 'other branch\n' > "$drift_repo/change.txt"
+drift_git commit -qam other || exit 1
+drift_git switch -q main || exit 1
+for name in b2 b3 b4; do drift_git branch "$name" || exit 1; done
+check_refusal() {
+	local message=$1
+	shift
+	output=$(budget_git "$@" 2>&1); rc=$?
+	check test "$rc" -ne 0
+	check test "${output#*"$message"}" != "$output"
+	check test "$(drift_git branch --show-current)" = main
+	check test "$(drift_git rev-parse HEAD)" = "$before"
+	check test "$(drift_git show :change.txt)" = 'pending change'
+	check test "$(cat "$drift_repo/change.txt")" = 'pending change'
+	check test "$(drift_git status --porcelain)" = ''
+	# Each command starts with the same fixture, even when a check above fails.
+	drift_git restore --source=HEAD --staged --worktree -- change.txt || exit 1
+}
+check_refusal 'local branches' switch -c sixth other
+check_refusal 'local branches' switch --create=sixth other
+check_refusal 'local branches' checkout -b sixth other
+check_refusal 'local branches' checkout -B sixth other
+check_refusal 'local branches' -c 'alias.new=switch -qc' new sixth other
+check_refusal 'would leave 9' merge --ff-only other
+check_refusal 'would leave 9' merge -m 'sync topic' --ff-only other
+check_refusal 'would leave 9' merge other
+# A forced switch would also discard dirty work if Git got to run.
+printf 'my staged edit\n' > "$drift_repo/change.txt"
+drift_git add change.txt || exit 1
+printf 'my unstaged edit\n' > "$drift_repo/change.txt"
+output=$(budget_git switch -f -c sixth other 2>&1); rc=$?
+check test "$rc" -ne 0
+check test "$(drift_git show :change.txt)" = 'my staged edit'
+check test "$(cat "$drift_repo/change.txt")" = 'my unstaged edit'
+drift_git restore --source=HEAD --staged --worktree -- change.txt || exit 1
+# Squashing stages the tree without advancing the branch.
+output=$(budget_git merge --squash other 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(drift_git rev-parse HEAD)" = "$before"
+check test "$(drift_git show :change.txt)" = 'other branch'
+drift_git restore --source=HEAD --staged --worktree -- change.txt || exit 1
+# Native Git can still reach the hook after writing files. The hook cannot
+# know what was dirty before the call, so it should warn and never reset.
+output=$(drift_git -c core.hooksPath="$work/hooks" switch -c sixth other 2>&1); rc=$?
+check test "$rc" -ne 0
+check test "${output#*git status}" != "$output"
+check test "${output#*git diff --cached}" != "$output"
+drift_git restore --source=HEAD --staged --worktree -- change.txt || exit 1
+# Reusing an existing name at the branch cap still works.
+output=$(budget_git switch -C b2 other 2>&1); rc=$?
+check test "$rc" -eq 0
+check test "$(drift_git branch --show-current)" = b2
+check test "$(cat "$drift_repo/change.txt")" = 'other branch'
+
 # Nix 2.35 fetches a flake input with `git -C CACHE --git-dir . fetch` into a
 # bare mirror at $XDG_CACHE_HOME/nix/gitv3/<nix32> (or ~/.cache/nix/..., and
 # gitv2 before that). One prepared transaction writes every remote head.
