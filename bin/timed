@@ -863,23 +863,19 @@ timed_main() {
 }
 
 # Test runner
+# Runs every timed test file from this script's own checkout, each in its own
+# process, so a worktree tests its own copy.
 run_tests() {
-		local test_file="$HOME/dotfiles/bin/test/${SCRIPT_NAME}_test"
-
-		if [[ ! -f "$test_file" ]]; then
-				printf "Error: Test file not found: %s\n" "$test_file" >&2
-				return 1
-		fi
-
-		# Source and run tests
-		. "$test_file"
-
-		if declare -f run_all_tests >/dev/null 2>&1; then
-				run_all_tests
-		else
-				printf "Error: No run_all_tests function found in test file\n" >&2
-				return 1
-		fi
+		local test_dir test_file status=0
+		test_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/test"
+		for test_file in timed_test timed_prefix_test; do
+				if [[ ! -x "$test_dir/$test_file" ]]; then
+						printf "Error: Test file not found: %s\n" "$test_dir/$test_file" >&2
+						return 1
+				fi
+				"$test_dir/$test_file" || status=1
+		done
+		return "$status"
 }
 
 # Entry point
