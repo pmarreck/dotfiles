@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+
+# Tests for reformat_spaces_to_tabs -i: in-place rewriting, backups and sidecar paths, for the LuaJIT command and its Bash/Awk predecessor.
+
+set -u
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=fixtures/reformat_spaces_to_tabs/harness.bash
+. "$script_dir/fixtures/reformat_spaces_to_tabs/harness.bash"
+
+mkdir -p "$scratch/in-place"
+printf '    original\n        child\n' >"$scratch/in-place/with spaces.txt"
+cp "$scratch/in-place/with spaces.txt" "$scratch/in-place.expected-backup"
+printf '\toriginal\n\t\tchild\n' >"$scratch/in-place.expected"
+printf 'pre-existing sidecar\n' >"$scratch/in-place/with spaces.txt.new"
+cp "$scratch/in-place/with spaces.txt.new" "$scratch/in-place.expected-sidecar"
+chmod 640 "$scratch/in-place/with spaces.txt"
+run_command "$command_path" -i "$scratch/in-place/with spaces.txt"
+expect_status 'in-place conversion succeeds' 0 "$actual_status"
+expect_files_equal 'in-place conversion replaces the original content' \
+	"$scratch/in-place.expected" "$scratch/in-place/with spaces.txt"
+expect_value 'in-place conversion preserves permission bits' '640' \
+	"$(permission_mode "$scratch/in-place/with spaces.txt")"
+expect_contains 'in-place conversion reports completion on stdout' 'Reformatted:' "$actual_stdout"
+expect_contains 'in-place conversion reports its inferred width' 'indent size: 4' "$actual_stdout"
+expect_files_equal 'in-place conversion leaves a pre-existing .new path untouched' \
+	"$scratch/in-place.expected-sidecar" "$scratch/in-place/with spaces.txt.new"
+replacement_count="$(find "$scratch/in-place" -maxdepth 1 -type f \
+	-name 'with spaces.txt.tmp.*' -print | awk 'END { print NR }')"
+expect_value 'in-place conversion removes its unique temporary file' \
+	'0' "$replacement_count"
+
+backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
+backup_path="${backup_line##* at }"
+record_backup_root "$backup_path"
+((tests++))
+if [[ -f "$backup_path" ]]; then
+	pass 'in-place conversion creates the reported backup'
+else
+	fail 'in-place conversion creates the reported backup'
+fi
+if [[ -f "$backup_path" ]]; then
+	expect_files_equal 'the backup contains the exact original bytes' \
+		"$scratch/in-place.expected-backup" "$backup_path"
+fi
+
+printf '    legacy\n        child\n' >"$scratch/in-place/legacy.txt"
+printf '\tlegacy\n\t\tchild\n' >"$scratch/in-place/legacy.expected"
+printf 'legacy sidecar sentinel\n' >"$scratch/in-place/legacy.txt.new"
+cp "$scratch/in-place/legacy.txt.new" "$scratch/in-place/legacy-sidecar.expected"
+run_command "$legacy_path" -i "$scratch/in-place/legacy.txt"
+expect_status 'Bash/Awk in-place conversion succeeds' 0 "$actual_status"
+expect_files_equal 'Bash/Awk in-place conversion replaces the original' \
+	"$scratch/in-place/legacy.expected" "$scratch/in-place/legacy.txt"
+expect_files_equal 'Bash/Awk leaves a pre-existing .new path untouched' \
+	"$scratch/in-place/legacy-sidecar.expected" "$scratch/in-place/legacy.txt.new"
+legacy_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
+legacy_backup_path="${legacy_backup_line##* at }"
+record_backup_root "$legacy_backup_path"
+
+mkdir -p "$scratch/in-place-dash"
+printf '    active dash\n' >"$scratch/in-place-dash/- active.txt"
+printf '\tactive dash\n' >"$scratch/in-place-dash/active.expected"
+run_command_in "$scratch/in-place-dash" \
+	"$command_path" -i -- '- active.txt'
+expect_status 'dash-leading in-place LuaJIT path succeeds' 0 "$actual_status"
+expect_files_equal 'dash-leading in-place LuaJIT path is converted' \
+	"$scratch/in-place-dash/active.expected" \
+	"$scratch/in-place-dash/- active.txt"
+dash_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
+dash_backup_path="${dash_backup_line##* at }"
+record_backup_root "$dash_backup_path"
+
+printf '    legacy dash\n' >"$scratch/in-place-dash/- legacy.txt"
+printf '\tlegacy dash\n' >"$scratch/in-place-dash/legacy.expected"
+run_command_in "$scratch/in-place-dash" \
+	"$legacy_path" -i -- '- legacy.txt'
+expect_status 'dash-leading in-place Bash/Awk path succeeds' 0 "$actual_status"
+expect_files_equal 'dash-leading in-place Bash/Awk path is converted' \
+	"$scratch/in-place-dash/legacy.expected" \
+	"$scratch/in-place-dash/- legacy.txt"
+legacy_dash_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
+legacy_dash_backup_path="${legacy_dash_backup_line##* at }"
+record_backup_root "$legacy_dash_backup_path"
+
+printf 'already plain\n' >"$scratch/in-place/no-change.txt"
+run_command "$command_path" -i "$scratch/in-place/no-change.txt"
+expect_status 'in-place no-op succeeds' 0 "$actual_status"
+expect_empty 'in-place no-op emits no stdout' "$actual_stdout"
+expect_contains 'in-place no-op reports that no change was needed' \
+	'No changes needed for:' "$actual_stderr"
+
+mkdir -p "$scratch/collision/a" "$scratch/collision/b"
+printf '  one\n' >"$scratch/collision/a/shared.txt"
+printf '  two\n' >"$scratch/collision/b/shared.txt"
+run_command "$command_path" -i \
+	"$scratch/collision/a/shared.txt" "$scratch/collision/b/shared.txt"
+expect_status 'same-basename backups in one invocation succeed' 0 "$actual_status"
+mapfile -t collision_backup_lines < <(rg '^Backup stored for ' "$actual_stderr")
+expect_value 'both same-basename backups are reported' '2' "${#collision_backup_lines[@]}"
+if [[ "${#collision_backup_lines[@]}" -eq 2 ]]; then
+	first_backup="${collision_backup_lines[0]##* at }"
+	second_backup="${collision_backup_lines[1]##* at }"
+	record_backup_root "$first_backup"
+	record_backup_root "$second_backup"
+	expect_value 'first same-basename backup uses the base suffix' \
+		'shared.txt.maybe-no-tabs' "$(basename "$first_backup")"
+	expect_value 'second same-basename backup receives a numeric suffix' \
+		'shared.txt.maybe-no-tabs.1' "$(basename "$second_backup")"
+fi
+
+
+finish_suite

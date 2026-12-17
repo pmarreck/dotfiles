@@ -1,165 +1,12 @@
 #!/usr/bin/env bash
 
+# Tests for reformat_spaces_to_tabs: its interface, width inference, paths, streaming and parity with the Bash/Awk predecessor. In-place rewriting is in reformat_spaces_to_tabs_in_place_test.
+
 set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-repo_root="$(dirname "$(dirname "$script_dir")")"
-command_path="$repo_root/bin/reformat_spaces_to_tabs"
-legacy_path="$repo_root/bin/reformat_spaces_to_tabs.awk.bash"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/reformat-spaces-to-tabs-test.XXXXXX")" || exit 1
-backup_roots_file="$scratch/backup-roots"
-: >"$backup_roots_file"
-
-tests=0
-fails=0
-actual_status=0
-actual_stdout="$scratch/actual.stdout"
-actual_stderr="$scratch/actual.stderr"
-
-cleanup() {
-	local backup_root
-	while IFS= read -r backup_root; do
-		if [[ "$backup_root" =~ ^/tmp/rstt[0-9]+$ && -d "$backup_root" ]]; then
-			rm -rf -- "$backup_root"
-		fi
-	done <"$backup_roots_file"
-	rm -rf -- "$scratch"
-}
-trap cleanup EXIT
-
-pass() {
-	printf 'PASS: %s\n' "$1"
-}
-
-fail() {
-	printf 'FAIL: %s\n' "$1" >&2
-	((fails++))
-}
-
-expect_status() {
-	local description="$1"
-	local expected="$2"
-	local actual="$3"
-	((tests++))
-	if [[ "$actual" -eq "$expected" ]]; then
-		pass "$description"
-	else
-		fail "$description (expected status $expected, got $actual)"
-	fi
-}
-
-expect_files_equal() {
-	local description="$1"
-	local expected="$2"
-	local actual="$3"
-	((tests++))
-	if cmp -s "$expected" "$actual"; then
-		pass "$description"
-	else
-		fail "$description"
-		printf '%s\n' '--- expected bytes' >&2
-		od -An -tx1c "$expected" >&2
-		printf '%s\n' '--- actual bytes' >&2
-		od -An -tx1c "$actual" >&2
-	fi
-}
-
-expect_empty() {
-	local description="$1"
-	local path="$2"
-	((tests++))
-	if [[ ! -s "$path" ]]; then
-		pass "$description"
-	else
-		fail "$description"
-		od -An -tx1c "$path" >&2
-	fi
-}
-
-expect_contains() {
-	local description="$1"
-	local needle="$2"
-	local path="$3"
-	((tests++))
-	if rg -q --fixed-strings -- "$needle" "$path"; then
-		pass "$description"
-	else
-		fail "$description (missing: $needle)"
-		printf '%s\n' '--- actual text' >&2
-		sed -n '1,120p' "$path" >&2
-	fi
-}
-
-expect_value() {
-	local description="$1"
-	local expected="$2"
-	local actual="$3"
-	((tests++))
-	if [[ "$actual" == "$expected" ]]; then
-		pass "$description"
-	else
-		fail "$description (expected '$expected', got '$actual')"
-	fi
-}
-
-run_command() {
-	: >"$actual_stdout"
-	: >"$actual_stderr"
-	"$@" >"$actual_stdout" 2>"$actual_stderr"
-	actual_status=$?
-}
-
-run_command_in() {
-	local directory="$1"
-	shift
-	: >"$actual_stdout"
-	: >"$actual_stderr"
-	(
-		cd "$directory" || exit 125
-		"$@"
-	) >"$actual_stdout" 2>"$actual_stderr"
-	actual_status=$?
-}
-
-record_backup_root() {
-	local backup_path="$1"
-	local backup_root
-	backup_root="$(dirname "$backup_path")"
-	if [[ "$backup_root" =~ ^/tmp/rstt[0-9]+$ ]]; then
-		printf '%s\n' "$backup_root" >>"$backup_roots_file"
-	fi
-}
-
-permission_mode() {
-	local path="$1"
-	if command -v gstat >/dev/null 2>&1; then
-		gstat -c '%a' "$path"
-	elif stat --version 2>/dev/null | rg -q 'GNU coreutils'; then
-		stat -c '%a' "$path"
-	else
-		stat -f '%Lp' "$path"
-	fi
-}
-
-run_conversion_case() {
-	local description="$1"
-	local input="$2"
-	local expected="$3"
-	run_command "$command_path" "$input"
-	expect_status "$description succeeds" 0 "$actual_status"
-	expect_files_equal "$description emits the expected bytes" "$expected" "$actual_stdout"
-	expect_empty "$description has clean stderr" "$actual_stderr"
-	if [[ -x "$legacy_path" ]]; then
-		"$legacy_path" "$input" \
-			>"$scratch/legacy-case.stdout" 2>"$scratch/legacy-case.stderr"
-		local legacy_status=$?
-		expect_status "$description succeeds under Bash/Awk" 0 "$legacy_status"
-		expect_files_equal "$description has the same Bash/Awk bytes" \
-			"$expected" "$scratch/legacy-case.stdout"
-		expect_empty "$description has clean Bash/Awk stderr" \
-			"$scratch/legacy-case.stderr"
-	fi
-}
+# shellcheck source=fixtures/reformat_spaces_to_tabs/harness.bash
+. "$script_dir/fixtures/reformat_spaces_to_tabs/harness.bash"
 
 # The active executable must be LuaJIT, and the exact Bash/Awk predecessor must
 # remain runnable under the requested suffix.
@@ -463,107 +310,6 @@ if (ulimit -v 65536) 2>/dev/null; then
 	fi
 fi
 
-mkdir -p "$scratch/in-place"
-printf '    original\n        child\n' >"$scratch/in-place/with spaces.txt"
-cp "$scratch/in-place/with spaces.txt" "$scratch/in-place.expected-backup"
-printf '\toriginal\n\t\tchild\n' >"$scratch/in-place.expected"
-printf 'pre-existing sidecar\n' >"$scratch/in-place/with spaces.txt.new"
-cp "$scratch/in-place/with spaces.txt.new" "$scratch/in-place.expected-sidecar"
-chmod 640 "$scratch/in-place/with spaces.txt"
-run_command "$command_path" -i "$scratch/in-place/with spaces.txt"
-expect_status 'in-place conversion succeeds' 0 "$actual_status"
-expect_files_equal 'in-place conversion replaces the original content' \
-	"$scratch/in-place.expected" "$scratch/in-place/with spaces.txt"
-expect_value 'in-place conversion preserves permission bits' '640' \
-	"$(permission_mode "$scratch/in-place/with spaces.txt")"
-expect_contains 'in-place conversion reports completion on stdout' 'Reformatted:' "$actual_stdout"
-expect_contains 'in-place conversion reports its inferred width' 'indent size: 4' "$actual_stdout"
-expect_files_equal 'in-place conversion leaves a pre-existing .new path untouched' \
-	"$scratch/in-place.expected-sidecar" "$scratch/in-place/with spaces.txt.new"
-replacement_count="$(find "$scratch/in-place" -maxdepth 1 -type f \
-	-name 'with spaces.txt.tmp.*' -print | awk 'END { print NR }')"
-expect_value 'in-place conversion removes its unique temporary file' \
-	'0' "$replacement_count"
-
-backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
-backup_path="${backup_line##* at }"
-record_backup_root "$backup_path"
-((tests++))
-if [[ -f "$backup_path" ]]; then
-	pass 'in-place conversion creates the reported backup'
-else
-	fail 'in-place conversion creates the reported backup'
-fi
-if [[ -f "$backup_path" ]]; then
-	expect_files_equal 'the backup contains the exact original bytes' \
-		"$scratch/in-place.expected-backup" "$backup_path"
-fi
-
-printf '    legacy\n        child\n' >"$scratch/in-place/legacy.txt"
-printf '\tlegacy\n\t\tchild\n' >"$scratch/in-place/legacy.expected"
-printf 'legacy sidecar sentinel\n' >"$scratch/in-place/legacy.txt.new"
-cp "$scratch/in-place/legacy.txt.new" "$scratch/in-place/legacy-sidecar.expected"
-run_command "$legacy_path" -i "$scratch/in-place/legacy.txt"
-expect_status 'Bash/Awk in-place conversion succeeds' 0 "$actual_status"
-expect_files_equal 'Bash/Awk in-place conversion replaces the original' \
-	"$scratch/in-place/legacy.expected" "$scratch/in-place/legacy.txt"
-expect_files_equal 'Bash/Awk leaves a pre-existing .new path untouched' \
-	"$scratch/in-place/legacy-sidecar.expected" "$scratch/in-place/legacy.txt.new"
-legacy_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
-legacy_backup_path="${legacy_backup_line##* at }"
-record_backup_root "$legacy_backup_path"
-
-mkdir -p "$scratch/in-place-dash"
-printf '    active dash\n' >"$scratch/in-place-dash/- active.txt"
-printf '\tactive dash\n' >"$scratch/in-place-dash/active.expected"
-run_command_in "$scratch/in-place-dash" \
-	"$command_path" -i -- '- active.txt'
-expect_status 'dash-leading in-place LuaJIT path succeeds' 0 "$actual_status"
-expect_files_equal 'dash-leading in-place LuaJIT path is converted' \
-	"$scratch/in-place-dash/active.expected" \
-	"$scratch/in-place-dash/- active.txt"
-dash_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
-dash_backup_path="${dash_backup_line##* at }"
-record_backup_root "$dash_backup_path"
-
-printf '    legacy dash\n' >"$scratch/in-place-dash/- legacy.txt"
-printf '\tlegacy dash\n' >"$scratch/in-place-dash/legacy.expected"
-run_command_in "$scratch/in-place-dash" \
-	"$legacy_path" -i -- '- legacy.txt'
-expect_status 'dash-leading in-place Bash/Awk path succeeds' 0 "$actual_status"
-expect_files_equal 'dash-leading in-place Bash/Awk path is converted' \
-	"$scratch/in-place-dash/legacy.expected" \
-	"$scratch/in-place-dash/- legacy.txt"
-legacy_dash_backup_line="$(rg -m1 '^Backup stored for ' "$actual_stderr")"
-legacy_dash_backup_path="${legacy_dash_backup_line##* at }"
-record_backup_root "$legacy_dash_backup_path"
-
-printf 'already plain\n' >"$scratch/in-place/no-change.txt"
-run_command "$command_path" -i "$scratch/in-place/no-change.txt"
-expect_status 'in-place no-op succeeds' 0 "$actual_status"
-expect_empty 'in-place no-op emits no stdout' "$actual_stdout"
-expect_contains 'in-place no-op reports that no change was needed' \
-	'No changes needed for:' "$actual_stderr"
-
-mkdir -p "$scratch/collision/a" "$scratch/collision/b"
-printf '  one\n' >"$scratch/collision/a/shared.txt"
-printf '  two\n' >"$scratch/collision/b/shared.txt"
-run_command "$command_path" -i \
-	"$scratch/collision/a/shared.txt" "$scratch/collision/b/shared.txt"
-expect_status 'same-basename backups in one invocation succeed' 0 "$actual_status"
-mapfile -t collision_backup_lines < <(rg '^Backup stored for ' "$actual_stderr")
-expect_value 'both same-basename backups are reported' '2' "${#collision_backup_lines[@]}"
-if [[ "${#collision_backup_lines[@]}" -eq 2 ]]; then
-	first_backup="${collision_backup_lines[0]##* at }"
-	second_backup="${collision_backup_lines[1]##* at }"
-	record_backup_root "$first_backup"
-	record_backup_root "$second_backup"
-	expect_value 'first same-basename backup uses the base suffix' \
-		'shared.txt.maybe-no-tabs' "$(basename "$first_backup")"
-	expect_value 'second same-basename backup receives a numeric suffix' \
-		'shared.txt.maybe-no-tabs.1' "$(basename "$second_backup")"
-fi
-
 # A mechanical parity sweep combines every pair of widths from 1 through 8 with
 # frequency ties, either width winning, and zero through three leading-tab
 # records. The hand-authored and metamorphic checks above remain the independent
@@ -615,34 +361,40 @@ if [[ -x "$legacy_path" ]]; then
 		"$scratch/legacy.stderr" "$actual_stderr"
 fi
 
-# --test runs the suite beside the command as test/NAME_test with
-# RSTT_RUNNING_SUITE=1, discards its output and returns its status. A copy of
-# the command beside a stub suite checks that wiring. Running this whole suite
-# again here doubled its cost, and the copy also covers failure and absence.
+# --test runs test/NAME_test and every test/NAME_*_test beside the command with
+# RSTT_RUNNING_SUITE=1, discards their output and returns the first failing
+# status. A copy of the command beside stub suites checks that wiring. Running
+# the real suites again here doubled their cost, and the copy also covers
+# failure and absence. The decoy NAMEx_test is another command's suite and
+# would fail the run if it were picked up.
 if [[ -z "${RSTT_RUNNING_SUITE:-}" ]]; then
 	self_test="$scratch/self-test"
 	mkdir -p "$self_test/test"
 	cp "$command_path" "$self_test/reformat_spaces_to_tabs"
-	printf '#!%s\nprintf "%%s\\n" "${RSTT_RUNNING_SUITE:-unset}" >%q\necho suite output\nexit "${STUB_SUITE_STATUS:-0}"\n' \
-		"$BASH" "$self_test/nested" >"$self_test/test/reformat_spaces_to_tabs_test"
-	chmod +x "$self_test/reformat_spaces_to_tabs" "$self_test/test/reformat_spaces_to_tabs_test"
-	run_command "$self_test/reformat_spaces_to_tabs" --test
-	expect_status '--test runs the associated suite successfully' 0 "$actual_status"
+	stub_suite() {
+		printf '#!%s\nprintf "%%s\\n" "${RSTT_RUNNING_SUITE:-unset}" >%q\necho suite output\nexit "${%s:-0}"\n' \
+			"$BASH" "$self_test/$2" "$3" >"$self_test/test/$1"
+		chmod +x "$self_test/test/$1"
+	}
+	stub_suite reformat_spaces_to_tabs_test nested STUB_SUITE_STATUS
+	stub_suite reformat_spaces_to_tabs_extra_test nested-extra STUB_EXTRA_STATUS
+	stub_suite reformat_spaces_to_tabsx_test nested-decoy STUB_DECOY_STATUS
+	chmod +x "$self_test/reformat_spaces_to_tabs"
+	STUB_DECOY_STATUS=9 run_command "$self_test/reformat_spaces_to_tabs" --test
+	expect_status '--test runs the associated suites successfully' 0 "$actual_status"
 	expect_empty '--test is silent on success' "$actual_stdout"
 	expect_empty '--test success has clean stderr' "$actual_stderr"
 	expect_value '--test marks the suite as a nested run' 1 "$(cat "$self_test/nested")"
+	expect_value '--test also runs NAME_*_test suites' 1 "$(cat "$self_test/nested-extra")"
+	expect_value '--test runs no other command'"'"'s suite' no "$([[ -e $self_test/nested-decoy ]] && echo yes || echo no)"
 	STUB_SUITE_STATUS=3 run_command "$self_test/reformat_spaces_to_tabs" --test
 	expect_status '--test returns a failing suite'"'"'s status' 3 "$actual_status"
+	STUB_EXTRA_STATUS=4 run_command "$self_test/reformat_spaces_to_tabs" --test
+	expect_status '--test returns a failing NAME_*_test suite'"'"'s status' 4 "$actual_status"
 	unlink "$self_test/test/reformat_spaces_to_tabs_test"
 	run_command "$self_test/reformat_spaces_to_tabs" --test
 	expect_status '--test without its suite fails' 1 "$actual_status"
 	expect_contains '--test names the missing suite' 'Test script not found' "$actual_stderr"
 fi
 
-if [[ "$fails" -eq 0 ]]; then
-	printf 'All %d tests passed\n' "$tests"
-else
-	printf '%d of %d tests failed\n' "$fails" "$tests" >&2
-fi
-
-exit "$fails"
+finish_suite

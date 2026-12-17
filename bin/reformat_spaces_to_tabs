@@ -410,16 +410,41 @@ local function process_file(path, in_place)
 	return 0
 end
 
+-- Runs test/NAME_test and every test/NAME_*_test beside it, each with
+-- RSTT_RUNNING_SUITE=1 and its output discarded. Returns the first failing
+-- status, or 0.
 local function run_tests()
-	local test_script = script_dir .. '/test/' .. script_name .. '_test'
-	if not command_succeeds('[ -x ' .. shell_quote(test_script) .. ' ]') then
-		io.stderr:write('Test script not found: ', test_script, '\n')
+	local test_dir = script_dir .. '/test/'
+	local primary = script_name .. '_test'
+	if not command_succeeds('[ -x ' .. shell_quote(test_dir .. primary) .. ' ]') then
+		io.stderr:write('Test script not found: ', test_dir .. primary, '\n')
 		return 1
 	end
 
-	local command = 'RSTT_RUNNING_SUITE=1 ' .. shell_quote(test_script)
-		.. ' >/dev/null'
-	return command_status(command)
+	local suites = { primary }
+	local prefix = script_name .. '_'
+	local listing = io.popen('ls -1 -- ' .. shell_quote(test_dir))
+	if not listing then
+		io.stderr:write('Cannot list test scripts in: ', test_dir, '\n')
+		return 1
+	end
+	for name in listing:lines() do
+		if name ~= primary and name:sub(1, #prefix) == prefix
+			and name:sub(-5) == '_test' then
+			suites[#suites + 1] = name
+		end
+	end
+	listing:close()
+
+	local result = 0
+	for _, name in ipairs(suites) do
+		local status = command_status('RSTT_RUNNING_SUITE=1 '
+			.. shell_quote(test_dir .. name) .. ' >/dev/null')
+		if status ~= 0 and result == 0 then
+			result = status
+		end
+	end
+	return result
 end
 
 local function reformat_spaces_to_tabs(arguments)
