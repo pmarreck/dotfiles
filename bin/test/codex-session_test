@@ -44,6 +44,68 @@ else
 	pass "guard when inside tmux"
 fi
 
+# A full session against fake tmux and codex. The fake tmux records what it is
+# asked to do, and its attach writes Codex's resume hint through the transcript
+# pipe, as the real pane would.
+fakes="$fixture_dir/fakes"
+mkdir -p "$fakes" "$fixture_dir/state"
+printf '#!%s\nexit 0\n' "$BASH" > "$fakes/codex"
+cat > "$fakes/tmux" <<EOF
+#!$BASH
+case "\$1" in
+	has-session) exit 1 ;;
+	pipe-pane) printf '%s\n' "\${@: -1}" > "$fixture_dir/pipe" ;;
+	send-keys) printf '%s\n' "\$4" > "$fixture_dir/sent" ;;
+	attach) printf 'To continue this session, run codex resume %s\n' "\$FAKE_RESUME_ID" | bash -c "\$(cat "$fixture_dir/pipe")" ;;
+esac
+EOF
+chmod +x "$fakes/codex" "$fakes/tmux"
+session() { # project directory, resume ID the session reports, codex-session arguments
+	local dir=$1 id=$2
+	shift 2
+	(cd "$dir" && env -u TMUX PATH="$fakes:$PATH" XDG_STATE_HOME="$fixture_dir/state" FAKE_RESUME_ID="$id" \
+		"$codex_session" "$@" >/dev/null 2>&1)
+}
+state_for() {
+	local hash
+	hash=$(printf '%s' "$(cd "$1" && pwd -P)" | sha256sum)
+	printf '%s/state/codex-session/%s' "$fixture_dir" "${hash%% *}"
+}
+expect() { # name, command...
+	((++tests))
+	local name=$1
+	shift
+	if "$@"; then pass "$name"; else fail "$name"; fi
+}
+
+project="$fixture_dir/project"
+mkdir -p "$project"
+expect "a session runs against fake tmux" session "$project" first-id
+state=$(state_for "$project")
+expect "the session ID is kept in the state directory" test "$(cat "$state/session-id")" = first-id
+expect "the transcript is kept in the state directory" grep -q 'codex resume first-id' "$state/transcript"
+expect "the state directory records its project" test "$(cat "$state/project")" = "$(cd "$project" && pwd -P)"
+expect "the state directory is private" test "$(stat -c %a "$state")" = 700
+expect "the transcript is private" test "$(stat -c %a "$state/transcript")" = 600
+expect "nothing is written into the project" test -z "$(ls -A "$project")"
+session "$project" second-id
+expect "the next session resumes the saved ID" grep -q 'resume .* first-id$' "$fixture_dir/sent"
+expect "and saves the new one" test "$(cat "$state/session-id")" = second-id
+session "$project" third-id --new
+expect "--new resumes nothing" grep -q -- '--dangerously-bypass-approvals-and-sandbox$' "$fixture_dir/sent"
+
+# A project with an ID saved by an earlier version: it is resumed, then the new
+# ID goes to the state directory and the old file stays untouched.
+legacy="$fixture_dir/legacy"
+mkdir -p "$legacy"
+printf 'legacy-id\n' > "$legacy/.last_codex_session_id"
+session "$legacy" newer-id
+expect "an ID saved in the project by an earlier version is resumed" grep -q 'resume .* legacy-id$' "$fixture_dir/sent"
+expect "the newer ID goes to the state directory" test "$(cat "$(state_for "$legacy")/session-id")" = newer-id
+expect "the earlier file is left alone" test "$(cat "$legacy/.last_codex_session_id")" = legacy-id
+session "$legacy" newest-id
+expect "the state directory's ID wins over the earlier file" grep -q 'resume .* newer-id$' "$fixture_dir/sent"
+
 popd >/dev/null
 
 if ((fails > 0)); then

@@ -11,6 +11,10 @@ Options:
   -h, --help  Show this help text.
   -a, --about Show a short description of codex-session.
   --test      Run the codex-session test suite.
+
+The session ID and terminal transcript are kept privately in
+${XDG_STATE_HOME:-~/.local/state}/codex-session/SHA256/, where SHA256 hashes the
+project's physical path, and never in the project itself.
 EOF
 }
 
@@ -116,17 +120,28 @@ main() {
 
 	printf '\033]2;%s\007' "$project_name"
 
-	local id_file transcript_file
-	id_file="$PWD/.last_codex_session_id"
-	transcript_file="$PWD/.tmux-codex-transcript"
-
-	if (( new_session )); then
-		rm -f "$id_file"
-	fi
+	# The session ID and the terminal transcript are this machine's private state. They live under XDG_STATE_HOME,
+	# keyed by the project's physical path, never in the project, where a commit could take them. Earlier versions
+	# wrote .last_codex_session_id and .tmux-codex-transcript into the project; that ID is still read when no newer
+	# one exists, and both files are left alone.
+	local project_dir hash state_dir id_file transcript_file legacy_id_file
+	project_dir=$(pwd -P)
+	hash=$(printf '%s' "$project_dir" | sha256sum)
+	state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/codex-session/${hash%% *}"
+	mkdir -p -- "${state_dir%/*}"
+	[[ -d "$state_dir" ]] || mkdir -m 700 -- "$state_dir"
+	printf '%s\n' "$project_dir" > "$state_dir/project"
+	id_file="$state_dir/session-id"
+	transcript_file="$state_dir/transcript"
+	legacy_id_file="$PWD/.last_codex_session_id"
 
 	local resume_id=""
-	if [[ -f "$id_file" ]]; then
+	if (( new_session )); then
+		: > "$id_file"
+	elif [[ -s "$id_file" ]]; then
 		resume_id=$(tr -d '\r\n' < "$id_file")
+	elif [[ -f "$legacy_id_file" ]]; then
+		resume_id=$(tr -d '\r\n' < "$legacy_id_file")
 	fi
 
 	local -a codex_cmd
@@ -139,7 +154,7 @@ main() {
 		tmux kill-session -t "$session_name"
 	fi
 
-	: > "$transcript_file"
+	(umask 077 && : > "$transcript_file")
 
 	tmux new-session -d -s "$session_name" -c "$PWD"
 
