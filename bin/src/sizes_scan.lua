@@ -52,12 +52,13 @@ local function join(dir, name)
 	return dir .. "/" .. name
 end
 
--- lstat facts for one path: { directory = bool, apparent = bytes, disk = bytes, link_key = string or nil },
+-- lstat facts for one path: { directory = bool, mode = st_mode, apparent = bytes, disk = bytes,
+-- link_key = string or nil },
 -- or nil and an error message. link_key identifies a non-directory with more than one hard link.
 function M.entry(path)
 	if lstat(path, buffer) ~= 0 then return nil, errno_text() end
 	local directory = bit.band(tonumber(field(layout.mode)), S_IFMT) == S_IFDIR
-	local info = { directory = directory, apparent = directory and 0 or int64(layout.size), disk = int64(layout.blocks) * 512 }
+	local info = { directory = directory, mode = tonumber(field(layout.mode)), apparent = directory and 0 or int64(layout.size), disk = int64(layout.blocks) * 512 }
 	if not directory and tonumber(field(layout.nlink)) > 1 then
 		info.link_key = tostring(field(layout.dev)) .. ":" .. tostring(field(layout.ino))
 	end

@@ -1,0 +1,354 @@
+#!/usr/bin/env luajit
+-- zst: Zstandard compression that also handles directories. zstd does the compressing; a directory goes through tar
+-- into NAME.tar.zst, and a .tar.zst archive is extracted back. Anything zstd can do alone is handed to it unchanged.
+local source_path = debug.getinfo(1, "S").source:sub(2)
+local script_dir = source_path:match("^(.*)/[^/]+$") or "."
+package.path = script_dir .. "/src/?.lua;" .. package.path
+
+local ffi = require("ffi")
+local bit = require("bit")
+local cli = require("zst_args")
+local scan = require("sizes_scan") -- lstat, directory listing and strerror through the FFI
+
+ffi.cdef([=[
+	int execvp(const char *file, char *const argv[]);
+	int mkdir(const char *path, unsigned int mode);
+	int chmod(const char *path, unsigned int mode);
+	char *realpath(const char *path, char *resolved);
+	void free(void *pointer);
+]=])
+
+local ABOUT = "Compress or decompress with Zstandard; directories become .tar.zst archives and extract back"
+local USAGE = [=[Usage: zst [OPTIONS] [PATH...]
+
+Compress or decompress with Zstandard. Files work exactly as they do with zstd. A directory becomes
+NAME.tar.zst beside it, and a .tar.zst or .tzst archive is extracted into the directory it sits in.
+
+Without -z or -d, zst decompresses when every PATH ends in .zst, .tzst or .zstd and compresses when
+none do. With no PATH, it compresses standard input to standard output.
+
+Directories and archives:
+  -c, --stdout       Write the archive to stdout; with -d, write the archive's tar stream instead of extracting
+  -o PATH            Name the archive; with -d, extract into the directory PATH (created if missing)
+  -f, --force        Replace an existing archive, extract over existing files, follow a symlinked directory
+      --rm           After success, move the directory or archive to the Trash with rm-safe
+  -r                 Leave directories to zstd, which compresses each file inside them separately
+
+Common zstd options (zst passes every other zstd option through; see zstd -H):
+  -#                 Compression level 1-19 (default 3); --ultra allows 20-22, --fast[=#] is faster still
+  -T#, --threads=#   Compression threads; 0 means one per physical core
+      --long[=#]     Long-distance matching with a 2^# byte window (default 27); decompress with it too
+  -z, -d             Compress, decompress
+  -k, --keep         Keep the input (the default)
+  -t, --test         Test the integrity of compressed files
+  -l, --list         Describe compressed files
+  -v, -q             More or less output
+  -D DICT            Use a dictionary
+  -M#                Limit decompression memory
+  -B#, --rsyncable, --adapt, --[no-]check, --[no-]progress, --patch-from=REF, --format=FORMAT, ...
+
+zst itself:
+  -h, -H, --help     Show this help
+      --about        Show a one-line description
+      --self-test    Run zst's test suite (-t and --test are zstd's integrity test)
+  -V, --version      Show zstd's version
+
+Extraction is all or nothing: without -f, if any top-level entry of the archive already exists,
+nothing is extracted. Interrupted runs can leave a hidden .zst-*.tmp file or directory behind.]=]
+
+local opts
+local failures = 0
+
+local function say(message) io.stderr:write("zst: ", message, "\n") end
+local function fail(message)
+	say(message)
+	failures = failures + 1
+	return false
+end
+local function info(message) if opts.verbosity >= 2 then io.stderr:write(message, "\n") end end
+local function errno_text() return ffi.string(ffi.C.strerror(ffi.errno())) end
+local function quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+local function quote_all(list)
+	local out = {}
+	for k, v in ipairs(list) do out[k] = quote(v) end
+	return table.concat(out, " ")
+end
+local function exists(path) return scan.entry(path) ~= nil end
+local function is_directory(path) -- follows symbolic links
+	local dir = ffi.C.opendir(path)
+	if dir == nil then return false end
+	ffi.C.closedir(dir)
+	return true
+end
+local function join(dir, name)
+	if dir == "." then return name end
+	return (dir:sub(-1) == "/" and dir or dir .. "/") .. name
+end
+local function strip(path) -- without trailing slashes, except for the root
+	return path:match("^(.-)/*$") ~= "" and path:match("^(.-)/*$") or path
+end
+local function split(path) -- parent and last component of a path without trailing slashes
+	local parent, base = path:match("^(.*)/([^/]+)$")
+	if not parent then return ".", path end
+	return parent == "" and "/" or parent, base
+end
+local function human(n)
+	if n < 1024 then return n .. " B" end
+	local units, k = { "KiB", "MiB", "GiB", "TiB" }, 0
+	repeat n, k = n / 1024, k + 1 until n < 1024 or k == #units
+	return string.format("%.1f %s", n, units[k])
+end
+local function random_hex()
+	local f = assert(io.open("/dev/urandom", "rb"))
+	local bytes = f:read(6)
+	f:close()
+	return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+-- Run a bash script with pipefail; true when every command in it succeeded.
+local function bash(script)
+	local status = os.execute("bash -c " .. quote("set -o pipefail -o noclobber\n" .. script))
+	return status == 0 or status == true
+end
+
+-- Replace this process with zstd, so it keeps zstd's exit status, prompts and signals.
+local function exec_zstd(argv)
+	local list = { "zstd" }
+	for _, a in ipairs(argv) do list[#list + 1] = a end
+	local c = ffi.new("const char *[?]", #list + 1)
+	for k, a in ipairs(list) do c[k - 1] = a end
+	io.stdout:flush()
+	io.stderr:flush()
+	ffi.C.execvp("zstd", ffi.cast("char *const *", c))
+	say("cannot run zstd: " .. errno_text())
+	os.exit(127)
+end
+
+-- zstd's own options for one job: the mode, then everything zst forwards.
+local function zstd_options(mode, extra)
+	local list = { mode }
+	for _, o in ipairs(opts.options) do list[#list + 1] = o end
+	for _, o in ipairs(extra or {}) do list[#list + 1] = o end
+	return list
+end
+
+-- Delete a temporary tree this run created. Directories are made writable first, since an archive can hold
+-- read-only ones.
+local function remove_tree(path)
+	local entry = scan.entry(path)
+	if not entry then return true end
+	if entry.directory then
+		ffi.C.chmod(path, tonumber("700", 8))
+		for _, name in ipairs(scan.list(path) or {}) do remove_tree(join(path, name)) end
+	end
+	return os.remove(path) ~= nil
+end
+local function discard(path)
+	if not remove_tree(path) then say("could not remove the temporary " .. path) end
+end
+
+-- Move an entry within a file system. Linux refuses to move a directory its owner cannot write (the move rewrites
+-- its ".." entry), so such a directory is made writable for the move and then given its mode back.
+local function move(from, to)
+	local entry = scan.entry(from)
+	local locked = entry and entry.directory and bit.band(entry.mode, 128) == 0
+	if locked then ffi.C.chmod(from, bit.bor(bit.band(entry.mode, 4095), 128)) end
+	local ok, err = os.rename(from, to)
+	if locked then ffi.C.chmod(ok and to or from, bit.band(entry.mode, 4095)) end
+	return ok, err
+end
+
+local function trash(path, recursive)
+	if bash("rm-safe " .. (recursive and "-r " or "") .. "-- " .. quote(path)) then return true end
+	return fail("rm-safe could not move " .. path .. " to the Trash")
+end
+
+-- A file, or anything else zstd handles alone.
+local function zstd_job(mode, path)
+	local extra = {}
+	if opts.stdout then extra[#extra + 1] = "-c" end
+	if opts.output then extra[#extra + 1] = "-o=" .. opts.output end
+	if opts.force then extra[#extra + 1] = "-f" end
+	if opts.remove then extra[#extra + 1] = "--rm" end
+	local list = zstd_options(mode, extra)
+	list[#list + 1] = "--"
+	list[#list + 1] = path
+	if bash("zstd " .. quote_all(list)) then return true end
+	failures = failures + 1
+	return false
+end
+
+-- A directory, archived with tar and compressed with zstd. A symbolic link to one is followed only with -f.
+local function archive_job(path, linked)
+	local clean = strip(path)
+	if clean:match("^/+$") then return fail("cannot archive the root directory") end
+	local parent, base = split(clean)
+	if base == "." or base == ".." then
+		local resolved = ffi.C.realpath(clean, nil)
+		if resolved == nil then return fail(path .. ": " .. errno_text()) end
+		local real = ffi.string(resolved)
+		ffi.C.free(resolved)
+		if real == "/" then return fail("cannot archive the root directory") end
+		parent, base = split(real)
+	end
+	local member = linked and base .. "/." or base
+	if member:sub(1, 1) == "-" then member = "./" .. member end
+	local compress = "tar -cf - -C " .. quote(parent) .. " " .. quote(member) .. " | zstd " ..
+		quote_all(zstd_options("-z", { "-c" }))
+	if opts.stdout then
+		if not bash(compress) then return fail(path .. ": archiving failed") end
+		return true
+	end
+	local output = opts.output or join(parent, base .. ".tar.zst")
+	local output_entry = scan.entry(output)
+	if output_entry and output_entry.directory then return fail(output .. " is a directory") end
+	if output_entry and not opts.force then return fail(output .. " already exists; use -f to replace it") end
+	local out_dir, out_name = split(output)
+	local temporary = join(out_dir, ".zst-" .. out_name .. "." .. random_hex() .. ".tmp")
+	if not bash(compress .. " > " .. quote(temporary)) then
+		os.remove(temporary)
+		return fail(path .. ": archiving failed; " .. output .. " was not written")
+	end
+	if exists(output) and not opts.force then
+		os.remove(temporary)
+		return fail(output .. " appeared while archiving; use -f to replace it")
+	end
+	local ok, err = os.rename(temporary, output)
+	if not ok then
+		os.remove(temporary)
+		return fail(err)
+	end
+	info(string.format("%s/ => %s (%s)", clean, output, human(scan.entry(output).apparent)))
+	if opts.remove then return trash(clean, not linked) end
+	return true
+end
+
+-- A .tar.zst archive, extracted beside itself or into -o. Without -f the archive is unpacked into a temporary
+-- directory first, and its top-level entries are moved into place only if none of them exists yet.
+local function extract_job(path)
+	local dest = opts.output or split(path)
+	if opts.output and not exists(dest) and ffi.C.mkdir(dest, tonumber("777", 8)) ~= 0 then
+		return fail(dest .. ": " .. errno_text())
+	end
+	if not is_directory(dest) then return fail(dest .. " is not a directory") end
+	local decompress = "zstd " .. quote_all(zstd_options("-d", { "-c", opts.force and "-f" or nil })) ..
+		" -- " .. quote(path) .. " | tar -xf - -C "
+	if opts.force then
+		if not bash(decompress .. quote(dest)) then return fail(path .. ": extraction failed") end
+		info(path .. " => " .. dest)
+		return not opts.remove or trash(path, false)
+	end
+	local temporary = join(dest, ".zst-" .. random_hex() .. ".tmp")
+	if ffi.C.mkdir(temporary, tonumber("700", 8)) ~= 0 then return fail(temporary .. ": " .. errno_text()) end
+	if not bash(decompress .. quote(temporary)) then
+		discard(temporary)
+		return fail(path .. ": extraction failed; nothing was extracted")
+	end
+	local names = scan.list(temporary) or {}
+	table.sort(names)
+	local taken = {}
+	for _, name in ipairs(names) do
+		if exists(join(dest, name)) then taken[#taken + 1] = join(dest, name) end
+	end
+	if #taken > 0 then
+		discard(temporary)
+		return fail(path .. ": " .. table.concat(taken, ", ") .. " already exists; nothing was extracted " ..
+			"(use -f to extract over it)")
+	end
+	local shown = {}
+	for k, name in ipairs(names) do
+		local ok, err = move(join(temporary, name), join(dest, name))
+		if not ok then
+			for back = 1, k - 1 do move(join(dest, names[back]), join(temporary, names[back])) end
+			discard(temporary)
+			return fail(path .. ": " .. err .. "; nothing was extracted")
+		end
+		shown[#shown + 1] = join(dest, name) .. (is_directory(join(dest, name)) and "/" or "")
+	end
+	os.remove(temporary)
+	info(path .. " => " .. (#shown == 0 and "(empty archive)" or #shown <= 3 and table.concat(shown, ", ")
+		or (#shown .. " entries in " .. dest)))
+	return not opts.remove or trash(path, false)
+end
+
+local err
+opts, err = cli.parse(arg)
+if not opts then
+	say(err)
+	io.stderr:write("Try 'zst --help' for usage.\n")
+	os.exit(1)
+end
+if opts.help then
+	print(USAGE)
+	os.exit(0)
+end
+if opts.about then
+	print(ABOUT)
+	os.exit(0)
+end
+if opts.self_test then
+	local status = os.execute(quote(script_dir .. "/test/zst_test") .. " >/dev/null")
+	os.exit((status == 0 or status == true) and 0 or 1)
+end
+if opts.zstd_only or opts.recursive or #opts.inputs == 0 then exec_zstd(arg) end
+
+local mode = opts.operation
+local automatic = mode == nil
+if automatic then
+	local compressed = 0
+	for _, path in ipairs(opts.inputs) do
+		if cli.compressed_name(path) then compressed = compressed + 1 end
+	end
+	if compressed ~= 0 and compressed ~= #opts.inputs then
+		say("some inputs end in .zst and some do not; use -z to compress them all or -d to decompress them all")
+		os.exit(1)
+	end
+	mode = compressed == 0 and "compress" or "decompress"
+end
+
+-- Each input becomes a zstd job, an archive job or an extraction job.
+local jobs, special = {}, 0
+for k, path in ipairs(opts.inputs) do
+	local kind = "zstd"
+	if mode == "compress" and path ~= "-" and is_directory(path) then
+		kind = "archive"
+		if not scan.supported then
+			say("directories are not supported on " .. scan.platform)
+			os.exit(1)
+		end
+		local entry = scan.entry(strip(path))
+		if entry and not entry.directory then
+			kind = opts.force and "linked" or "skip"
+			if not opts.force then fail(path .. " is a symbolic link to a directory; use -f to archive its target") end
+		end
+	elseif mode == "decompress" and not opts.stdout and cli.archive_suffix(path) then
+		kind = "extract"
+	end
+	jobs[k] = kind
+	if kind ~= "zstd" then special = special + 1 end
+end
+if special == 0 then
+	if automatic and mode == "decompress" then table.insert(arg, 1, "-d") end
+	exec_zstd(arg)
+end
+
+if #opts.only_zstd > 0 then
+	say(table.concat(opts.only_zstd, ", ") .. " cannot be combined with directories or archives")
+	os.exit(1)
+end
+if opts.output and #opts.inputs > 1 then
+	say("-o names one output, but there are " .. #opts.inputs .. " inputs")
+	os.exit(1)
+end
+if opts.remove and not opts.stdout and not bash("command -v rm-safe >/dev/null 2>&1") then
+	say("--rm moves directories and archives to the Trash with rm-safe, which is not on PATH; nothing was done")
+	os.exit(1)
+end
+
+for k, path in ipairs(opts.inputs) do
+	local kind = jobs[k]
+	if kind == "zstd" then zstd_job(mode == "compress" and "-z" or "-d", path)
+	elseif kind == "archive" or kind == "linked" then archive_job(path, kind == "linked")
+	elseif kind == "extract" then extract_job(path)
+	end
+end
+os.exit(failures == 0 and 0 or 1)

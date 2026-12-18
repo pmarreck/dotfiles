@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Tests for zst. zstd and tar are the oracles: every archive zst writes is read back with them, and a logging zstd
+# wrapper records exactly which arguments zst handed to zstd. zst runs with a PATH of only the tools it needs, so a
+# fake rm-safe can stand in for the Trash and its absence can be tested.
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+zst="$root/bin/zst"
+
+fails=0
+tests=0
+tmpdir=$(mktemp --tmpdir -d zst_test.XXXXXX)
+cleanup() {
+	chmod -R u+rwx "$tmpdir" 2>/dev/null
+	rm -rf "$tmpdir"
+}
+trap cleanup EXIT
+# zstd asks before overwriting when it can read an answer; with stdin closed off, a regression fails instead of waiting.
+exec </dev/null
+
+pass() { echo "✓ Test passed: $1"; }
+fail() {
+	echo "✗ Test failed: $1" >&2
+	((fails++))
+}
+expect() { # NAME ACTUAL EXPECTED
+	((tests++))
+	if [[ "$2" == "$3" ]]; then pass "$1"; else
+		fail "$1"
+		printf '  Expected: %s\n  Actual:   %s\n' "$3" "$2" >&2
+	fi
+}
+expect_true() { # NAME COMMAND...
+	local name=$1
+	shift
+	((tests++))
+	if "$@"; then pass "$name"; else fail "$name"; fi
+}
+
+tools="$tmpdir/tools"
+fake_trash="$tmpdir/fake-trash"
+mkdir -p "$tools" "$fake_trash/bin" "$fake_trash/files"
+for tool in luajit bash tar; do
+	ln -s "$(command -v "$tool")" "$tools/$tool" || exit 1
+done
+real_zstd=$(command -v zstd) || { echo "zst_test: zstd is required" >&2; exit 1; }
+mv_path=$(command -v mv)
+cat >"$tools/zstd" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/zstd.log"
+[[ -n "\${ZST_TEST_FAIL_ZSTD:-}" ]] && exit 1
+exec "$real_zstd" "\$@"
+EOF
+cat >"$fake_trash/bin/rm-safe" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/rm-safe.log"
+[[ \$1 == -r ]] && shift
+[[ \$1 == -- ]] && shift
+"$mv_path" -- "\$1" "$fake_trash/files/"
+EOF
+chmod +x "$tools/zstd" "$fake_trash/bin/rm-safe"
+
+z() { PATH="$tools" "$zst" "$@"; }
+z_trash() { PATH="$tools:$fake_trash/bin" "$zst" "$@"; }
+members() { "$real_zstd" -dc -- "$1" | tar -tf - | LC_ALL=C sort | tr '\n' ' '; }
+leftovers() { find . -name '.zst-*' | wc -l | tr -d ' '; }
+# A fresh case directory holding the sample tree d/.
+fresh() {
+	case_dir=$(mktemp -d "$tmpdir/case.XXXXXX")
+	cd "$case_dir" || exit 1
+	mkdir -p d/sub/empty
+	echo hi >d/sub/f
+	printf 'top %.0s' {1..200} >d/top.txt
+	ln -s sub/f d/link
+	: >"$tmpdir/zstd.log"
+	: >"$tmpdir/rm-safe.log"
+}
+D_MEMBERS="d/ d/link d/sub/ d/sub/empty/ d/sub/f d/top.txt "
+
+# ── Parsing ──────────────────────────────────────────────────────────────────
+cat >"$tmpdir/parse.lua" <<'EOF'
+package.path = arg[1] .. "/bin/src/?.lua;" .. package.path
+local r, err = require("zst_args").parse({ unpack(arg, 2) })
+if not r then io.write("ERR ", err) return end
+io.write(table.concat(r.options, " "), "|", table.concat(r.inputs, ","), "|", tostring(r.operation), "|",
+	tostring(r.zstd_only), "|", tostring(r.output), "|", tostring(r.force), "|", tostring(r.remove))
+EOF
+parse() { luajit "$tmpdir/parse.lua" "$root" "$@"; } # -> options|inputs|operation|zstd_only|output|force|remove
+expect "short groups split and values join with =" "$(parse -kf19T4 -M1KiB --threads 2 --long=24 -D dict -o out -- -x)" \
+	"-19 -T4 -M1KiB --threads=2 --long=24 -D=dict|-x|nil|nil|out|true|false"
+expect "the last operation wins" "$(parse -t -d a; echo; parse -d -t a; echo; parse -b -d a)" \
+	"$(printf '%s\n' '|a|decompress|nil|nil|nil|nil' '|a|nil|test|nil|nil|nil' '|a|nil|bench|nil|nil|nil')"
+expect "zst operations do not reach zstd's options" "$(parse --rm -c -f -z --stdout --keep d)" "|d|compress|nil|nil|true|false"
+expect "malformed options are refused" "$(parse -ofoo; echo; parse -o; echo; parse -o -x; echo; parse -Q)" \
+	"$(printf '%s\n' "ERR -o must end its group of letters or be written -o=VALUE" "ERR missing argument for -o" \
+		"ERR the argument for -o cannot start with '-' (write -o=VALUE)" "ERR unknown option -Q")"
+# Every option the installed zstd documents must be known to the parser, with the right kind of value.
+unknown=$(zstd -H 2>&1 | (cd "$root/bin" && luajit -e '
+	package.path = "src/?.lua;" .. package.path
+	local A, bad = require("zst_args"), {}
+	for line in io.lines() do
+		local letter, rest = line:match("^%s+%-(%a)(.*)$")
+		if letter then
+			if not (A.FLAG[letter] or A.NUMBER[letter] or A.VALUE[letter]) then bad[#bad + 1] = "-" .. letter end
+			if rest:match("^ %u") and not A.VALUE[letter] then bad[#bad + 1] = "-" .. letter .. " VALUE" end
+			if rest:match("^#") and not A.NUMBER[letter] and letter ~= "b" then bad[#bad + 1] = "-" .. letter .. "#" end
+		end
+		for name in line:gmatch("%-%-([%w-]+) %u%u") do
+			if not A.LONG_VALUE[name] then bad[#bad + 1] = "--" .. name .. " VALUE" end
+		end
+	end
+	io.write(table.concat(bad, " "))'))
+expect "the parser knows every option in zstd -H" "$unknown" ""
+
+# ── Files are zstd's ─────────────────────────────────────────────────────────
+fresh
+cp d/top.txt file
+z file 2>/dev/null
+expect "a file is compressed by zstd with the arguments as given" "$(cat "$tmpdir/zstd.log")" "file"
+expect_true "the file round-trips" cmp -s file <("$real_zstd" -dc file.zst)
+mv file file.orig
+: >"$tmpdir/zstd.log"
+z file.zst 2>/dev/null
+expect "a .zst input is decompressed without -d" "$(cat "$tmpdir/zstd.log")" "-d file.zst"
+expect_true "the decompressed file matches" cmp -s file file.orig
+z -z file.zst 2>/dev/null
+expect_true "-z compresses a .zst file again" test -f file.zst.zst
+expect "zstd operations pass through unchanged" "$(z -t file.zst 2>/dev/null; echo "rc=$?"; tail -1 "$tmpdir/zstd.log")" \
+	"$(printf 'rc=0\n-t file.zst')"
+expect "stdin is compressed to stdout" "$(printf hello | z | z -d)" "hello"
+
+# ── Directories become archives ──────────────────────────────────────────────
+fresh
+message=$(z d 2>&1)
+expect "a directory becomes NAME.tar.zst holding NAME/" "$(members d.tar.zst)" "$D_MEMBERS"
+expect "archiving reports the archive" "$message" "d/ => d.tar.zst ($(wc -c <d.tar.zst | tr -d ' ') B)"
+expect_true "the directory is kept" test -f d/sub/f
+expect "zstd gets the mode, -c and nothing else" "$(cat "$tmpdir/zstd.log")" "-z -c"
+cp d.tar.zst saved
+expect "an existing archive is kept without -f" "$(z d 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: d.tar.zst already exists; use -f to replace it\nrc=1')"
+expect_true "the existing archive is unchanged" cmp -s d.tar.zst saved
+echo stale >d.tar.zst
+z -f d 2>/dev/null
+expect "-f replaces the archive" "$(members d.tar.zst)" "$D_MEMBERS"
+expect "no temporary file is left" "$(leftovers)" "0"
+
+fresh
+mkdir -p a/b && mv d a/b/
+z a/b/d/ 2>/dev/null
+expect "a nested path with a trailing slash archives beside itself" "$(members a/b/d.tar.zst)" "$D_MEMBERS"
+z -c a/b/d >stream 2>/dev/null
+expect "-c writes the archive to stdout" "$(members stream)" "$D_MEMBERS"
+mkdir out && z -o out/named.tar.zst a/b/d 2>/dev/null
+expect "-o names the archive" "$(members out/named.tar.zst)" "$D_MEMBERS"
+(cd a/b/d && z . 2>/dev/null)
+expect "a directory given as . is archived by its real name" "$(members a/b/d.tar.zst)" "$D_MEMBERS"
+
+fresh
+: >"$tmpdir/zstd.log"
+z -kf19T2 --long=24 -q d
+expect "zstd options are forwarded in order" "$(cat "$tmpdir/zstd.log")" "-z -19 -T2 --long=24 -q -c"
+mkdir -- -dash && echo x >-dash/f
+z -- -dash 2>/dev/null
+expect "a name starting with - is archived" "$(members -dash.tar.zst)" "./-dash/ ./-dash/f "
+ln -s d dl
+expect "a symlinked directory needs -f" "$(z dl 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: dl is a symbolic link to a directory; use -f to archive its target\nrc=1')"
+z -f dl 2>/dev/null
+expect "-f archives the symlinked directory's contents" "$(members dl.tar.zst)" \
+	"dl/./ dl/./link dl/./sub/ dl/./sub/empty/ dl/./sub/f dl/./top.txt "
+z -r d 2>/dev/null
+expect "-r leaves the directory to zstd" "$(tail -1 "$tmpdir/zstd.log"; test -f d/sub/f.zst && echo compressed)" \
+	"$(printf -- '-r d\ncompressed')"
+
+fresh
+chmod 000 d/top.txt
+expect "a tar failure writes nothing" "$(z d >/dev/null 2>&1; echo "rc=$?"; ls; leftovers)" "$(printf 'rc=1\nd\n0')"
+chmod 644 d/top.txt
+expect "a zstd failure writes nothing" "$(ZST_TEST_FAIL_ZSTD=1 z d >/dev/null 2>&1; echo "rc=$?"; ls; leftovers)" \
+	"$(printf 'rc=1\nd\n0')"
+expect "one failure does not stop the rest" "$(z missing d >/dev/null 2>&1; echo "rc=$?"; ls)" "$(printf 'rc=1\nd\nd.tar.zst')"
+expect "inputs that disagree need -z or -d" "$(z d d.tar.zst 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: some inputs end in .zst and some do not; use -z to compress them all or -d to decompress them all\nrc=1')"
+expect "-o names one output" "$(z -z -o x d d 2>&1; echo "rc=$?")" "$(printf 'zst: -o names one output, but there are 2 inputs\nrc=1')"
+expect "options that redirect zstd's own outputs are refused" "$(z --output-dir-flat x d 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: --output-dir-flat cannot be combined with directories or archives\nrc=1')"
+expect "the root directory is refused" "$(z / 2>&1; echo "rc=$?"; z // 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: cannot archive the root directory\nrc=1\nzst: cannot archive the root directory\nrc=1')"
+expect "an unknown option is refused" "$(z -Q d 2>&1; echo "rc=$?")" \
+	"$(printf "zst: unknown option -Q\nTry 'zst --help' for usage.\nrc=1")"
+
+# ── Archives extract back ────────────────────────────────────────────────────
+fresh
+z d 2>/dev/null
+mv d d.orig
+message=$(z d.tar.zst 2>&1)
+expect "extraction reports what it made" "$message" "d.tar.zst => d/"
+expect_true "the extracted tree matches" diff -r d d.orig
+expect "symbolic links survive" "$(readlink d/link)" "sub/f"
+expect "no temporary directory is left" "$(leftovers)" "0"
+echo changed >d/sub/f
+expect "an existing entry stops the whole extraction" "$(z d.tar.zst 2>&1; echo "rc=$?")" \
+	"$(printf 'zst: d.tar.zst: d already exists; nothing was extracted (use -f to extract over it)\nrc=1')"
+expect "the existing file is untouched" "$(cat d/sub/f; leftovers)" "$(printf 'changed\n0')"
+echo extra >d/extra
+z -f d.tar.zst 2>/dev/null
+expect "-f extracts over existing files and keeps others" "$(cat d/sub/f d/extra)" "$(printf 'hi\nextra')"
+mkdir dest
+z -d -o dest/new d.tar.zst 2>/dev/null
+expect_true "-o extracts into a new directory" diff -r dest/new/d d.orig
+expect "-dc writes the tar stream" "$(z -dc d.tar.zst 2>/dev/null | tar -tf - | LC_ALL=C sort | tr '\n' ' ')" "$D_MEMBERS"
+expect "-l passes through without extracting" "$(z -l d.tar.zst >/dev/null 2>&1; tail -1 "$tmpdir/zstd.log")" "-l d.tar.zst"
+
+fresh
+mkdir -p bomb/one bomb/ro && echo 1 >bomb/one/f && echo 2 >bomb/two.txt && echo 3 >bomb/ro/f && chmod 555 bomb/ro
+tar -cf - -C bomb one two.txt ro | "$real_zstd" -q -o bomb.tar.zst
+echo mine >two.txt
+expect "an archive with several entries extracts all or nothing" "$(z bomb.tar.zst >/dev/null 2>&1; echo "rc=$?"; ls; leftovers)" \
+	"$(printf 'rc=1\nbomb\nbomb.tar.zst\nd\ntwo.txt\n0')"
+mv two.txt mine.txt
+z bomb.tar.zst 2>/dev/null
+expect "the entries land once nothing is in the way" "$(cat one/f two.txt ro/f)" "$(printf '1\n2\n3')"
+expect_true "a read-only directory stays read-only" test ! -w ro
+z d 2>/dev/null && mv d d.orig && head -c 40 d.tar.zst >cut.tar.zst
+expect "a damaged archive extracts nothing" "$(z cut.tar.zst >/dev/null 2>&1; echo "rc=$?"; ls -d d 2>/dev/null; leftovers)" \
+	"$(printf 'rc=1\n0')"
+
+# ── --rm moves sources to the Trash ──────────────────────────────────────────
+fresh
+z_trash --rm d 2>/dev/null
+expect "--rm sends the archived directory to rm-safe" "$(cat "$tmpdir/rm-safe.log"; ls)" "$(printf -- '-r -- d\nd.tar.zst')"
+z_trash --rm d.tar.zst 2>/dev/null
+expect "--rm sends the extracted archive to rm-safe" "$(tail -1 "$tmpdir/rm-safe.log"; ls)" "$(printf -- '-- d.tar.zst\nd')"
+: >"$tmpdir/rm-safe.log"
+z d 2>/dev/null
+expect "--rm does nothing when archiving fails" "$(z_trash --rm d >/dev/null 2>&1; echo "rc=$?"; cat "$tmpdir/rm-safe.log"; ls)" \
+	"$(printf 'rc=1\nd\nd.tar.zst')"
+fresh
+expect "--rm without rm-safe does nothing" "$(z --rm d 2>&1; echo "rc=$?"; ls)" \
+	"$(printf 'zst: --rm moves directories and archives to the Trash with rm-safe, which is not on PATH; nothing was done\nrc=1\nd')"
+
+# ── zst itself ───────────────────────────────────────────────────────────────
+expect "--about is one line" "$(z --about)" "Compress or decompress with Zstandard; directories become .tar.zst archives and extract back"
+expect "--help starts with the usage line" "$(z --help | head -1)" "Usage: zst [OPTIONS] [PATH...]"
+
+echo "All $tests tests completed"
+if [[ $fails -ne 0 ]]; then
+	echo "$fails of $tests tests failed" >&2
+fi
+exit "$fails"
