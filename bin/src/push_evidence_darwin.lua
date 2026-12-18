@@ -212,10 +212,17 @@ function M.settle(ctx)
 		end
 		overridden=over[1]
 		within[#within+1]=overridden.line..'; skipped by override: '..override.reason
-		local log=ctx.override_log and io.open(ctx.override_log,'a')
-		if not log then ctx.fail('cannot log the Darwin override to '..tostring(ctx.override_log)..'; nothing was skipped') end
-		log:write(os.date('%Y-%m-%dT%H:%M:%S%z'),'\t',tostring(ctx.repository or 'check'),'\t',override.tip,'\t',override.reason,'\n')
-		log:close()
+		-- One JSON record per line (schema darwin-override/1), so a reason with a tab or line break stays one record.
+		-- Overrides logged before 2026-12-18 are TSV lines in darwin-overrides.log, which this leaves as it was.
+		local record=cjson.encode({schema='darwin-override/1',
+			time=(os.date('%Y-%m-%dT%H:%M:%S%z'):gsub('([+-]%d%d)(%d%d)$','%1:%2')),
+			repository=tostring(ctx.repository or 'check'),tip=override.tip,reason=override.reason})
+		local log=record and ctx.override_log and io.open(ctx.override_log,'a')
+		local logged=log and log:write(record,'\n')
+		local closed=log and log:close()
+		if not (logged and closed) then
+			ctx.fail('cannot log the Darwin override to '..tostring(ctx.override_log)..'; nothing was skipped')
+		end
 	end
 	ctx.write('Push evidence: ---------------------------------------------------------------------\n'..
 		'Push evidence: DARWIN CHECKS SKIPPED'..(overridden and ' BY OVERRIDE' or '')..'. The Mac builder is excluded (generation '..

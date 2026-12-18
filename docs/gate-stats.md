@@ -61,7 +61,10 @@ The local JSONL writer keeps one 2 MiB file and one predecessor. Rotation
 expires older events and feedback. Concurrent access uses a nonblocking
 lock. If busy, unavailable or missing LuaJIT with lua-cjson, a hook may
 lose an event. Hook diagnostics and exit decisions take priority. Malformed
-records are skipped with a diagnostic on read. No upload or sync is needed.
+records are skipped on read with a diagnostic naming each one's file and line.
+A last line without its newline is reported as cut short, as by a crash
+during a write, and the next event starts on a fresh line instead of joining
+it. No upload or sync is needed.
 
 ## Locate the conversation behind a finding
 

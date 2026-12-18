@@ -48,7 +48,9 @@ directory where a link belongs, refuses the whole run. A file replaced by a link
 is moved, not deleted, into
 `$XDG_STATE_HOME/agent-hooks/backups/<time>-<pid>/` along with each settings
 file's previous contents, and every action (with the old file's SHA-256 or the
-old link target) is appended to `$XDG_STATE_HOME/agent-hooks/log.jsonl`. A
+old link target) is appended to `$XDG_STATE_HOME/agent-hooks/log.jsonl`, one
+JSON record per line with `schema` `agent-hooks-log/1` (records written before
+2026-12-18 have no `schema` field). A
 second run reports that the hooks are current and changes nothing.
 
 Codex asks you to trust hook entries it has not seen before; expect that prompt

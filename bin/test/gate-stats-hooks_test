@@ -60,7 +60,15 @@ test -s "$log.1"
 "$stats" --rule conflict-markers --json | jq -e '.[0].hits==2' >/dev/null
 printf 'partial record\n' >> "$log"
 "$stats" --rule store-walk --json 2>"$work/diagnostic" | jq -e '.[0].hits==2' >/dev/null
-grep -q '1 malformed' "$work/diagnostic"
+grep -q '1 malformed records: events.jsonl line 2$' "$work/diagnostic"
+# A record cut short at the end of the log is named as such, and the next event
+# starts on a fresh line instead of joining it.
+printf '{"v":1,"epo' >> "$log"
+"$stats" --rule store-walk --json 2>"$work/diagnostic" | jq -e '.[0].hits==2' >/dev/null
+grep -q '2 malformed records: events.jsonl line 2, events.jsonl line 3 (cut short)$' "$work/diagnostic"
+ALLOW_GIT_CONFLICT_MARKERS=1 "$root/bin/git-conflict-marker-gate" 2>/dev/null
+"$stats" --rule conflict-markers --json 2>"$work/diagnostic" | jq -e '.[0].hits==3' >/dev/null
+grep -q '2 malformed records: events.jsonl line 2, events.jsonl line 3$' "$work/diagnostic"
 if "$stats" --feedback deadbeef0000 useful 2>/dev/null; then exit 1; fi
 # The Codex adapter must retain the native ID even if the log arrives later.
 unset CODEX_HOME CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID

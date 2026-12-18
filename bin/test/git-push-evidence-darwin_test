@@ -155,13 +155,25 @@ check contains "$output" '10 of 10 code commits'
 push "${c[11]}"; check test "$rc" != 0
 check contains "$output" "more than 10 code commits since Darwin checks last passed at $(short "$base")"
 check contains "$output" "PUSH_EVIDENCE_DARWIN_OVERRIDE=\"$(short "${c[11]}"): "
-check test ! -e "$XDG_STATE_HOME/push-evidence/darwin-overrides.log"
-PUSH_EVIDENCE_DARWIN_OVERRIDE="${c[11]:0:9}: release blocker, Mac back Friday" push "${c[11]}"; check test "$rc" = 0
+check test ! -e "$XDG_STATE_HOME/push-evidence/darwin-overrides.jsonl"
+# Overrides logged before the JSONL log stay in the old TSV file, untouched.
+legacy="$XDG_STATE_HOME/push-evidence/darwin-overrides.log"
+mkdir -p "${legacy%/*}"
+printf '2026-12-01T09:00:00-0500\tgithub.com/pmarreck/demo\t%s\tolder override\n' "${c[3]}" >"$legacy"
+legacy_before=$(cat "$legacy")
+# A reason with a tab and a line break stays one record with its exact text.
+reason=$'release blocker,\tMac back\nFriday'
+PUSH_EVIDENCE_DARWIN_OVERRIDE="${c[11]:0:9}: $reason" push "${c[11]}"; check test "$rc" = 0
 check contains "$output" 'DARWIN CHECKS SKIPPED BY OVERRIDE'
-check contains "$output" 'skipped by override: release blocker, Mac back Friday'
-log="$XDG_STATE_HOME/push-evidence/darwin-overrides.log"
+check contains "$output" 'skipped by override: release blocker,'
+log="$XDG_STATE_HOME/push-evidence/darwin-overrides.jsonl"
 check test "$(wc -l < "$log")" = 1
-check contains "$(cat "$log")" "github.com/pmarreck/demo	${c[11]}	release blocker, Mac back Friday"
+check test "$(jq -r .schema "$log")" = darwin-override/1
+check test "$(jq -r .repository "$log")" = github.com/pmarreck/demo
+check test "$(jq -r .tip "$log")" = "${c[11]}"
+check test "$(jq -r .reason "$log")" = "$reason"
+check test "$(jq -r '.time | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$")' "$log")" = true
+check test "$(cat "$legacy")" = "$legacy_before"
 # The same override, still exported, does not carry over to another tip.
 PUSH_EVIDENCE_DARWIN_OVERRIDE="${c[10]:0:9}: still exported" push "${c[11]}"; check test "$rc" != 0
 check contains "$output" 'which is not a tip whose Darwin checks this push would skip'

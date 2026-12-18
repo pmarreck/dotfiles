@@ -108,8 +108,16 @@ local function main()
     if arg[1]=="--about" then print("gate-stats • dotfiles • private local gate event log v1"); return end
     local now=os.time()
     local o=M.parse(arg,now)
-    local rows,bad=store.read()
-    if bad>0 then io.stderr:write("gate-stats skipped ",bad," malformed records\n") end
+    local rows,bad,problems=store.read()
+    if bad>0 then
+        local where={}
+        for i=1,math.min(#problems,5) do
+            local p=problems[i]
+            where[#where+1]=p.file.." line "..p.line..(p.cut_short and " (cut short)" or "")
+        end
+        io.stderr:write("gate-stats skipped ",bad," malformed records: ",table.concat(where,", "),
+            #problems>5 and ", ..." or "","\n")
+    end
     if o.locate then
         for _,e in ipairs(rows) do
             if e.id==o.locate then

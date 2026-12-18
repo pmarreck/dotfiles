@@ -128,6 +128,19 @@ function M.append(row)
             assert(os.rename(path,path..".1"))
             fd = open(path,create+append+1)
             assert(fd>=0,"cannot rotate gate-stats log")
+            size = 0
+        end
+        -- A record cut short, as by a crash during a write, has no newline. Start on a fresh line so this record
+        -- does not join it and get lost too.
+        if size>0 then
+            local reader = open(path,0)
+            if reader>=0 then
+                local last = ffi.new("char[1]")
+                if tonumber(C.lseek(reader,size-1,0))==size-1 and tonumber(C.read(reader,last,1))==1 and last[0]~=10 then
+                    line = "\n"..line
+                end
+                C.close(reader)
+            end
         end
         local n = C.write(fd,line,#line)
         C.close(fd)
@@ -155,21 +168,34 @@ function M.read()
                 local n = tonumber(C.read(fd,buf,capacity))
                 C.close(fd)
                 assert(n>=0,"cannot read log")
-                data[#data+1] = ffi.string(buf,n)
+                data[#data+1] = {name=file:match("[^/]*$"),text=ffi.string(buf,n)}
             elseif ffi.errno()~=2 then error("cannot open log") end
         end
         return data
     end)
-    local rows, bad = {},0
-    for _,data in ipairs(chunks) do
-        for line in data:gmatch("[^\n]+") do
-            local r = json.decode(line)
-            if type(r)=="table" and r.v==1 and type(r.epoch)=="number" and
-                ((rules[r.rule] and actions[r.action] and type(r.id)=="string" and type(r.fingerprint)=="string")
-                or (r.target and r.feedback)) then rows[#rows+1]=r else bad=bad+1 end
+    -- Each skipped record is reported with its file and line. A last line without its newline was cut short, as by
+    -- a crash during a write; anything else that does not decode to a known record is damaged.
+    local rows, bad, problems = {},0,{}
+    for _,chunk in ipairs(chunks) do
+        local data, start, number = chunk.text, 1, 0
+        while start<=#data do
+            local stop = data:find("\n",start,true)
+            local line = data:sub(start,(stop or #data+1)-1)
+            number = number+1
+            if line~="" then
+                local r = json.decode(line)
+                if type(r)=="table" and r.v==1 and type(r.epoch)=="number" and
+                    ((rules[r.rule] and actions[r.action] and type(r.id)=="string" and type(r.fingerprint)=="string")
+                    or (r.target and r.feedback)) then rows[#rows+1]=r
+                else
+                    bad = bad+1
+                    problems[#problems+1] = {file=chunk.name,line=number,cut_short=not stop}
+                end
+            end
+            start = (stop or #data)+1
         end
     end
-    return rows,bad
+    return rows,bad,problems
 end
 -- For shell hooks, pass only static rule codes. Hook wrappers absorb errors.
 if ...=="record" or ...=="record-hook" then M.record(arg[2],arg[3]) end

@@ -223,7 +223,10 @@ records each commit whose Darwin checks pass under
 clone without a recent record asks for an override sooner. Past the limit,
 `PUSH_EVIDENCE_DARWIN_OVERRIDE="TIP: reason"` skips them for that one tip; the
 gate prints it and logs it privately under
-`$XDG_STATE_HOME/push-evidence/darwin-overrides.log`. An unreachable,
+`$XDG_STATE_HOME/push-evidence/darwin-overrides.jsonl`, one JSON record per
+line with schema `darwin-override/1`, time, repository, tip and reason.
+Overrides logged before 2026-12-18 stay in the TSV file `darwin-overrides.log`
+beside it, unchanged. An unreachable,
 slow or malformed status means included, so nothing is skipped.
 `git config pushEvidence.darwinClient` names another client command.
 Counting history rather than pushes keeps racing, failed and repeated
