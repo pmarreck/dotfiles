@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Tests for zst that set extended attributes. They run in the host phase of ./test (see NOT_HERMETIC): the Linux Nix
+# sandbox's seccomp filter makes every setxattr fail with ENOTSUP.
+
+# shellcheck source=bin/test/_zst_kit
+source "$(dirname "${BASH_SOURCE[0]}")/_zst_kit"
+
+# ── bsdtar keeps attributes out of the tar stream ────────────────────────────
+fresh
+expect_true "the fixture's file holds an attribute" "$xattr_stream" put d/top.txt zst-test <<<"hello"
+expect_true "bsdtar on its own archives the attribute" \
+	test "$("$bsd_tar" -cf - d | LC_ALL=C grep -ac xattr)" -gt 0
+on mac-bsd -q d
+expect "zst's bsdtar archive has no attribute headers" "$("$real_zstd" -dc d.tar.zst | LC_ALL=C grep -ac xattr)" "0"
+expect "or ._ metadata entries" "$(members d.tar.zst)" "$D_MEMBERS"
+
+finish

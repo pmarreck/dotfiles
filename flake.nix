@@ -14,6 +14,8 @@
     roc_luajit.url = "github:pmarreck/roc_luajit/fbc131fe353ccbad9ca2f77ab652b6f75d5180fe";
     # Locale-free ordering for the test inventory, so the Nix check and a host run list it alike.
     romantic_collation.url = "github:pmarreck/romantic_collation/a1eab7e17248ceb8b62052b5d5017c7da2870e46";
+    # Portable extended attributes; zst's tests set attributes with it.
+    xattr_stream.url = "github:pmarreck/xattr_stream/e721f368faa9e6e94caf7f1d9bedb5618380f7a4";
     printable_binary_src = {
       url = "github:pmarreck/printable-binary/cdefa95e4590fa016967e0e6ccb3b96c19c44c7e";
       flake = false;
@@ -24,7 +26,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, glob, jumpscript, roc_luajit, romantic_collation, printable_binary_src, zig_overlay }:
+  outputs = { self, nixpkgs, flake-utils, glob, jumpscript, roc_luajit, romantic_collation, xattr_stream, printable_binary_src, zig_overlay }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
@@ -61,6 +63,7 @@
           jq ripgrep fd tmux expect git openssh b3sum zsh
           nodejs_24  # erect-agent-stack native context discovery uses node:sqlite
           gzip gnutar zip unzip xz zstd bc file which
+          libarchive   # bsdtar, the tar zst falls back to without GNU tar
           gnupg rage rsync
           (luajit.withPackages (luaPackages: [ luaPackages.lua-cjson ]))
           perl
@@ -80,6 +83,7 @@
             jumpscript.packages.${system}.default
             roc_luajit.packages.${system}.roc
             romantic_collation.packages.${system}.default
+            xattr_stream.packages.${system}.default
             printableBinary
           ];
         # The check's source without the documentation no check reads; the push

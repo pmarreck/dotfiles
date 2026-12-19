@@ -1,0 +1,143 @@
+# shellcheck shell=bash
+# Shared setup for zst's tests, sourced by zst_test and zst_xattr_test. zstd and GNU tar are the oracles: every
+# archive zst writes is read back with them, and logging wrappers record exactly what zst handed to zstd and tar. zst
+# runs with a PATH of only the tools it needs, so a fake rm-safe can stand in for the Trash and missing tools can be
+# tested.
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+zst="$root/bin/zst"
+test_name=$(basename "$0")
+
+fails=0
+tests=0
+tmpdir=$(mktemp --tmpdir -d "$test_name.XXXXXX")
+cleanup() {
+	chmod -R u+rwx "$tmpdir" 2>/dev/null
+	rm -rf "$tmpdir"
+}
+trap cleanup EXIT
+# zstd asks before overwriting when it can read an answer; with stdin closed off, a regression fails instead of waiting.
+exec </dev/null
+
+pass() { echo "✓ Test passed: $1"; }
+fail() {
+	echo "✗ Test failed: $1" >&2
+	((fails++))
+}
+expect() { # NAME ACTUAL EXPECTED
+	((tests++))
+	if [[ "$2" == "$3" ]]; then pass "$1"; else
+		fail "$1"
+		printf '  Expected: %s\n  Actual:   %s\n' "$3" "$2" >&2
+	fi
+}
+expect_true() { # NAME COMMAND...
+	local name=$1
+	shift
+	((tests++))
+	if "$@"; then pass "$name"; else fail "$name"; fi
+}
+finish() {
+	echo "All $tests tests completed"
+	if [[ $fails -ne 0 ]]; then
+		echo "$fails of $tests tests failed" >&2
+	fi
+	exit "$fails"
+}
+need() { # NAME FOUND: stop when a required tool is missing
+	[[ -n $2 ]] || { echo "$test_name: $1 is required" >&2; exit 1; }
+}
+
+# GNU tar, which zst prefers, is tar on Linux and usually gtar on macOS. bsdtar is its fallback.
+gnu_tar=""
+for name in gtar gnutar tar; do
+	candidate=$(command -v "$name") || continue
+	if [[ $("$candidate" --version 2>/dev/null) == *"GNU tar"* ]]; then
+		gnu_tar=$candidate
+		break
+	fi
+done
+need "GNU tar" "$gnu_tar"
+bsd_tar=$(command -v bsdtar)
+need "bsdtar (libarchive)" "$bsd_tar"
+real_zstd=$(command -v zstd)
+need zstd "$real_zstd"
+xattr_stream=$(command -v xattr-stream)
+need xattr-stream "$xattr_stream"
+mv_path=$(command -v mv)
+
+tools="$tmpdir/tools"
+fake_trash="$tmpdir/fake-trash"
+mkdir -p "$tools" "$fake_trash/bin" "$fake_trash/files"
+for tool in luajit bash; do
+	ln -s "$(command -v "$tool")" "$tools/$tool" || exit 1
+done
+ln -s "$gnu_tar" "$tools/tar"
+ln -s "$xattr_stream" "$tools/xattr-stream"
+cat >"$tools/zstd" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/zstd.log"
+[[ -n "\${ZST_TEST_FAIL_ZSTD:-}" ]] && exit 1
+exec "$real_zstd" "\$@"
+EOF
+cat >"$fake_trash/bin/rm-safe" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/rm-safe.log"
+[[ \$1 == -r ]] && shift
+[[ \$1 == -- ]] && shift
+"$mv_path" -- "\$1" "$fake_trash/files/"
+EOF
+chmod +x "$tools/zstd" "$fake_trash/bin/rm-safe"
+
+# Tool directories laid out as on a Mac with GNU tar (gtar beside bsdtar as tar), a Mac without it, a system with
+# some other tar and one with none. Wrappers log each call to tar.log and run the real tar.
+logged() { # DIR NAME TARGET
+	cat >"$1/$2" <<EOF
+#!$BASH
+printf '%s\n' "$2 \$*" >>"$tmpdir/tar.log"
+exec "$3" "\$@"
+EOF
+	chmod +x "$1/$2"
+}
+cat >"$tmpdir/other-tar" <<EOF
+#!$BASH
+[[ \$1 == --version ]] && { echo "tar (other) 1.0"; exit 0; }
+exec "$gnu_tar" "\$@"
+EOF
+chmod +x "$tmpdir/other-tar"
+for layout in mac-gnu mac-bsd other none; do
+	mkdir -p "$tmpdir/$layout"
+	ln -s "$tools/luajit" "$tools/bash" "$tools/zstd" "$tools/xattr-stream" "$tmpdir/$layout/"
+done
+logged "$tmpdir/mac-gnu" gtar "$gnu_tar"
+logged "$tmpdir/mac-gnu" tar "$bsd_tar"
+logged "$tmpdir/mac-bsd" tar "$bsd_tar"
+logged "$tmpdir/other" tar "$tmpdir/other-tar"
+
+z() { PATH="$tools" "$zst" "$@"; }
+z_trash() { PATH="$tools:$fake_trash/bin" "$zst" "$@"; }
+on() { # LAYOUT ARGS...
+	local layout=$1
+	shift
+	PATH="$tmpdir/$layout" "$zst" "$@"
+}
+tar_calls() { grep -v -- ' --version$' "$tmpdir/tar.log"; }
+# shellcheck disable=SC2034 # used by the tests that source this kit
+BSD_WARNING="zst: warning: no GNU tar is on PATH (as gtar, gnutar or tar), so bsdtar is used; GNU tar is preferred to bsdtar"
+# GNU tar lists every member; bsdtar on macOS hides ._ metadata entries.
+members() { "$real_zstd" -dc -- "$1" | "$gnu_tar" -tf - | LC_ALL=C sort | tr '\n' ' '; }
+leftovers() { find . -name '.zst-*' | wc -l | tr -d ' '; }
+# A fresh case directory holding the sample tree d/.
+fresh() {
+	case_dir=$(mktemp -d "$tmpdir/case.XXXXXX")
+	cd "$case_dir" || exit 1
+	mkdir -p d/sub/empty
+	echo hi >d/sub/f
+	printf 'top %.0s' {1..200} >d/top.txt
+	ln -s sub/f d/link
+	: >"$tmpdir/zstd.log"
+	: >"$tmpdir/rm-safe.log"
+	: >"$tmpdir/tar.log"
+}
+# shellcheck disable=SC2034 # used by the tests that source this kit
+D_MEMBERS="d/ d/link d/sub/ d/sub/empty/ d/sub/f d/top.txt "

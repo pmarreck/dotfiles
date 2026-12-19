@@ -54,7 +54,10 @@ zst itself:
   -V, --version      Show zstd's version
 
 Extraction is all or nothing: without -f, if any top-level entry of the archive already exists,
-nothing is extracted. Interrupted runs can leave a hidden .zst-*.tmp file or directory behind.]=]
+nothing is extracted. Interrupted runs can leave a hidden .zst-*.tmp file or directory behind.
+
+Directories and archives use GNU tar, found as gtar, gnutar or tar. Without it zst uses bsdtar and
+warns; bsdtar then leaves out extended attributes, ACLs, file flags and macOS ._ metadata files.]=]
 
 local opts
 local failures = 0
@@ -66,6 +69,7 @@ local function fail(message)
 	return false
 end
 local function info(message) if opts.verbosity >= 2 then io.stderr:write(message, "\n") end end
+local function warn(message) if opts.verbosity >= 2 then say("warning: " .. message) end end -- -q hides it, as in zstd
 local function errno_text() return ffi.string(ffi.C.strerror(ffi.errno())) end
 local function quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
 local function quote_all(list)
@@ -157,6 +161,33 @@ local function move(from, to)
 	return ok, err
 end
 
+-- The tar that archives and extracts: GNU tar when one is on PATH, else whatever tar is, with a warning. The probe
+-- prints "gnu NAME", "bsd tar" or "other tar", and nothing when there is no tar at all.
+local TAR_PROBE = [=[
+for name in gtar gnutar tar; do
+	command -v "$name" >/dev/null 2>&1 || continue
+	version=$("$name" --version 2>/dev/null)
+	case $version in *"GNU tar"*) echo "gnu $name"; exit 0;; esac
+done
+command -v tar >/dev/null 2>&1 || exit 0
+case $version in *bsdtar*) echo "bsd tar";; *) echo "other tar";; esac]=]
+-- bsdtar archives what GNU tar leaves out by default. GNU tar warns about bsdtar's LIBARCHIVE.xattr headers and
+-- unpacks macOS metadata as stray ._NAME files, so bsdtar is asked for the same archive GNU tar would write.
+local BSDTAR_PLAIN = " --no-mac-metadata --no-xattrs --no-acls --no-fflags"
+local function find_tar()
+	local pipe = io.popen(TAR_PROBE) -- run by /bin/sh
+	local kind, name = (pipe:read("*l") or ""):match("^(%a+) (%S+)$")
+	pipe:close()
+	if not kind then return nil end
+	if kind == "bsd" then
+		warn("no GNU tar is on PATH (as gtar, gnutar or tar), so bsdtar is used; GNU tar is preferred to bsdtar")
+		return { extract = name, create = name .. BSDTAR_PLAIN }
+	end
+	if kind == "other" then warn("tar is neither GNU tar nor bsdtar; GNU tar is preferred") end
+	return { extract = name, create = name }
+end
+local tar
+
 local function trash(path, recursive)
 	if bash("rm-safe " .. (recursive and "-r " or "") .. "-- " .. quote(path)) then return true end
 	return fail("rm-safe could not move " .. path .. " to the Trash")
@@ -192,7 +223,7 @@ local function archive_job(path, linked)
 	end
 	local member = linked and base .. "/." or base
 	if member:sub(1, 1) == "-" then member = "./" .. member end
-	local compress = "tar -cf - -C " .. quote(parent) .. " " .. quote(member) .. " | zstd " ..
+	local compress = tar.create .. " -cf - -C " .. quote(parent) .. " " .. quote(member) .. " | zstd " ..
 		quote_all(zstd_options("-z", { "-c" }))
 	if opts.stdout then
 		if not bash(compress) then return fail(path .. ": archiving failed") end
@@ -231,7 +262,7 @@ local function extract_job(path)
 	end
 	if not is_directory(dest) then return fail(dest .. " is not a directory") end
 	local decompress = "zstd " .. quote_all(zstd_options("-d", { "-c", opts.force and "-f" or nil })) ..
-		" -- " .. quote(path) .. " | tar -xf - -C "
+		" -- " .. quote(path) .. " | " .. tar.extract .. " -xf - -C "
 	if opts.force then
 		if not bash(decompress .. quote(dest)) then return fail(path .. ": extraction failed") end
 		info(path .. " => " .. dest)
@@ -342,6 +373,17 @@ end
 if opts.remove and not opts.stdout and not bash("command -v rm-safe >/dev/null 2>&1") then
 	say("--rm moves directories and archives to the Trash with rm-safe, which is not on PATH; nothing was done")
 	os.exit(1)
+end
+local tar_jobs = 0
+for _, kind in ipairs(jobs) do
+	if kind == "archive" or kind == "linked" or kind == "extract" then tar_jobs = tar_jobs + 1 end
+end
+if tar_jobs > 0 then
+	tar = find_tar()
+	if not tar then
+		say("directories and archives need tar (GNU tar is preferred), which is not on PATH; nothing was done")
+		os.exit(1)
+	end
 end
 
 for k, path in ipairs(opts.inputs) do

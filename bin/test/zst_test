@@ -1,80 +1,9 @@
 #!/usr/bin/env bash
-# Tests for zst. zstd and tar are the oracles: every archive zst writes is read back with them, and a logging zstd
-# wrapper records exactly which arguments zst handed to zstd. zst runs with a PATH of only the tools it needs, so a
-# fake rm-safe can stand in for the Trash and its absence can be tested.
+# Tests for zst that run anywhere, the Nix sandbox included. Tests that set extended attributes are in zst_xattr_test,
+# because the Linux sandbox refuses setxattr. The setup both share is in _zst_kit.
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-zst="$root/bin/zst"
-
-fails=0
-tests=0
-tmpdir=$(mktemp --tmpdir -d zst_test.XXXXXX)
-cleanup() {
-	chmod -R u+rwx "$tmpdir" 2>/dev/null
-	rm -rf "$tmpdir"
-}
-trap cleanup EXIT
-# zstd asks before overwriting when it can read an answer; with stdin closed off, a regression fails instead of waiting.
-exec </dev/null
-
-pass() { echo "✓ Test passed: $1"; }
-fail() {
-	echo "✗ Test failed: $1" >&2
-	((fails++))
-}
-expect() { # NAME ACTUAL EXPECTED
-	((tests++))
-	if [[ "$2" == "$3" ]]; then pass "$1"; else
-		fail "$1"
-		printf '  Expected: %s\n  Actual:   %s\n' "$3" "$2" >&2
-	fi
-}
-expect_true() { # NAME COMMAND...
-	local name=$1
-	shift
-	((tests++))
-	if "$@"; then pass "$name"; else fail "$name"; fi
-}
-
-tools="$tmpdir/tools"
-fake_trash="$tmpdir/fake-trash"
-mkdir -p "$tools" "$fake_trash/bin" "$fake_trash/files"
-for tool in luajit bash tar; do
-	ln -s "$(command -v "$tool")" "$tools/$tool" || exit 1
-done
-real_zstd=$(command -v zstd) || { echo "zst_test: zstd is required" >&2; exit 1; }
-mv_path=$(command -v mv)
-cat >"$tools/zstd" <<EOF
-#!$BASH
-printf '%s\n' "\$*" >>"$tmpdir/zstd.log"
-[[ -n "\${ZST_TEST_FAIL_ZSTD:-}" ]] && exit 1
-exec "$real_zstd" "\$@"
-EOF
-cat >"$fake_trash/bin/rm-safe" <<EOF
-#!$BASH
-printf '%s\n' "\$*" >>"$tmpdir/rm-safe.log"
-[[ \$1 == -r ]] && shift
-[[ \$1 == -- ]] && shift
-"$mv_path" -- "\$1" "$fake_trash/files/"
-EOF
-chmod +x "$tools/zstd" "$fake_trash/bin/rm-safe"
-
-z() { PATH="$tools" "$zst" "$@"; }
-z_trash() { PATH="$tools:$fake_trash/bin" "$zst" "$@"; }
-members() { "$real_zstd" -dc -- "$1" | tar -tf - | LC_ALL=C sort | tr '\n' ' '; }
-leftovers() { find . -name '.zst-*' | wc -l | tr -d ' '; }
-# A fresh case directory holding the sample tree d/.
-fresh() {
-	case_dir=$(mktemp -d "$tmpdir/case.XXXXXX")
-	cd "$case_dir" || exit 1
-	mkdir -p d/sub/empty
-	echo hi >d/sub/f
-	printf 'top %.0s' {1..200} >d/top.txt
-	ln -s sub/f d/link
-	: >"$tmpdir/zstd.log"
-	: >"$tmpdir/rm-safe.log"
-}
-D_MEMBERS="d/ d/link d/sub/ d/sub/empty/ d/sub/f d/top.txt "
+# shellcheck source=bin/test/_zst_kit
+source "$(dirname "${BASH_SOURCE[0]}")/_zst_kit"
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
 cat >"$tmpdir/parse.lua" <<'EOF'
@@ -208,12 +137,12 @@ expect "-f extracts over existing files and keeps others" "$(cat d/sub/f d/extra
 mkdir dest
 z -d -o dest/new d.tar.zst 2>/dev/null
 expect_true "-o extracts into a new directory" diff -r dest/new/d d.orig
-expect "-dc writes the tar stream" "$(z -dc d.tar.zst 2>/dev/null | tar -tf - | LC_ALL=C sort | tr '\n' ' ')" "$D_MEMBERS"
+expect "-dc writes the tar stream" "$(z -dc d.tar.zst 2>/dev/null | "$gnu_tar" -tf - | LC_ALL=C sort | tr '\n' ' ')" "$D_MEMBERS"
 expect "-l passes through without extracting" "$(z -l d.tar.zst >/dev/null 2>&1; tail -1 "$tmpdir/zstd.log")" "-l d.tar.zst"
 
 fresh
 mkdir -p bomb/one bomb/ro && echo 1 >bomb/one/f && echo 2 >bomb/two.txt && echo 3 >bomb/ro/f && chmod 555 bomb/ro
-tar -cf - -C bomb one two.txt ro | "$real_zstd" -q -o bomb.tar.zst
+"$gnu_tar" -cf - -C bomb one two.txt ro | "$real_zstd" -q -o bomb.tar.zst
 echo mine >two.txt
 expect "an archive with several entries extracts all or nothing" "$(z bomb.tar.zst >/dev/null 2>&1; echo "rc=$?"; ls; leftovers)" \
 	"$(printf 'rc=1\nbomb\nbomb.tar.zst\nd\ntwo.txt\n0')"
@@ -239,12 +168,43 @@ fresh
 expect "--rm without rm-safe does nothing" "$(z --rm d 2>&1; echo "rc=$?"; ls)" \
 	"$(printf 'zst: --rm moves directories and archives to the Trash with rm-safe, which is not on PATH; nothing was done\nrc=1\nd')"
 
+# ── Which tar ────────────────────────────────────────────────────────────────
+
+fresh
+expect "GNU tar is preferred to bsdtar" "$(on mac-gnu d 2>&1 >/dev/null | grep -c warning; tar_calls)" \
+	"$(printf '0\ngtar -cf - -C . d')"
+fresh
+message=$(on mac-bsd d 2>&1)
+expect "without GNU tar, bsdtar is used with a warning" "$message" \
+	"$(printf '%s\nd/ => d.tar.zst (%s B)' "$BSD_WARNING" "$(wc -c <d.tar.zst | tr -d ' ')")"
+expect "bsdtar is asked for the archive GNU tar would write" "$(tar_calls)" \
+	"tar --no-mac-metadata --no-xattrs --no-acls --no-fflags -cf - -C . d"
+expect "bsdtar's archive holds the same members" "$(members d.tar.zst)" "$D_MEMBERS"
+mv d d.orig
+on mac-bsd -q d.tar.zst
+expect_true "bsdtar extracts it back" diff -r d d.orig
+expect "-q silences the warning" "$(on mac-bsd -q -f d 2>&1)" ""
+ln -s d dl && mkdir -- -dash && echo x >-dash/f
+on mac-bsd -q -f dl && on mac-bsd -q -- -dash
+expect "bsdtar follows a symlinked directory and protects a name starting with -" \
+	"$(members dl.tar.zst; members -dash.tar.zst)" \
+	"dl/./ dl/./link dl/./sub/ dl/./sub/empty/ dl/./sub/f dl/./top.txt ./-dash/ ./-dash/f "
+chmod 000 d/top.txt
+expect "a bsdtar failure writes nothing" "$(on mac-bsd -q -f d >/dev/null 2>&1; echo "rc=$?"; leftovers)" "$(printf 'rc=1\n0')"
+chmod 644 d/top.txt
+
+fresh
+expect "another tar is used with a warning" "$(on other d 2>&1 | head -1; tar_calls)" \
+	"$(printf 'zst: warning: tar is neither GNU tar nor bsdtar; GNU tar is preferred\ntar -cf - -C . d')"
+fresh
+expect "with no tar, directories are refused" "$(on none d 2>&1; echo "rc=$?"; ls)" \
+	"$(printf 'zst: directories and archives need tar (GNU tar is preferred), which is not on PATH; nothing was done\nrc=1\nd')"
+cp d/top.txt file && ln -s d dl
+expect "a file needs no tar, even beside a skipped directory" "$(on none -q file dl 2>&1; echo "rc=$?"; ls file.zst)" \
+	"$(printf 'zst: dl is a symbolic link to a directory; use -f to archive its target\nrc=1\nfile.zst')"
+
 # ── zst itself ───────────────────────────────────────────────────────────────
 expect "--about is one line" "$(z --about)" "Compress or decompress with Zstandard; directories become .tar.zst archives and extract back"
 expect "--help starts with the usage line" "$(z --help | head -1)" "Usage: zst [OPTIONS] [PATH...]"
 
-echo "All $tests tests completed"
-if [[ $fails -ne 0 ]]; then
-	echo "$fails of $tests tests failed" >&2
-fi
-exit "$fails"
+finish
