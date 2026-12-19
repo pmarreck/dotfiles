@@ -13,5 +13,54 @@ expect_true "bsdtar on its own archives the attribute" \
 on mac-bsd -q d
 expect "zst's bsdtar archive has no attribute headers" "$("$real_zstd" -dc d.tar.zst | LC_ALL=C grep -ac xattr)" "0"
 expect "or ._ metadata entries" "$(members d.tar.zst)" "$D_MEMBERS"
+mv d d.orig
+on mac-bsd -q d.tar.zst
+expect "the attribute comes back through bsdtar" "$("$xattr_stream" get d/top.txt zst-test)" "hello"
+
+# ── Attributes travel in the archive's frame ─────────────────────────────────
+xs_dump() { "$xattr_stream" --json --nofollow dump -r "$@"; }
+fresh
+"$xattr_stream" put d note <<<"on the directory"
+"$xattr_stream" put d/sub/f note <<<"hi"
+printf 'bin\0ary\n\377' | "$xattr_stream" put d/top.txt blob
+before=$(xs_dump d)
+expect_true "the fixture holds three attributes" test "$(grep -c . <<<"$before")" -eq 3
+z d 2>/dev/null
+expect "the archive ends in an attribute frame" "$(tail -c 8 d.tar.zst)" "ZSTXATR1"
+expect "tar sees only the files" "$(members d.tar.zst)" "$D_MEMBERS"
+mv d d.orig
+expect "extraction restores every attribute, byte for byte" "$(z d.tar.zst 2>&1; echo "rc=$?"; xs_dump d)" \
+	"$(printf 'd.tar.zst => d/\nrc=0\n%s' "$before")"
+"$xattr_stream" del d/sub/f note
+z -f d.tar.zst 2>/dev/null
+expect "-f restores them over existing files" "$(xs_dump d)" "$before"
+z -d -o out d.tar.zst 2>/dev/null
+expect "-o restores them in the new directory" "$(cd out && xs_dump d)" "$before"
+z -c d >stream.tar.zst 2>/dev/null
+mv d d.first
+z stream.tar.zst 2>/dev/null
+expect "-c writes the frame to stdout too" "$(xs_dump d)" "$before"
+ln -s d dl
+z -f dl 2>/dev/null
+mv dl dl.link
+z dl.tar.zst 2>/dev/null
+expect "a symlinked directory's attributes come back under its name" "$(xs_dump dl)" "${before//\"path\":\"d/\"path\":\"dl}"
+mkdir -- -dash && echo x >-dash/f && "$xattr_stream" put ./-dash/f note <<<"dash"
+z -- -dash 2>/dev/null
+mv -- -dash -dash.orig
+z -- -dash.tar.zst 2>/dev/null
+expect "a name starting with - keeps its attributes" "$("$xattr_stream" get ./-dash/f note)" "dash"
+
+fresh
+mkdir -p r/ro && echo locked >r/ro/f
+"$xattr_stream" put r/ro note <<<"read-only directory"
+"$xattr_stream" put r/ro/f note <<<"read-only file"
+chmod 444 r/ro/f && chmod 555 r/ro
+before=$(xs_dump r)
+z r 2>/dev/null
+mv r r.orig
+expect "attributes are restored onto read-only entries" "$(z r.tar.zst 2>&1; echo "rc=$?"; xs_dump r)" \
+	"$(printf 'r.tar.zst => r/\nrc=0\n%s' "$before")"
+expect_true "which stay read-only" test ! -w r/ro -a ! -w r/ro/f
 
 finish

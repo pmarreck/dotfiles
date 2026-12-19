@@ -203,6 +203,62 @@ cp d/top.txt file && ln -s d dl
 expect "a file needs no tar, even beside a skipped directory" "$(on none -q file dl 2>&1; echo "rc=$?"; ls file.zst)" \
 	"$(printf 'zst: dl is a symbolic link to a directory; use -f to archive its target\nrc=1\nfile.zst')"
 
+# ── Extended attribute frames ────────────────────────────────────────────────
+# Frames are built here from known bodies; zst_xattr_test archives real attributes.
+cat >"$tmpdir/frame.lua" <<'EOF'
+package.path = arg[1] .. "/bin/src/?.lua;" .. package.path
+local frame = require("zst_frame")
+if arg[2] == "encode" then io.write(frame.encode(io.read("*a"))) return end
+local body, err = frame.find(arg[3])
+io.write(body and "body " .. body or "none " .. tostring(err))
+EOF
+frame() { luajit "$tmpdir/frame.lua" "$root" "$@"; }
+has_frame() { tail -c 8 "$1" | LC_ALL=C grep -ac ZSTXATR; }
+fresh
+printf 'x' | frame encode >one
+expect "a frame is a skippable zstd frame ending in its tag" "$(od -An -tx1 one | tr -d ' \n')" \
+	"5a2a4d180d00000078010000005a53545841545231"
+expect "zstd skips it" "$("$real_zstd" -dc one | wc -c | tr -d ' ')" "0"
+expect "find reads the body back" "$(frame find one)" "body x"
+printf 'short' >short && { printf 'X'; tail -c +2 one; } >bad
+expect "find tells no frame from a damaged one" "$(frame find short; echo; frame find bad)" \
+	"$(printf 'none nil\nnone its extended attribute frame is damaged')"
+
+fresh
+z d 2>/dev/null
+expect "an archive of a tree without attributes has no frame" "$(has_frame d.tar.zst)" "0"
+cp d.tar.zst plain.tar.zst && mv d d.orig
+{ cat plain.tar.zst; printf '%s\n' '{"path":"d/ghost","xattrs":{"k":"v"}}' | frame encode; } >ghost.tar.zst
+expect "tar and zstd read past a frame" "$(members ghost.tar.zst; "$real_zstd" -tq ghost.tar.zst && echo ok)" \
+	"$(printf '%sok' "$D_MEMBERS")"
+expect "attributes that cannot be restored leave the files and keep the archive" \
+	"$(z_trash --rm ghost.tar.zst 2>&1 | grep '^zst:'; diff -r d d.orig && echo same; cat "$tmpdir/rm-safe.log"; ls ghost.tar.zst)" \
+	"$(printf 'zst: ghost.tar.zst: some extended attributes could not be restored; the files are in place\nsame\nghost.tar.zst')"
+mv d d.ghost
+expect "without xattr-stream, extraction warns and goes on" "$(on bare ghost.tar.zst 2>&1; echo "rc=$?"; ls -d d)" \
+	"$(printf 'zst: warning: xattr-stream is not on PATH, so extended attributes are not restored\nghost.tar.zst => d/\nrc=0\nd')"
+mv d d.bare
+{ cat plain.tar.zst; printf '\x5a\x2a\x4d\x18\x0c\x00\x00\x00\x00\x00\x00\x00ZSTXATR2'; } >newer.tar.zst
+expect "a frame from a later zst is reported, and the files stay" "$(z newer.tar.zst 2>&1; echo "rc=$?"; ls -d d)" \
+	"$(printf 'zst: newer.tar.zst: its extended attributes are stored in a newer format (ZSTXATR2), so they were not restored\nnewer.tar.zst => d/\nrc=1\nd')"
+
+fresh
+expect "without xattr-stream, archiving warns and goes on" "$(on bare d 2>&1 | head -1; members d.tar.zst)" \
+	"$(printf 'zst: warning: xattr-stream is not on PATH, so extended attributes are not archived\n%s' "$D_MEMBERS")"
+expect "-q silences that warning" "$(on bare -q -f d 2>&1)" ""
+expect "a file system without attributes archives none, quietly" \
+	"$(on unsupported -f d 2>&1; echo "rc=$?"; has_frame d.tar.zst)" \
+	"$(printf 'd/ => d.tar.zst (%s B)\nrc=0\n0' "$(wc -c <d.tar.zst | tr -d ' ')")"
+expect "so does one that refuses the walk's root" "$(on refused -q -f d 2>&1; echo "rc=$?"; has_frame d.tar.zst)" \
+	"$(printf 'rc=0\n0')"
+mv d.tar.zst earlier.tar.zst
+PERMISSION_REPORT='{"warning":"XS_PERMISSION","path":"d/top.txt","os_error":13,"message":"permission denied"}'
+expect "attributes that cannot be read stop the archive" \
+	"$(on broken -q d 2>&1; echo "rc=$?"; [[ -e d.tar.zst ]] || echo absent; leftovers)" \
+	"$(printf '%s\nzst: d: could not read its extended attributes; d.tar.zst was not written\nrc=1\nabsent\n0' "$PERMISSION_REPORT")"
+expect "or the stream with -c" "$(on broken -c d 2>&1 >stream; echo "rc=$?"; wc -c <stream | tr -d ' ')" \
+	"$(printf '%s\nzst: d: could not read its extended attributes\nrc=1\n0' "$PERMISSION_REPORT")"
+
 # ── zst itself ───────────────────────────────────────────────────────────────
 expect "--about is one line" "$(z --about)" "Compress or decompress with Zstandard; directories become .tar.zst archives and extract back"
 expect "--help starts with the usage line" "$(z --help | head -1)" "Usage: zst [OPTIONS] [PATH...]"

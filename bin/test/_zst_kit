@@ -109,6 +109,24 @@ for layout in mac-gnu mac-bsd other none; do
 	mkdir -p "$tmpdir/$layout"
 	ln -s "$tools/luajit" "$tools/bash" "$tools/zstd" "$tools/xattr-stream" "$tmpdir/$layout/"
 done
+# Layouts for extended attributes: no xattr-stream at all, and xattr-stream whose dump reports what a walk reports on
+# a file system without attributes (each entry unsupported, exit 1), what a walk reports for an unreadable entry
+# (exit 1) and what it reports when the file system refuses the walk's root (exit 3).
+for layout in bare unsupported broken refused; do
+	mkdir -p "$tmpdir/$layout"
+	ln -s "$tools/luajit" "$tools/bash" "$tools/zstd" "$tools/tar" "$tmpdir/$layout/"
+done
+fake_dump() { # LAYOUT STATUS REPORT
+	cat >"$tmpdir/$1/xattr-stream" <<EOF
+#!$BASH
+[[ " \$* " == *" dump "* ]] && { printf '%s\n' '$3' >&2; exit $2; }
+exec "$xattr_stream" "\$@"
+EOF
+	chmod +x "$tmpdir/$1/xattr-stream"
+}
+fake_dump unsupported 1 '{"warning":"XS_UNSUPPORTED","path":"d","os_error":95,"message":"filesystem does not support attributes"}'
+fake_dump broken 1 '{"warning":"XS_PERMISSION","path":"d/top.txt","os_error":13,"message":"permission denied"}'
+fake_dump refused 3 '{"status":"XS_UNSUPPORTED","op":"lst","path":"d","os_error":95,"message":"filesystem does not support attributes"}'
 logged "$tmpdir/mac-gnu" gtar "$gnu_tar"
 logged "$tmpdir/mac-gnu" tar "$bsd_tar"
 logged "$tmpdir/mac-bsd" tar "$bsd_tar"

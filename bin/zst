@@ -9,6 +9,7 @@ local ffi = require("ffi")
 local bit = require("bit")
 local cli = require("zst_args")
 local scan = require("sizes_scan") -- lstat, directory listing and strerror through the FFI
+local frame = require("zst_frame") -- the skippable zstd frame that carries extended attributes
 
 ffi.cdef([=[
 	int execvp(const char *file, char *const argv[]);
@@ -57,7 +58,11 @@ Extraction is all or nothing: without -f, if any top-level entry of the archive 
 nothing is extracted. Interrupted runs can leave a hidden .zst-*.tmp file or directory behind.
 
 Directories and archives use GNU tar, found as gtar, gnutar or tar. Without it zst uses bsdtar and
-warns; bsdtar then leaves out extended attributes, ACLs, file flags and macOS ._ metadata files.]=]
+warns; bsdtar then leaves out extended attributes, ACLs, file flags and macOS ._ metadata files.
+
+Extended attributes are archived with xattr-stream, under names that work on Linux and macOS alike,
+in a zstd skippable frame at the end of the archive. tar and zstd skip that frame; zst restores
+the attributes when it extracts. Without xattr-stream on PATH, zst warns and goes on without them.]=]
 
 local opts
 local failures = 0
@@ -188,6 +193,90 @@ local function find_tar()
 end
 local tar
 
+-- The standard output of a bash script and its exit status.
+local function capture(script)
+	local pipe = io.popen("bash -c " .. quote(script .. "\nprintf '\\n%d' \"$?\""))
+	local out = pipe:read("*a")
+	pipe:close()
+	local body, status = out:match("^(.*)\n(%d+)$")
+	return body or "", tonumber(status) or -1
+end
+local function append(path, bytes)
+	local file = io.open(path, "ab")
+	return file and file:write(bytes) and file:close() or false
+end
+
+-- Extended attributes travel as an xattr-stream dump, whose names are portable: an attribute user.k on Linux is k on
+-- macOS, so attributes set on one system come back on the other.
+local xattr_stream, warned_missing
+local function xattr_stream_on_path(consequence)
+	if xattr_stream == nil then xattr_stream = bash("command -v xattr-stream >/dev/null 2>&1") end
+	if not xattr_stream and not warned_missing then
+		warned_missing = true
+		warn("xattr-stream is not on PATH, so " .. consequence)
+	end
+	return xattr_stream
+end
+local function xattr_options()
+	return "--nofollow" .. (opts.verbosity < 2 and " --quiet" or "")
+end
+-- The attributes in the tree member of parent, "" when it has none, or nil when some could not be read. A file system
+-- without attributes has none to lose, so xattr-stream's "unsupported" reports are dropped; it reports them for each
+-- entry of a walk and exits 1, as it does for real failures, which are shown.
+local function dump_attributes(parent, member)
+	if not xattr_stream_on_path("extended attributes are not archived") then return "" end
+	local reports = join(os.getenv("TMPDIR") or "/tmp", ".zst-" .. random_hex() .. ".dump-reports.tmp")
+	local body, status = capture("{ cd " .. quote(parent) .. " && xattr-stream --json --nofollow dump -r -- " ..
+		quote(member) .. "; } 2>" .. quote(reports))
+	local file = io.open(reports, "rb")
+	local text = file and file:read("*a") or ""
+	if file then file:close() end
+	os.remove(reports)
+	local unsupported, others = 0, {}
+	for line in text:gmatch("[^\n]+") do
+		if line:find('"XS_UNSUPPORTED"', 1, true) then unsupported = unsupported + 1 else others[#others + 1] = line end
+	end
+	local failed = status ~= 0 and not (#others == 0 and (status == 3 or unsupported > 0))
+	if #others > 0 and (failed or opts.verbosity >= 2) then io.stderr:write(table.concat(others, "\n"), "\n") end
+	if failed then return nil end
+	return status == 3 and "" or body
+end
+
+-- Linux sets an attribute only on a file or directory its owner can write, so read-only entries are opened up while
+-- attributes are restored, and directories are made searchable to reach what is inside. Symbolic links are left
+-- alone, since chmod would follow them.
+local FILE_TYPE, REGULAR, DIRECTORY = 61440, 32768, 16384
+local function unlock_tree(path, changed)
+	local entry = scan.entry(path)
+	local kind = entry and bit.band(entry.mode, FILE_TYPE)
+	if kind ~= REGULAR and kind ~= DIRECTORY then return changed end
+	local mode = bit.band(entry.mode, 4095)
+	local needed = kind == DIRECTORY and 448 or 128 -- rwx for a directory, w for a file
+	if bit.band(mode, needed) ~= needed then
+		changed[#changed + 1] = { path = path, mode = mode }
+		ffi.C.chmod(path, bit.bor(mode, needed))
+	end
+	if kind == DIRECTORY then
+		for _, name in ipairs(scan.list(path) or {}) do unlock_tree(join(path, name), changed) end
+	end
+	return changed
+end
+-- Restore an archive's attributes below root, from a list written into dir; true when all of them were restored.
+local function restore_attributes(archive, body, dir, root, unlock)
+	if not xattr_stream_on_path("extended attributes are not restored") then return true end
+	local list = join(dir, ".zst-" .. random_hex() .. ".xattrs.tmp")
+	if not append(list, body) then
+		os.remove(list)
+		return fail(archive .. ": could not write " .. list .. ", so its extended attributes were not restored")
+	end
+	local changed = unlock and unlock_tree(root, {}) or {}
+	local ok = bash("xattr-stream " .. xattr_options() .. " load --root " .. quote(root) .. " -- " .. quote(list))
+	for k = #changed, 1, -1 do ffi.C.chmod(changed[k].path, changed[k].mode) end
+	os.remove(list)
+	if not ok then return fail(archive .. ": some extended attributes could not be restored; the files are in place") end
+	return true
+end
+
 local function trash(path, recursive)
 	if bash("rm-safe " .. (recursive and "-r " or "") .. "-- " .. quote(path)) then return true end
 	return fail("rm-safe could not move " .. path .. " to the Trash")
@@ -226,16 +315,27 @@ local function archive_job(path, linked)
 	local compress = tar.create .. " -cf - -C " .. quote(parent) .. " " .. quote(member) .. " | zstd " ..
 		quote_all(zstd_options("-z", { "-c" }))
 	if opts.stdout then
+		local attributes = dump_attributes(parent, member)
+		if not attributes then return fail(path .. ": could not read its extended attributes") end
 		if not bash(compress) then return fail(path .. ": archiving failed") end
+		if attributes ~= "" then
+			io.stdout:write(frame.encode(attributes))
+			io.stdout:flush()
+		end
 		return true
 	end
 	local output = opts.output or join(parent, base .. ".tar.zst")
 	local output_entry = scan.entry(output)
 	if output_entry and output_entry.directory then return fail(output .. " is a directory") end
 	if output_entry and not opts.force then return fail(output .. " already exists; use -f to replace it") end
+	local attributes = dump_attributes(parent, member)
+	if not attributes then
+		return fail(path .. ": could not read its extended attributes; " .. output .. " was not written")
+	end
 	local out_dir, out_name = split(output)
 	local temporary = join(out_dir, ".zst-" .. out_name .. "." .. random_hex() .. ".tmp")
-	if not bash(compress .. " > " .. quote(temporary)) then
+	if not bash(compress .. " > " .. quote(temporary)) or
+		(attributes ~= "" and not append(temporary, frame.encode(attributes))) then
 		os.remove(temporary)
 		return fail(path .. ": archiving failed; " .. output .. " was not written")
 	end
@@ -263,10 +363,18 @@ local function extract_job(path)
 	if not is_directory(dest) then return fail(dest .. " is not a directory") end
 	local decompress = "zstd " .. quote_all(zstd_options("-d", { "-c", opts.force and "-f" or nil })) ..
 		" -- " .. quote(path) .. " | " .. tar.extract .. " -xf - -C "
+	-- Attributes are restored once the files are extracted. A problem with them is reported, the files stay, and
+	-- --rm keeps the archive.
+	local attributes, unreadable = frame.find(path)
+	local function restore(root, unlock)
+		if unreadable then return fail(path .. ": " .. unreadable .. ", so they were not restored") end
+		return not attributes or restore_attributes(path, attributes, dest, root, unlock)
+	end
 	if opts.force then
 		if not bash(decompress .. quote(dest)) then return fail(path .. ": extraction failed") end
+		local complete = restore(dest, false) -- the destination is not zst's to change modes in
 		info(path .. " => " .. dest)
-		return not opts.remove or trash(path, false)
+		return complete and (not opts.remove or trash(path, false))
 	end
 	local temporary = join(dest, ".zst-" .. random_hex() .. ".tmp")
 	if ffi.C.mkdir(temporary, tonumber("700", 8)) ~= 0 then return fail(temporary .. ": " .. errno_text()) end
@@ -285,6 +393,7 @@ local function extract_job(path)
 		return fail(path .. ": " .. table.concat(taken, ", ") .. " already exists; nothing was extracted " ..
 			"(use -f to extract over it)")
 	end
+	local complete = restore(temporary, true) -- attributes follow the entries when they move
 	local shown = {}
 	for k, name in ipairs(names) do
 		local ok, err = move(join(temporary, name), join(dest, name))
@@ -298,7 +407,7 @@ local function extract_job(path)
 	os.remove(temporary)
 	info(path .. " => " .. (#shown == 0 and "(empty archive)" or #shown <= 3 and table.concat(shown, ", ")
 		or (#shown .. " entries in " .. dest)))
-	return not opts.remove or trash(path, false)
+	return complete and (not opts.remove or trash(path, false))
 end
 
 local err

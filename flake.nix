@@ -14,7 +14,7 @@
     roc_luajit.url = "github:pmarreck/roc_luajit/fbc131fe353ccbad9ca2f77ab652b6f75d5180fe";
     # Locale-free ordering for the test inventory, so the Nix check and a host run list it alike.
     romantic_collation.url = "github:pmarreck/romantic_collation/a1eab7e17248ceb8b62052b5d5017c7da2870e46";
-    # Portable extended attributes; zst's tests set attributes with it.
+    # Portable extended attributes: zst archives and restores them with it.
     xattr_stream.url = "github:pmarreck/xattr_stream/e721f368faa9e6e94caf7f1d9bedb5618380f7a4";
     printable_binary_src = {
       url = "github:pmarreck/printable-binary/cdefa95e4590fa016967e0e6ccb3b96c19c44c7e";
