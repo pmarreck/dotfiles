@@ -15,7 +15,7 @@
     # Locale-free ordering for the test inventory, so the Nix check and a host run list it alike.
     romantic_collation.url = "github:pmarreck/romantic_collation/a1eab7e17248ceb8b62052b5d5017c7da2870e46";
     # Portable extended attributes: zst archives and restores them with it.
-    xattr_stream.url = "github:pmarreck/xattr_stream/e721f368faa9e6e94caf7f1d9bedb5618380f7a4";
+    xattr_stream.url = "github:pmarreck/xattr_stream/a1da4da6a32d046188129bb106feaab72c8d17ad";
     printable_binary_src = {
       url = "github:pmarreck/printable-binary/cdefa95e4590fa016967e0e6ccb3b96c19c44c7e";
       flake = false;
@@ -200,6 +200,9 @@
         # Ghostty's terminal engine for the headless shell runner, pinned with
         # the rest of nixpkgs; host-phase tests build it from here.
         packages.libghostty-vt = pkgs.libghostty-vt;
+        # The xattr-stream zst's attribute tests use in the host phase, where
+        # the host may have any version of it installed, or none.
+        packages.xattr-stream = xattr_stream.packages.${system}.default;
 
         devShells.default = pkgs.mkShell {
           packages = suiteTools ++ [ pkgs.hyperfine pkgs.shellcheck ];

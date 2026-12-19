@@ -2,6 +2,11 @@
 # Tests for zst that set extended attributes. They run in the host phase of ./test (see NOT_HERMETIC): the Linux Nix
 # sandbox's seccomp filter makes every setxattr fail with ENOTSUP.
 
+# The host's PATH may hold any xattr-stream, or none, so these tests use the one the flake pins.
+flake=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P) || exit 1
+zst_xattr_stream=$(nix build --no-link --print-out-paths "$flake#xattr-stream") || exit 1
+zst_xattr_stream+=/bin/xattr-stream
+
 # shellcheck source=bin/test/_zst_kit
 source "$(dirname "${BASH_SOURCE[0]}")/_zst_kit"
 
@@ -62,5 +67,32 @@ mv r r.orig
 expect "attributes are restored onto read-only entries" "$(z r.tar.zst 2>&1; echo "rc=$?"; xs_dump r)" \
 	"$(printf 'r.tar.zst => r/\nrc=0\n%s' "$before")"
 expect_true "which stay read-only" test ! -w r/ro -a ! -w r/ro/f
+
+# ── Apple's attributes ───────────────────────────────────────────────────────
+# Finder keeps a file's tags in a binary plist under a name with a colon, which Linux cannot store as is. Quarantine
+# marks a downloaded file, and zst leaves it out unless --preserve-quarantine asks for it on both ends.
+xs_all() { "$xattr_stream" --preserve-quarantine --json --nofollow dump -r "$@"; }
+fresh
+printf 'bplist00\241\001SRed\n6\0' | "$xattr_stream" put d/top.txt com.apple.metadata:_kMDItemUserTags
+printf '0083;67640000;Safari;' | "$xattr_stream" --preserve-quarantine put d/top.txt com.apple.quarantine
+with_quarantine=$(xs_all d)
+without_quarantine=$(xs_dump d)
+expect_true "the fixture holds tags and quarantine" \
+	test "$(grep -c -e _kMDItemUserTags -e com.apple.quarantine <<<"$with_quarantine")" -eq 1 -a \
+	"$with_quarantine" != "$without_quarantine"
+z d 2>/dev/null
+expect "quarantine stays out of the archive by default" "$(LC_ALL=C grep -ac quarantine d.tar.zst)" "0"
+mv d d.orig
+expect "tags come back under their Apple name, without quarantine" "$(z d.tar.zst 2>&1; echo "rc=$?"; xs_all d)" \
+	"$(printf 'd.tar.zst => d/\nrc=0\n%s' "$without_quarantine")"
+mv d d.default && mv d.orig d
+z -f --preserve-quarantine d 2>/dev/null
+mv d d.orig
+expect "--preserve-quarantine on both ends keeps it" \
+	"$(z --preserve-quarantine d.tar.zst 2>&1; echo "rc=$?"; xs_all d)" \
+	"$(printf 'd.tar.zst => d/\nrc=0\n%s' "$with_quarantine")"
+mv d d.kept
+expect "an archive that holds it, extracted without the option, leaves it out" \
+	"$(z d.tar.zst 2>&1; echo "rc=$?"; xs_all d)" "$(printf 'd.tar.zst => d/\nrc=0\n%s' "$without_quarantine")"
 
 finish
