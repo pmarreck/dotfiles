@@ -28,8 +28,10 @@ M.ONLY_ZSTD = set({ "filelist", "output-dir-flat", "output-dir-mirror" })
 -- Long options zst records in its own fields instead of forwarding.
 local HANDLED_LONG = set({
 	"--help", "--about", "--self-test", "--compress", "--decompress", "--uncompress", "--stdout", "--force", "--keep",
-	"--rm",
+	"--rm", "--preserve-quarantine",
 })
+-- Long options only zst knows, which never reach zstd.
+local ZST_ONLY = set({ "--preserve-quarantine" })
 
 -- Length of the number at position i of s (readU32FromChar), which may be zero.
 local function number_length(s, i)
@@ -51,8 +53,11 @@ end
 --   stdout, output, force, remove (nil, or the last of --rm and -k), recursive, verbosity (zstd's display level)
 --   options        every other option, normalized (-o, -D and long values joined with '='), in order
 --   only_zstd      names of ONLY_ZSTD options that appeared
+--   preserve_quarantine
+--   zstd_args      args without zst's own options, for handing the whole command to zstd
 function M.parse(args)
-	local r = { inputs = {}, options = {}, only_zstd = {}, verbosity = 2 }
+	local r = { inputs = {}, options = {}, only_zstd = {}, verbosity = 2, zstd_args = {} }
+	local dropped = {}
 	local function operation(name)
 		if name == "decompress" and r.zstd_only == "bench" then return end -- -b -d benchmarks decoding
 		if name == "compress" or name == "decompress" then
@@ -77,6 +82,7 @@ function M.parse(args)
 	end
 	while i <= #args do
 		local a = args[i]
+		if not only_inputs and ZST_ONLY[a] then dropped[i] = true end
 		if only_inputs or a == "-" or a:sub(1, 1) ~= "-" then
 			r.inputs[#r.inputs + 1] = a
 		elseif a == "--" then
@@ -105,6 +111,7 @@ function M.parse(args)
 			elseif a == "--rm" then r.remove = true
 			elseif a == "--verbose" then r.verbosity = r.verbosity + 1
 			elseif a == "--quiet" then r.verbosity = r.verbosity - 1
+			elseif a == "--preserve-quarantine" then r.preserve_quarantine = true
 			end
 			if not HANDLED_LONG[a] then r.options[#r.options + 1] = value and ("--" .. name .. "=" .. value) or a end
 		else
@@ -149,6 +156,9 @@ function M.parse(args)
 			end
 		end
 		i = i + 1
+	end
+	for k, a in ipairs(args) do
+		if not dropped[k] then r.zstd_args[#r.zstd_args + 1] = a end
 	end
 	return r
 end

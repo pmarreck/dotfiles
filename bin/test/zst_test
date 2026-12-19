@@ -19,6 +19,15 @@ expect "short groups split and values join with =" "$(parse -kf19T4 -M1KiB --thr
 expect "the last operation wins" "$(parse -t -d a; echo; parse -d -t a; echo; parse -b -d a)" \
 	"$(printf '%s\n' '|a|decompress|nil|nil|nil|nil' '|a|nil|test|nil|nil|nil' '|a|nil|bench|nil|nil|nil')"
 expect "zst operations do not reach zstd's options" "$(parse --rm -c -f -z --stdout --keep d)" "|d|compress|nil|nil|true|false"
+cat >"$tmpdir/zstd_args.lua" <<'EOF'
+package.path = arg[1] .. "/bin/src/?.lua;" .. package.path
+local r = require("zst_args").parse({ unpack(arg, 2) })
+io.write(tostring(r.preserve_quarantine), "|", table.concat(r.zstd_args, " "))
+EOF
+zstd_args() { luajit "$tmpdir/zstd_args.lua" "$root" "$@"; } # -> preserve_quarantine|the arguments zstd would get
+expect "--preserve-quarantine is zst's alone, unless it names an input" \
+	"$(zstd_args -19 --preserve-quarantine -o out -- --preserve-quarantine; echo; parse --preserve-quarantine -19 d)" \
+	"$(printf '%s\n' 'true|-19 -o out -- --preserve-quarantine' '-19|d|nil|nil|nil|nil|nil')"
 expect "malformed options are refused" "$(parse -ofoo; echo; parse -o; echo; parse -o -x; echo; parse -Q)" \
 	"$(printf '%s\n' "ERR -o must end its group of letters or be written -o=VALUE" "ERR missing argument for -o" \
 		"ERR the argument for -o cannot start with '-' (write -o=VALUE)" "ERR unknown option -Q")"
@@ -258,6 +267,44 @@ expect "attributes that cannot be read stop the archive" \
 	"$(printf '%s\nzst: d: could not read its extended attributes; d.tar.zst was not written\nrc=1\nabsent\n0' "$PERMISSION_REPORT")"
 expect "or the stream with -c" "$(on broken -c d 2>&1 >stream; echo "rc=$?"; wc -c <stream | tr -d ' ')" \
 	"$(printf '%s\nzst: d: could not read its extended attributes\nrc=1\n0' "$PERMISSION_REPORT")"
+
+# ── Quarantine ───────────────────────────────────────────────────────────────
+fresh
+expect "zstd never sees --preserve-quarantine" \
+	"$(printf data | z --preserve-quarantine | "$real_zstd" -dc; echo
+	z -q --preserve-quarantine d/top.txt && z -q -r --preserve-quarantine d/sub && echo ok
+	grep -c -- --preserve-quarantine "$tmpdir/zstd.log")" \
+	"$(printf 'data\nok\n0')"
+
+# Archive d, then extract it with a frame that names d/top.txt without attributes, so that extraction runs a load.
+# Prints zst's warnings and errors, then the xattr-stream calls.
+round_trip() { # LAYOUT [OPTION]
+	fresh
+	on "$1" ${2:+"$2"} d 2>"$tmpdir/round.err" || echo "archiving failed"
+	{ cat d.tar.zst; printf '%s\n' '{"path":"d/top.txt","xattrs":{}}' | frame encode; } >q.tar.zst
+	mv d d.orig
+	on "$1" ${2:+"$2"} q.tar.zst 2>>"$tmpdir/round.err" || echo "extraction failed"
+	grep '^zst:' "$tmpdir/round.err"
+	xs_calls
+}
+PLAIN_CALLS=$(printf '%s\n' '--json --nofollow dump -r' '--nofollow load')
+expect "by default xattr-stream is not asked about quarantine" \
+	"$(round_trip keeps-quarantine; echo; round_trip lacks-quarantine)" "$(printf '%s\n\n%s' "$PLAIN_CALLS" "$PLAIN_CALLS")"
+expect "--preserve-quarantine passes it to dump and load" "$(round_trip keeps-quarantine --preserve-quarantine)" \
+	"$(printf '%s\n' '--preserve-quarantine --version' '--json --nofollow --preserve-quarantine dump -r' \
+		'--preserve-quarantine --version' '--nofollow --preserve-quarantine load')"
+QUARANTINE_WARNING="zst: warning: this xattr-stream has no --preserve-quarantine, so quarantine attributes are left out"
+expect "an xattr-stream without it gets a warning and the plain calls" \
+	"$(round_trip lacks-quarantine --preserve-quarantine)" \
+	"$(printf '%s\n' "$QUARANTINE_WARNING" "$QUARANTINE_WARNING" '--preserve-quarantine --version' \
+		'--json --nofollow dump -r' '--preserve-quarantine --version' '--nofollow load')"
+fresh
+cp -R d e
+expect "it is asked once per run" \
+	"$(on lacks-quarantine --preserve-quarantine d e 2>&1 | grep '^zst:'; xs_calls; ls d.tar.zst e.tar.zst)" \
+	"$(printf '%s\n' "$QUARANTINE_WARNING" '--preserve-quarantine --version' '--json --nofollow dump -r' \
+		'--json --nofollow dump -r' d.tar.zst e.tar.zst)"
+expect "-q silences the warning" "$(on lacks-quarantine -q -f --preserve-quarantine d 2>&1)" ""
 
 # ── zst itself ───────────────────────────────────────────────────────────────
 expect "--about is one line" "$(z --about)" "Compress or decompress with Zstandard; directories become .tar.zst archives and extract back"

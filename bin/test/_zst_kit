@@ -127,6 +127,28 @@ EOF
 fake_dump unsupported 1 '{"warning":"XS_UNSUPPORTED","path":"d","os_error":95,"message":"filesystem does not support attributes"}'
 fake_dump broken 1 '{"warning":"XS_PERMISSION","path":"d/top.txt","os_error":13,"message":"permission denied"}'
 fake_dump refused 3 '{"status":"XS_UNSUPPORTED","op":"lst","path":"d","os_error":95,"message":"filesystem does not support attributes"}'
+# Layouts whose xattr-stream logs each call to xs.log: one that accepts --preserve-quarantine and one that refuses
+# it as an unknown option, as an xattr-stream without Apple's attributes does.
+for layout in keeps-quarantine lacks-quarantine; do
+	mkdir -p "$tmpdir/$layout"
+	ln -s "$tools/luajit" "$tools/bash" "$tools/zstd" "$tools/tar" "$tmpdir/$layout/"
+done
+cat >"$tmpdir/keeps-quarantine/xattr-stream" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/xs.log"
+args=()
+for a in "\$@"; do [[ \$a == --preserve-quarantine ]] || args+=("\$a"); done
+exec "$xattr_stream" "\${args[@]}"
+EOF
+cat >"$tmpdir/lacks-quarantine/xattr-stream" <<EOF
+#!$BASH
+printf '%s\n' "\$*" >>"$tmpdir/xs.log"
+[[ " \$* " == *" --preserve-quarantine "* ]] && { echo "xattr-stream: unknown option --preserve-quarantine" >&2; exit 2; }
+exec "$xattr_stream" "\$@"
+EOF
+chmod +x "$tmpdir/keeps-quarantine/xattr-stream" "$tmpdir/lacks-quarantine/xattr-stream"
+# The logged xattr-stream calls, without the paths they name.
+xs_calls() { sed -E 's/ --root .*//; s/ -- .*//' "$tmpdir/xs.log"; }
 logged "$tmpdir/mac-gnu" gtar "$gnu_tar"
 logged "$tmpdir/mac-gnu" tar "$bsd_tar"
 logged "$tmpdir/mac-bsd" tar "$bsd_tar"
@@ -156,6 +178,7 @@ fresh() {
 	: >"$tmpdir/zstd.log"
 	: >"$tmpdir/rm-safe.log"
 	: >"$tmpdir/tar.log"
+	: >"$tmpdir/xs.log"
 }
 # shellcheck disable=SC2034 # used by the tests that source this kit
 D_MEMBERS="d/ d/link d/sub/ d/sub/empty/ d/sub/f d/top.txt "

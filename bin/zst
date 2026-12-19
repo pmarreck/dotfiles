@@ -34,6 +34,8 @@ Directories and archives:
   -f, --force        Replace an existing archive, extract over existing files, follow a symlinked directory
       --rm           After success, move the directory or archive to the Trash with rm-safe
   -r                 Leave directories to zstd, which compresses each file inside them separately
+      --preserve-quarantine
+                     Keep macOS quarantine flags when archiving and extracting; zst leaves them out otherwise
 
 Common zstd options (zst passes every other zstd option through; see zstd -H):
   -#                 Compression level 1-19 (default 3); --ultra allows 20-22, --fast[=#] is faster still
@@ -62,7 +64,8 @@ warns; bsdtar then leaves out extended attributes, ACLs, file flags and macOS ._
 
 Extended attributes are archived with xattr-stream, under names that work on Linux and macOS alike,
 in a zstd skippable frame at the end of the archive. tar and zstd skip that frame; zst restores
-the attributes when it extracts. Without xattr-stream on PATH, zst warns and goes on without them.]=]
+the attributes when it extracts. Without xattr-stream on PATH, zst warns and goes on without them.
+macOS marks downloaded files with a quarantine attribute, which zst leaves out unless asked to keep it.]=]
 
 local opts
 local failures = 0
@@ -217,8 +220,21 @@ local function xattr_stream_on_path(consequence)
 	end
 	return xattr_stream
 end
+-- xattr-stream leaves quarantine out by default, and an xattr-stream without --preserve-quarantine cannot carry
+-- Apple's attributes at all, so asking to keep it is the one case that needs a check.
+local keeps_quarantine
+local function quarantine_option()
+	if not opts.preserve_quarantine then return "" end
+	if keeps_quarantine == nil then
+		keeps_quarantine = bash("xattr-stream --preserve-quarantine --version >/dev/null 2>&1")
+		if not keeps_quarantine then
+			warn("this xattr-stream has no --preserve-quarantine, so quarantine attributes are left out")
+		end
+	end
+	return keeps_quarantine and " --preserve-quarantine" or ""
+end
 local function xattr_options()
-	return "--nofollow" .. (opts.verbosity < 2 and " --quiet" or "")
+	return "--nofollow" .. quarantine_option() .. (opts.verbosity < 2 and " --quiet" or "")
 end
 -- The attributes in the tree member of parent, "" when it has none, or nil when some could not be read. A file system
 -- without attributes has none to lose, so xattr-stream's "unsupported" reports are dropped; it reports them for each
@@ -226,8 +242,8 @@ end
 local function dump_attributes(parent, member)
 	if not xattr_stream_on_path("extended attributes are not archived") then return "" end
 	local reports = join(os.getenv("TMPDIR") or "/tmp", ".zst-" .. random_hex() .. ".dump-reports.tmp")
-	local body, status = capture("{ cd " .. quote(parent) .. " && xattr-stream --json --nofollow dump -r -- " ..
-		quote(member) .. "; } 2>" .. quote(reports))
+	local body, status = capture("{ cd " .. quote(parent) .. " && xattr-stream --json --nofollow" ..
+		quarantine_option() .. " dump -r -- " .. quote(member) .. "; } 2>" .. quote(reports))
 	local file = io.open(reports, "rb")
 	local text = file and file:read("*a") or ""
 	if file then file:close() end
@@ -429,7 +445,7 @@ if opts.self_test then
 	local status = os.execute(quote(script_dir .. "/test/zst_test") .. " >/dev/null")
 	os.exit((status == 0 or status == true) and 0 or 1)
 end
-if opts.zstd_only or opts.recursive or #opts.inputs == 0 then exec_zstd(arg) end
+if opts.zstd_only or opts.recursive or #opts.inputs == 0 then exec_zstd(opts.zstd_args) end
 
 local mode = opts.operation
 local automatic = mode == nil
@@ -467,8 +483,8 @@ for k, path in ipairs(opts.inputs) do
 	if kind ~= "zstd" then special = special + 1 end
 end
 if special == 0 then
-	if automatic and mode == "decompress" then table.insert(arg, 1, "-d") end
-	exec_zstd(arg)
+	if automatic and mode == "decompress" then table.insert(opts.zstd_args, 1, "-d") end
+	exec_zstd(opts.zstd_args)
 end
 
 if #opts.only_zstd > 0 then
