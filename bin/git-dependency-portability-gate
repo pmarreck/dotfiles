@@ -515,8 +515,10 @@ local function zon_references(content)
 	return references
 end
 
-local function nix_indented_string_close(content, opening)
-	local stack = { { kind = "indented", braces = 0 } }
+-- Where the construct opened at `opening` ends, skipping the strings, comments and braces nested in it: for kind
+-- "indented" (at '') the index of the closing '', and for kind "expression" (at ${) the index of the closing }.
+local function nix_close(content, opening, kind)
+	local stack = { { kind = kind, braces = kind == "expression" and 1 or 0 } }
 	local index = opening + 2
 	while index <= #content do
 		local state = stack[#stack]
@@ -570,8 +572,11 @@ local function nix_indented_string_close(content, opening)
 			index = index + 1
 		elseif state.kind == "expression" and character == "}" then
 			state.braces = state.braces - 1
+			if state.braces == 0 then
+				if #stack == 1 then return index end
+				stack[#stack] = nil
+			end
 			index = index + 1
-			if state.braces == 0 then stack[#stack] = nil end
 		else
 			index = index + 1
 		end
@@ -602,7 +607,7 @@ local function nix_tokens(content)
 			line = line + count
 			index = finish + 2
 		elseif pair == "''" then
-			local finish = nix_indented_string_close(content, index)
+			local finish = nix_close(content, index, "indented")
 			if not finish then return nil, "unterminated Nix indented string" end
 			local block = content:sub(index, finish + 1)
 			local _, count = block:gsub("\n", "\n")
@@ -627,10 +632,20 @@ local function nix_tokens(content)
 					local escape = content:sub(index + 1, index + 1)
 					value[#value + 1] = simple_escapes[escape] or escape
 					index = index + 2
+				elseif character == "$" and content:sub(index + 1, index + 1) == "$" then
+					-- Nix reads $$ as two dollars, so a { after them starts no interpolation.
+					value[#value + 1] = "$$"
+					index = index + 2
 				elseif character == "$" and content:sub(index + 1, index + 1) == "{" then
+					-- An interpolation can hold strings of its own, whose quotes do not end this one.
+					local finish = nix_close(content, index, "expression")
+					if not finish then return nil, "unterminated Nix interpolation" end
+					local inner = content:sub(index, finish)
+					local _, count = inner:gsub("\n", "\n")
+					line = line + count
 					dynamic = true
-					value[#value + 1] = "$"
-					index = index + 1
+					value[#value + 1] = inner
+					index = finish + 1
 				else
 					if character == "\n" then line = line + 1 end
 					value[#value + 1] = character

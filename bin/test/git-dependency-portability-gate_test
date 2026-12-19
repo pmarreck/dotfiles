@@ -354,6 +354,28 @@ stage_manifest flake.nix "$nix_escaped_interpolation"
 output=$(git commit -qm safe-nix-indented-string 2>&1); rc=$?
 check test "$rc" -eq 0
 
+# A double-quoted string's ${...} can hold strings of its own, whose quotes do not end the outer string: "/musl" and
+# "/release" here are relative output names. A real absolute input after it must still be found, on its own line.
+nix_quoted_interpolation=''
+IFS= read -r -d '' nix_quoted_interpolation <<'EOF'
+{
+  rustTree = pf: "${pf}${pkgs.lib.optionalString (pkgs.lib.hasPrefix "linux-" pf) "/musl"}/release";
+  nested = "${if true then "${"/a"}"
+    else ''/b''}/c";
+  literal = "$${" + "/d";
+}
+EOF
+stage_manifest flake.nix "$nix_quoted_interpolation"
+run_gate
+check test "$rc" -eq 0
+stage_manifest flake.nix "${nix_quoted_interpolation%\}*}  inputs.foo.url = \"path:/home/example/source\";
+}
+"
+run_gate
+check test "$rc" -eq 1
+check test "${output#*'flake.nix:6'}" != "$output"
+check test "${output#*'/musl'}" = "$output"
+
 # The staged Nix blob remains authoritative when its worktree differs.
 nix_unsafe_path=''
 IFS= read -r -d '' nix_unsafe_path <<'EOF'
