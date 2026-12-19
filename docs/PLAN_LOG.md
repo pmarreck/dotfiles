@@ -457,3 +457,7 @@ Three items the orchestrator's PLAN held for dotfiles were handed over on 2026-1
 ## Retired 2026-12-18
 
 - [x] [Test reliability (five-alarm, 2026-11-30)] Push gate: ./test after a docs-only commit recorded host evidence only for that commit, while the gate asks for the last code commit; a clean ./test now also records the commit that git-push-evidence --evidence-commit names, and a failing run records neither (id: 01a256c9c9b67c71894fd67eb24bcca6, commit: 634cd6e, done: 2026-12-10T23:39:30.951415248-05:00)
+
+## Retired 2026-12-19
+
+- [x] [Shared agent hooks (owner request 2026-11-28)] Store search guard false positives: rg with a flag before its quoted pattern, and rg/grep option values (-e VALUE, --path-separator /) read as walk roots, are fixed with per-tool flag and value-option lists. Question: should quoted words reach the store-glob check only for commands that expand them? Answer: no; the commands that evaluate a string are an open set (sh -c, ssh, eval, watch, flock -c, interpreter -e/-c, awk system(), sed e), so quoted data strings holding a store glob stay blocked, as the guard header now records (id: 01a256a31e57725198422514518d1feb, commit: 50c583a, done: 2026-12-10T23:50:02.060017678-05:00)
