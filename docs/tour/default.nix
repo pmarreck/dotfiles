@@ -8,7 +8,14 @@ let
     url = "https://registry.npmjs.org/ghostty-web/-/ghostty-web-0.4.0.tgz";
     hash = "sha256-kL9HO2x/Q6teUu6Y2CleBPscawe5KOl5VInfHoy4gC4=";
   };
+  elm = import ./elm { inherit pkgs; };
+  checks = import ./elm/checks.nix { inherit pkgs; };
 in {
+  inherit elm checks;
+  tools = pkgs.buildEnv {
+    name = "tour-format";
+    paths = with pkgs.elmPackages; [ elm-format elm-test-rs pkgs.elmPackages.elm ];
+  };
   browser = pkgs.playwright-driver;
   site = pkgs.runCommand "dotfiles-tour" {
     nativeBuildInputs = with pkgs; [ nodejs pandoc imagemagick
@@ -21,6 +28,10 @@ in {
     cp ${../../README.md} README.md
     cp ${./page.html} page.html
     cp ${./style.css} style.css
+    test -e ${checks}
+    cp ${elm}/elm.min.js elm.min.js
+    cp ${elm}/licenses elm.licenses
+    cp ${./bridge.mjs} bridge.mjs
     cp ${./terminal.mjs} terminal.mjs
     cp ${./jobs.mjs} jobs.mjs
     cp ${./cat.svg} cat.svg

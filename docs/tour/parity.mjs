@@ -43,3 +43,17 @@ for (const example of catalog(jobs)) {
   assert.equal(simulate(example,example.seed,instance.exports),native.stdout,example.id)
   console.log('pass', example.id)
 }
+
+const div = catalog(jobs).find(e => e.id === 'div')
+for (const value of ['137 8 3','12 0','12 5']) {
+  const native = spawnSync('./bin/div',value.split(' '),{encoding:'utf8',timeout:5000})
+  if (value === '12 0') {
+    assert.equal(native.status,1)
+    assert.match(native.stderr,/division by 0/)
+    assert.throws(()=>simulate(div,value,instance.exports),/nonzero denominator/)
+  } else {
+    assert.equal(native.status,0)
+    assert.equal(simulate(div,value,instance.exports),native.stdout)
+  }
+  console.log('pass div',value)
+}

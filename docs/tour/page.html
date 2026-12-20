@@ -23,48 +23,13 @@
     @@CAT@@
   </section>
   <noscript><p>Enable JavaScript to edit the sample file, or use the examples below.</p></noscript>
-  <section id="playground" aria-labelledby="title">
-    <div class="row heading"><h2 id="title">Command playground</h2>
-      <a href="#examples" class="browse">Browse @@COUNT@@ examples ↓</a>
-    </div>
-
-    <div id="workbench" hidden>
-      <div class="toolbar">
-        <select id="picker" aria-label="Choose an example"></select>
-        <div class="pager"><a id="prev" aria-label="Previous example">←</a><span id="position"></span><a id="next" aria-label="Next example">→</a></div>
-        <button id="reset"><span aria-hidden="true">↺</span> Reset sample</button>
-      </div>
-      <p id="hint"></p>
-      <div class="panes">
-        <section class="editor">
-          <div class="bar"><label for="file"><span aria-hidden="true">▤</span> <span id="filename">~/jobs</span></label><span id="total"></span><button id="read" type="button">Read file</button></div>
-          <div class="paper"><pre id="numbers" aria-hidden="true"></pre>
-            <textarea id="file" maxlength="1000" rows="7" spellcheck="false" autocapitalize="off" wrap="off" aria-describedby="hint"></textarea>
-          </div>
-          <div id="sliders" hidden><label>Columns <input type="range" min="9" max="64" id="width"></label><label>Rows <input type="range" min="1" max="24" id="steps"></label></div>
-        </section>
-        <section class="console" aria-label="Terminal">
-          <div class="bar"><span><i></i> Simulated Bash</span><span id="engine">Local preview</span></div>
-          <div class="screen">
-            <div id="tty" aria-hidden="true" hidden></div>
-            <pre id="result" role="status"></pre>
-          </div>
-          <form autocomplete="off">
-            <label for="cmd">$</label>
-            <input id="cmd" aria-label="Command" aria-describedby="hint" maxlength="160" spellcheck="false" autocapitalize="off" placeholder="Type a tool name" enterkeyhint="go">
-            <button type="submit">Run ↵</button>
-          </form>
-        </section>
-      </div>
-      <div class="row under"><span>Edits run instantly. At <code>$</code>, enter a listed command or tool name.</span><a id="source">View source ↗</a></div>
-    </div>
-    <div id="fallback">@@FALLBACK@@</div>
-  </section>
-  <section id="examples">
-    <div class="row"><h2>Explore <code>bin/</code></h2><span class="fine">@@TOOLS@@ tools · @@COUNT@@ examples</span></div>
-    <p class="fine">These simulations use temporary samples. Only the listed tools are available. Nothing you type is stored or sent.</p>
-    <div id="choices">@@CHOICES@@</div>
-  </section>
+  <div id="playground">
+    <div id="mount"><span id="examples"></span></div>
+    <section id="fallback">
+      <h2>Command playground</h2>
+      @@FALLBACK@@
+    </section>
+  </div>
   <section id="guide">
     <h2>In your terminal</h2>
     <pre><code>@@CONSOLE@@</code></pre>
@@ -72,23 +37,19 @@
   </section>
   <details id="runtime">
     <summary>How the simulation works and licenses</summary>
-    <p>The editor accepts 24 lines of printable ASCII, up to 1,000 characters including line breaks. Grouping and sorting run in a small WebAssembly implementation of the counting rules. JavaScript models the other commands with the options shown here. Argument examples accept up to 96 characters. Rule 30 and Rule 110 show at most 24 rows with no delay. The terminal shows plain text for large or graphical output. Ghostty Web renders the output using libghostty. The original shell and Lua programs never run here.</p>
+    <p>Elm manages the playground. The editor accepts 24 lines of printable ASCII, up to 1,000 characters including line breaks. Grouping and sorting run in a small WebAssembly implementation of the counting rules. JavaScript models the other commands with the options shown here. Argument examples accept up to 96 characters. Rule 30 and Rule 110 show at most 24 rows with no delay. The terminal shows plain text for large or graphical output. Ghostty Web renders the output using libghostty. Only synthetic files and the shown command forms are available. Exit status describes the simulation. The original shell and Lua programs never run here.</p>
     <pre>@@LICENSE@@</pre>
   </details>
 </main>
-<footer><a href="@@REPO@@">View on GitHub ↗</a><a href="#playground">Back to playground ↑</a></footer>
+<footer><a href="@@REPO@@">View on GitHub ↗</a><a href="#playground">Back to playground ↑</a>@@CREDIT@@</footer>
+<script>@@ELM@@</script>
 <script>@@GHOSTTY@@</script>
 <script type="module">
 @@JOBS@@
 @@TERMINAL@@
+@@BRIDGE@@
 const bytes = Uint8Array.from(atob('@@WASM@@'), c => c.charCodeAt(0))
-try {
-  const {instance} = await WebAssembly.instantiate(bytes)
-  await mount({examples: catalog(@@SEED@@), lookup, commandFor, execute: (example, input) => simulate(example, input, instance.exports)})
-} catch {
-  document.querySelector('#workbench').hidden = true
-  document.querySelector('#fallback').hidden = false
-}
+await mount(catalog(@@SEED@@),bytes)
 </script>
 </body>
 </html>

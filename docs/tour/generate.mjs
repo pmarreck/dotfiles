@@ -29,10 +29,7 @@ const examples = catalog(seed)
 assert.equal(simulate(examples[0], seed, instance.exports), output.join('\n'))
 const tools = [...new Set(examples.map(e => e.tool))]
 assert(md.includes(tools.length+' commands from [bin/]'))
-const groups = Map.groupBy(examples, e => e.category)
-const choices = [...groups].map(([name,items]) =>
-  '<div><h3>'+name+'</h3>'+items.map(e =>
-    '<a href="#demo-'+e.id+'"><code>'+e.tool+'</code><span>'+e.label+'</span></a>').join('')+'</div>').join('\n')
+const credit = '<span><a href="https://usgraphics.com/products/berkeley-mono">Berkeley Mono</a> by U.S. Graphics Company.</span>'
 const fallback = '<p>Static examples · Enable JavaScript and WebAssembly to edit the samples.</p>'+
   examples.map(e => '<article id="demo-'+e.id+'"><h3>'+e.label+'</h3><pre><code>'+
     escape((e.pattern ? '' : '$ cat '+e.path+'\n'+e.seed.trimEnd()+'\n')+
@@ -40,7 +37,7 @@ const fallback = '<p>Static examples · Enable JavaScript and WebAssembly to edi
 for (const [,id] of md.matchAll(/README\.html#demo-([\w.-]+)/g)) assert(examples.some(e=>e.id===id), id)
 const guide = md.split('## Try the tools\n')[1].split('\n## Install')[0]
 const pieces = {
-  COUNT:examples.length, TOOLS:tools.length, CHOICES:choices, FALLBACK:fallback,
+  ELM:read('elm.min.js'), BRIDGE:read('bridge.mjs'), CREDIT:credit, FALLBACK:fallback,
   LEAD:html(md.split('\n\n')[1]), CONSOLE:escape(example.trimEnd()), SEED:json(seed),
   GUIDE:html(guide.replaceAll('](bin/', ']('+repo+'/blob/master/bin/').replaceAll(base+'README.html#demo-', '#demo-')),
   DESCRIPTION:description, REPO:repo,
@@ -49,7 +46,7 @@ const pieces = {
   META:json({schema:1,kind:'guide',title,language:'en',sources:['README.md'],demo:'group_with_count'}),
   STYLE:read('style.css'), CAT:read('cat.svg'), JOBS:read('jobs.mjs'), TERMINAL:read('terminal.mjs'),
   WASM:wasm.toString('base64'), GHOSTTY:read('package/dist/ghostty-web.umd.cjs'),
-  LICENSE:escape('ghostty-web 0.4.0\n'+read('package/LICENSE')+'\nGhostty\n'+read('LICENSE.ghostty')),
+  LICENSE:escape('ghostty-web 0.4.0\n'+read('package/LICENSE')+'\nGhostty\n'+read('LICENSE.ghostty')+'\n'+read('elm.licenses')),
 }
 const page = read('page.html').replace(/@@([A-Z]+)@@/g, (_, k) => {
   assert(Object.hasOwn(pieces,k), k)
@@ -57,4 +54,4 @@ const page = read('page.html').replace(/@@([A-Z]+)@@/g, (_, k) => {
 })
 const out = process.argv[2]
 fs.writeFileSync(out+'/README.html', page)
-fs.writeFileSync(out+'/index.html', '<!doctype html><html lang="en"><meta charset="utf-8"><title>dotfiles</title><meta http-equiv="refresh" content="0; url=README.html"><a href="README.html">Open the dotfiles playground</a></html>')
+fs.writeFileSync(out+'/index.html', '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>dotfiles</title><meta http-equiv="refresh" content="0; url=README.html"><a href="README.html">Open the dotfiles playground</a><footer>'+credit+'</footer></html>')
