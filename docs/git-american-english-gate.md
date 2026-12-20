@@ -12,6 +12,9 @@ because upstream Nix option names can use British spelling, such as
 Words beginning with `--` are exempt in every file, because command-line flags
 keep their upstream spelling, such as `nix-store --realise`; the same word
 elsewhere on the line, or after `-- ` or a single `-`, is still checked.
+In a data URL such as `data:image/png;base64,...`, the checker skips the
+contiguous Base64 payload before splitting identifiers. It still checks the
+URL header, image alt text and surrounding words on their original lines.
 No historical commit is rewritten.
 
 Examples include `colour`, `COLOURS`, `colouring`, `neighbours` and

@@ -20,6 +20,22 @@ done
 for word in background_colour setColour ColourValue NEIGHBOUR_COUNT; do
 	printf '%s\n' "$word" > "$work/input"; scan; check test "$rc" -eq 1
 done
+# The identifier splitter finds Axe in this fragment of an embedded PNG.
+image='data:image/png;base64,+/VMAxeKQI=='
+printf '<img src="%s" alt="map">\n' "$image" > "$work/input"; scan
+check test "$rc" -eq 0
+check test -z "$output"
+printf 'map\n<img alt="colour" src="%s"> neighbour\nsetColour\n' "$image" > "$work/input"; scan
+check test "$rc" -eq 1
+check test "${output#*':2: colour -> color'}" != "$output"
+check test "${output#*':2: neighbour -> neighbor'}" != "$output"
+check test "${output#*':3: colour -> color'}" != "$output"
+check test "${output#*'axe -> ax'}" = "$output"
+printf 'url(DATA:image/svg+xml;charset=utf-8;BASE64,VMAxeKQI) data:;base64,VMAxeKQI\n' > "$work/input"; scan
+check test "$rc" -eq 0
+for literal in VMAxeKQI data:text/plain,VMAxeKQI 'metadata:image/png;base64,VMAxeKQI'; do
+	printf '%s\n' "$literal" > "$work/input"; scan; check test "$rc" -eq 1
+done
 # Spellings the owner accepts as American English, although VarCon prefers
 # another form. The generator excludes them; the dictionary must not regain one.
 for word in oversized acknowledgement acknowledgements; do
@@ -57,6 +73,11 @@ cd "$work/repo" || exit 1
 git config user.name 'Gate test'; git config user.email gate@example.invalid
 git config commit.gpgsign false
 git config core.hooksPath "$root/.global-githooks"
+printf '<img src="%s" alt="map">\n' "$image" > example
+git add example
+printf 'colour\n' > example
+output=$("$gate" --staged 2>&1); rc=$?; check test "$rc" -eq 0
+check test -z "$output"
 printf 'colour\n' > example; git add example
 printf 'color\n' > example
 output=$("$gate" --staged 2>&1); rc=$?; check test "$rc" -eq 1

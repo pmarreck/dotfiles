@@ -1,6 +1,9 @@
 #!/usr/bin/env luajit
 -- Source-controlled language policy; inspect staged blobs or one explicit text input.
 local PROGRAM = "american-english-check"
+-- Keep the data URL header. Only the contiguous Base64 bytes after its
+-- comma are opaque. Neither the header nor the payload can span lines.
+local base64_url = "(%f[%w_][Dd][Aa][Tt][Aa]:[^%s:,\"'<>]*;[Bb][Aa][Ss][Ee]64,)[A-Za-z0-9+/]+=?=?"
 local directory = arg[0]:match("^(.*)/[^/]+$") or "."
 local scratch
 local scratch_files = {}
@@ -146,6 +149,8 @@ local function main()
 		if not allowed["*"] then
 			local data = assert(entry.data, "missing file data")
 			if not data:find("\0", 1, true) then
+				-- Encoded bytes can look like words after identifier splitting.
+				data = data:gsub(base64_url, "%1 ")
 				-- Command-line flags keep their upstream spelling (`--realise`): blank
 				-- every word that begins with --. Newlines are untouched, so reported
 				-- line numbers stay exact; `-- word` and `-word` are still checked.
