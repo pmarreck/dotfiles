@@ -36,6 +36,12 @@ const fallback = '<p>Static examples · Enable JavaScript and WebAssembly to edi
       '$ '+e.cmd+'\n'+simulate(e,e.seed,instance.exports))+'</code></pre></article>').join('\n')
 for (const [,id] of md.matchAll(/README\.html#demo-([\w.-]+)/g)) assert(examples.some(e=>e.id===id), id)
 const guide = md.split('## Try the tools\n')[1].split('\n## Install')[0]
+// The pinned UMD loader tries two network paths after the embedded data URL
+// fails (including when navigation interrupts a fetch). Keep it offline.
+const ghostty = read('package/dist/ghostty-web.umd.cjs')
+  .replace(',"./ghostty-vt.wasm","/ghostty-vt.wasm"', '')
+assert(ghostty.includes('data:application/wasm;base64,'))
+assert(!ghostty.includes('ghostty-vt.wasm'))
 const pieces = {
   ELM:read('elm.min.js'), BRIDGE:read('bridge.mjs'), CREDIT:credit, FALLBACK:fallback,
   LEAD:html(md.split('\n\n')[1]), CONSOLE:escape(example.trimEnd()), SEED:json(seed),
@@ -45,7 +51,7 @@ const pieces = {
     '<meta '+(k.startsWith('og:') ? 'property' : 'name')+'="'+k+'" content="'+v+'">').join('\n'),
   META:json({schema:1,kind:'guide',title,language:'en',sources:['README.md'],demo:'group_with_count'}),
   STYLE:read('style.css'), CAT:read('cat.svg'), JOBS:read('jobs.mjs'), TERMINAL:read('terminal.mjs'),
-  WASM:wasm.toString('base64'), GHOSTTY:read('package/dist/ghostty-web.umd.cjs'),
+  WASM:wasm.toString('base64'), GHOSTTY:ghostty,
   LICENSE:escape('ghostty-web 0.4.0\n'+read('package/LICENSE')+'\nGhostty\n'+read('LICENSE.ghostty')+'\n'+read('elm.licenses')),
 }
 const page = read('page.html').replace(/@@([A-Z]+)@@/g, (_, k) => {

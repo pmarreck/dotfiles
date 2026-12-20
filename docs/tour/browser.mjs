@@ -176,16 +176,22 @@ try {
     console.log(width, 'passed')
     await page.close()
   }
-  for (const mode of ['no-js','no-wasm','no-ghostty']) {
+  for (const mode of ['no-js','no-wasm','no-ghostty','interrupted-wasm']) {
     const p = await browser.newPage({viewport:{width:320,height:780},javaScriptEnabled:mode!=='no-js'})
     p.on('pageerror',e=>errors.push(e.message))
     p.on('console',msg=>{if(msg.type()==='error') errors.push(msg.text().slice(0,180))})
     if (mode==='no-wasm') await p.addInitScript(()=>{window.WebAssembly = undefined})
     if (mode==='no-ghostty') await p.addInitScript(()=>{Object.defineProperty(window,'GhosttyWeb',{get:()=>undefined,set:()=>{}})})
+    if (mode==='interrupted-wasm') await p.addInitScript(()=>{
+      window.fetch = async path => {
+        if (!String(path).startsWith('data:application/wasm;')) console.error('Unexpected external fallback')
+        throw new DOMException('Interrupted','AbortError')
+      }
+    })
     await p.goto('file://' + resolve(site,'README.html'))
     assert.match(await p.locator('#guide').textContent(),/group_with_count/)
     assert(await p.evaluate(()=>document.documentElement.scrollWidth <= innerWidth))
-    if (mode==='no-ghostty') {
+    if (mode==='no-ghostty' || mode==='interrupted-wasm') {
       await p.waitForFunction(()=>document.querySelector('#engine')?.textContent==='Text mode')
       assert.equal(await p.locator('#engine').textContent(),'Text mode')
       assert(await p.locator('#result').isVisible())
