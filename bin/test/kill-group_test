@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Drive the actual wrapper with a synthetic process table. No signal leaves
+# this test. The real identity reader and journal also have host tests.
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+work=$(mktemp -d)
+trap 'command rm -rf -- "$work"' EXIT
+mkdir "$work/src"
+ln -s "$root/bin/kill" "$work/kill"
+for file in signal-audit wrapper_depth; do
+	ln -s "$root/bin/src/$file.bash" "$work/src/$file.bash"
+done
+cat > "$work/src/destructive-audit.bash" <<'AUDIT'
+audit_batch() { printf '%s\n' "$work"; }
+audit_error() { printf '%s: %s\n' "$1" "$2" >&2; return 1; }
+AUDIT
+source "$work/kill"
+# Use the ps identity reader on either host so every lookup is controlled.
+OSTYPE=darwin
+ps() {
+	case "$1" in
+		-A) printf '101 101\n102 101\n201 201\n' ;;
+		-ww) printf '1 101 100 test child\n' ;;
+		-p)
+			if [[ $2 == 102 ]]; then
+				case "$scenario" in
+					early|unreadable) return 1 ;;
+					gone) [[ ! -s "$work/sent" ]] || return 1 ;;
+					reused) if [[ -s "$work/sent" ]]; then echo changed; return; fi ;;
+				esac
+			fi
+			echo original ;;
+		*) return 2 ;;
+	esac
+}
+builtin() {
+	if [[ $1 != kill || $2 == -l ]]; then command builtin "$@"; return; fi
+	local target=${!#}
+	if [[ $2 == -0 && $scenario == unreadable ]]; then return 0; fi
+	if [[ $2 == -s && $3 == 0 ]]; then
+		echo "$target" >> "$work/sent"
+		[[ $target != 101 || "$scenario" == allgone ]] || return 0
+		if [[ "$scenario" == denied && $target == 102 ]]; then
+			echo "kill: ($target) - Operation not permitted" >&2
+			return 1
+		fi
+		if [[ "$scenario" == early || "$scenario" == gone || "$scenario" == reused ]]; then
+			echo "unexpected send to $target" >&2
+			return 1
+		fi
+	fi
+	echo "kill: ($target) - No such process" >&2
+	return 1
+}
+failures=0
+check() {
+	if [[ $1 != "$2" ]]; then
+		printf 'FAIL %s %s: expected [%s], got [%s]\n' "$scenario" "$3" "$2" "$1" >&2
+		failures=$((failures+1))
+	fi
+}
+run() {
+	scenario=$1
+	local expected=$2 rc=0
+	shift 2
+	: > "$work/sent"
+	kill -0 -- "$@" >"$work/out" 2>"$work/err" || rc=$?
+	check "$rc" "$expected" status
+	check "$(cat "$work/out")" '' stdout
+	if [[ $expected == 0 ]]; then
+		check "$(cat "$work/err")" '' stderr
+		check "$(grep -c '^result pid=101 status=sent' "$work/log")" 1 sent
+		check "$(grep -c 'pid=102 .*gone' "$work/log")" 1 gone
+	fi
+}
+run early 0 -101
+check "$(cat "$work/sent")" 101 'skip before snapshot'
+run unreadable 1 -101
+check "$(cat "$work/sent")" 101 'never signal without identity'
+run gone 0 -101
+check "$(cat "$work/sent")" 101 'skip after exit'
+run race 0 -101
+check "$(cat "$work/sent")" $'101\n102' 'exit during send'
+run reused 1 -101
+check "$(cat "$work/sent")" 101 'never signal replacement'
+run denied 1 -101
+check "$(grep -c 'Operation not permitted' "$work/err")" 1 'real error'
+run explicit 1 101 102
+check "$(grep -c 'No such process' "$work/err")" 1 'explicit diagnostic'
+run mixed 1 -101 201
+run separate 1 -101 -201
+run allgone 1 -101
+run absent 1 -301
+# Missing /proc entries must not leak an open error from the identity reader.
+OSTYPE=linux
+rc=0
+signal_identity 2147483647 >"$work/out" 2>"$work/err" || rc=$?
+check "$rc" 1 'missing identity'
+check "$(cat "$work/err")" '' 'missing identity stderr'
+echo "kill group: $failures failures"
+exit "$failures"
