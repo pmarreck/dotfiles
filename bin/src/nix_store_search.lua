@@ -200,20 +200,22 @@ end
 -- Nix names every output of one derivation DRV^*. When the whole word is
 -- quoted by a quote that the parsing shell (or one nested shell) opens, the *
 -- is Nix syntax rather than a glob, so it is masked before the glob checks.
--- Only a nix command qualifies: ssh hands its words to a remote shell, which
+-- A quoted nix-store operand may also contain a literal ? in the store name.
+-- Only a direct command qualifies: ssh hands its words to a remote shell, which
 -- parses them again without the local quotes.
 local OUTPUT_SELECTOR = "^/nix/store/[%w%+%-%._=]+%.drv%^%*$"
+local STORE_NAME = "^/nix/store/%w+%-[%w%+%-%._=%?]+$"
 -- These run their arguments directly, without a shell parsing them again.
 local EXEC_WRAPPERS = set {
 	"timeout", "env", "sudo", "doas", "command", "exec", "time", "nice", "nohup", "stdbuf",
 }
 
--- The command so far runs nix: nix itself, or nix after exec wrappers with their
--- options, durations and NAME=value settings. Any other word disqualifies it.
-local function runs_nix(prefix)
+-- Accept nix or nix-store directly or after exec wrappers with their options,
+-- durations and NAME=value settings. Any other command disqualifies the prefix.
+local function runs_nix(prefix, command)
 	for w in prefix:gmatch("%S+") do
 		local b = base(w)
-		if b == "nix" then return true end
+		if b == command then return true end
 		if not (EXEC_WRAPPERS[b] or w:match("^%-") or w:match("^%d+[smhd]?$") or w:match("^[%a_][%w_]*=")) then
 			return false
 		end
@@ -233,8 +235,13 @@ local function mask_output_selectors(text)
 		elseif c == "'" or c == '"' then
 			local level = (outer == nil and 1) or (outer ~= c and inner == nil and 2) or nil
 			local close = level and text:find(c, i + 1, true)
-			if close and text:sub(i + 1, close - 1):match(OUTPUT_SELECTOR) and runs_nix(text:sub(starts[level], i - 1)) then
+			local word = close and text:sub(i + 1, close - 1)
+			if word and word:match(OUTPUT_SELECTOR) and runs_nix(text:sub(starts[level], i - 1), "nix") then
 				out[#out + 1] = text:sub(last + 1, close - 2) .. "ALL"
+				last, i = close - 1, close
+			elseif word and word:find("?", 1, true) and word:match(STORE_NAME)
+					and runs_nix(text:sub(starts[level], i - 1), "nix-store") then
+				out[#out + 1] = text:sub(last + 1, i) .. word:gsub("%?", "_")
 				last, i = close - 1, close
 			elseif outer == nil then
 				outer, starts[2] = c, i + 1

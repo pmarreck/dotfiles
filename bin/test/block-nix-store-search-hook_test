@@ -87,6 +87,13 @@ bash_case "stat the store"                        'stat /nix/store'             
 bash_case "cd into one store path, then find"     'cd /nix/store/abc-pkg && find . -name x'           ALLOWED
 bash_case "nix path-info"                         'nix path-info nixpkgs#hello'                       ALLOWED
 bash_case "nix-store --query"                     'nix-store -q --references /nix/store/abc-pkg'      ALLOWED
+queried_drv='/nix/store/sjb9gvidwb6azdaj1nsi7s1cbm03rdgk-zig-x86_64-linux-0.16.0.tar.xz?source=nix-zig-overlay.drv'
+bash_case "literal question mark in a derivation" "nix-store -q --outputs '$queried_drv'" ALLOWED
+bash_case "literal path under a wrapper" "env nix-store --query --outputs \"$queried_drv\"" ALLOWED
+bash_case "unquoted question mark still expands" "nix-store -q --outputs $queried_drv" BLOCKED "glob over the store"
+bash_case "remote shell gets an unquoted glob" "ssh host nix-store -q --outputs '$queried_drv'" BLOCKED "glob over the store"
+bash_case "literal does not hide a second glob" "nix-store -q --outputs '$queried_drv' /nix/store/*" BLOCKED "glob over the store"
+bash_case "literal does not hide a walk" "nix-store -q --outputs '$queried_drv' && find /nix/store" BLOCKED "find over /nix/store"
 bash_case "print a fixed path"                    'nix-store --print-fixed-path --recursive sha256 h source' ALLOWED
 bash_case "readlink a tool"                       'readlink -f "$(command -v ls)"'                    ALLOWED
 bash_case "find in the project"                   "find . -name '*.nix'"                              ALLOWED
