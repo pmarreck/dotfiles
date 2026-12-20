@@ -82,7 +82,7 @@ chmod +x "$work/repo/custom-hooks/reference-transaction"
 run branch custom-five; check test "$rc" -eq 0
 check test -s "$work/repo/ref-events"
 # The reference hook runs on every ref update and `rm` may move files to the Trash, so the
-# dispatcher keeps its input in memory: no `rm` call, nothing left in TMPDIR, same payload.
+# dispatcher leaves no files behind: no `rm` call, nothing left in TMPDIR, same payload.
 mkdir -p "$work/rm-bin" "$work/hook-tmp"
 printf '#!%s\nprintf "%%s\\n" "$*" >> %q\n' "$(command -v bash)" "$work/rm-calls" > "$work/rm-bin/rm"
 chmod +x "$work/rm-bin/rm"
@@ -91,6 +91,47 @@ PATH="$work/rm-bin:$PATH" TMPDIR="$work/hook-tmp" run branch -f custom-five HEAD
 check grep -q ' refs/heads/custom-five$' "$work/repo/ref-payload"
 check test "$(cat "$work/rm-calls")" = ''
 check test "$(ls -A "$work/hook-tmp")" = ''
+# Git can ignore SIGPIPE. A batch larger than a pipe must also work when
+# the budget check or the original hook returns without reading the batch.
+mkdir "$work/delegate"
+adapter="$root/.repository-budget-hooks/reference-transaction"
+printf '#!%s\n' "$(command -v bash)" > "$work/delegate/reference-transaction"
+cat >> "$work/delegate/reference-transaction" <<'HOOK'
+case $mode in
+    accept) exit 0 ;;
+    reject) echo 'delegate refused' >&2; exit 23 ;;
+    capture) cat > "$capture" ;;
+esac
+HOOK
+chmod +x "$work/delegate/reference-transaction"
+awk 'BEGIN { for(i=1;i<=12000;i++) printf "%040d %040d refs/jj/keep/%d\n",0,1,i }' > "$work/batch"
+dispatch() {
+	output=$(cd "$work/repo" && trap '' PIPE &&
+		GIT_REPOSITORY_BUDGET_DELEGATE="$work/delegate" capture="$work/replayed" mode="$1" \
+		"$adapter" "$2" < "$3" 2>&1)
+	rc=$?
+}
+for state in prepared committed aborted; do
+	dispatch accept "$state" "$work/batch"
+	check test "$rc" -eq 0
+	check test "$output" = ''
+done
+dispatch reject prepared "$work/batch"
+check test "$rc" -eq 23
+check test "$output" = 'delegate refused'
+for payload in "$work/batch" /dev/null; do
+	dispatch capture committed "$payload"
+	check test "$rc" -eq 0
+	check test "$output" = ''
+	check cmp "$payload" "$work/replayed"
+done
+# An over-budget creation at the end of the batch must still stop delegation.
+cp "$work/batch" "$work/over"
+printf '%040d %s refs/heads/over\n' 0 "$("$real_git" -C "$work/repo" rev-parse HEAD)" >> "$work/over"
+dispatch reject prepared "$work/over"
+check test "$rc" -ne 0
+check test "${output#*Wrap up}" != "$output"
+check test "${output#*delegate refused}" = "$output"
 printf '#!%s\ngit config --get core.hooksPath > observed-hooks\ngit config --get sample.fixture > observed-config\n' "$(command -v bash)" > "$work/repo/custom-hooks/pre-commit"
 chmod +x "$work/repo/custom-hooks/pre-commit"
 run -c sample.fixture=retained commit -qm configuration --allow-empty; check test "$rc" -eq 0

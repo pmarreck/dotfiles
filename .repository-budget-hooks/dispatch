@@ -23,10 +23,22 @@ if [[ $hook != reference-transaction ]]; then
 	exit 0
 fi
 umask 077
-# Every ref update runs this, and `rm` may move files to the Trash, so the input stays in memory.
-# The sentinel keeps the trailing newline that command substitution would drop.
+# Both consumers may exit without reading. Let Bash prepare each input
+# before starting its reader so no background writer can hit a closed pipe.
+# Git terminates each record with LF. The sentinel preserves all of them
+# through command substitution, and the here-string supplies the final LF.
 input=$(cat && printf x) || exit 2
 input=${input%x}
-"$root/bin/git-repository-budget" --reference "$@" < <(printf '%s' "$input") || exit "$?"
-if [[ -x $target && ! -d $target ]]; then GIT_REPOSITORY_BUDGET_CHECKED_PARENT=$$ "$target" "$@" < <(printf '%s' "$input"); exit "$?"; fi
+with_ref_input() {
+	if [[ -n $input ]]; then
+		"$@" <<< "${input%$'\n'}"
+	else
+		"$@" </dev/null
+	fi
+}
+with_ref_input "$root/bin/git-repository-budget" --reference "$@" || exit "$?"
+if [[ -x $target && ! -d $target ]]; then
+	GIT_REPOSITORY_BUDGET_CHECKED_PARENT=$$ with_ref_input "$target" "$@"
+	exit "$?"
+fi
 exit 0
