@@ -9,6 +9,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/confirm-test.XXXXXX")"
 scratch="$tmp/scratch"
 mkdir -p "$scratch"
 trap 'rm -rf -- "$tmp"' EXIT
+export EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl"
 fails=0
 
 check() {
@@ -22,10 +23,16 @@ check() {
 	fi
 }
 
+# Each prompt run's status and transcript name, for the report a failure prints.
+record_run() {
+	printf '%s\t%s\n' "$2" "${1##*/}" >> "$tmp/runs"
+	return "$2"
+}
+
 # The prompts are awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
 # and a hang is caught by the test runner's watchdog.
-# expect's wait reports a child killed by a signal as status 0 plus CHILDKILLED and the
-# signal's name. The exit status here is the shell's 128 + N, so a kill never reads as success.
+# The exit status is the one a shell would report, so a child killed by a signal ends with
+# 128 + N rather than the 0 that expect's wait gives it.
 # INT answers with Ctrl-C on the terminal. KILL sends SIGKILL to every process in the session.
 # NONE expects the session to end before any prompt; a prompt then exits 96.
 # With a fourth argument, the session's process list at the prompt is written to that file.
@@ -33,7 +40,8 @@ run_prompt() {
 	local answer="$1" command="$2" transcript="$3" processes="${4:-}"
 	env CONFIRM_TEST_ANSWER="$answer" CONFIRM_TEST_COMMAND="$command" \
 		CONFIRM_TEST_PROCESSES="$processes" \
-		expect > "$transcript" 2> "$tmp/expect.err" <<'EXPECT'
+		expect > "$transcript" 2> "$transcript.err" <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 log_user 1
 spawn -noecho bash -o pipefail -c $env(CONFIRM_TEST_COMMAND)
@@ -60,21 +68,17 @@ expect {
 		if {$env(CONFIRM_TEST_ANSWER) ne "NONE"} { exit 97 }
 	}
 }
-set result [wait]
-if {[lindex $result 4] eq "CHILDKILLED"} {
-	set numbers {SIGHUP 1 SIGINT 2 SIGQUIT 3 SIGKILL 9 SIGPIPE 13 SIGTERM 15}
-	if {![dict exists $numbers [lindex $result 5]]} { exit 98 }
-	exit [expr {128 + [dict get $numbers [lindex $result 5]]}]
-}
-exit [lindex $result 3]
+exit [wait_status [wait]]
 EXPECT
+	record_run "$transcript" "$?"
 }
 
 run_downstream_prompt() {
 	local command="$1" ready="$2" received="$3" transcript="$4"
 	env CONFIRM_TEST_COMMAND="$command" CONFIRM_TEST_READY="$ready" \
 		CONFIRM_TEST_RECEIVED="$received" \
-		expect > "$transcript" 2> "$tmp/expect.err" <<'EXPECT'
+		expect > "$transcript" 2> "$transcript.err" <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 log_user 1
 spawn -noecho bash -o pipefail -c $env(CONFIRM_TEST_COMMAND)
@@ -90,9 +94,9 @@ if {![file exists $env(CONFIRM_TEST_RECEIVED)]} { exit 100 }
 if {[file size $env(CONFIRM_TEST_RECEIVED)] != 0} { exit 101 }
 send -- "y\r"
 expect eof
-set result [wait]
-exit [lindex $result 3]
+exit [wait_status [wait]]
 EXPECT
+	record_run "$transcript" "$?"
 }
 
 payload="$tmp/payload"
@@ -257,5 +261,19 @@ check 'every temporary buffer is cleaned up' test -z "$leftovers"
 
 if [ "$fails" = 0 ]; then
 	printf 'confirm tests passed\n'
+else
+	# The evidence is removed on exit, so a failure prints it while it still exists.
+	{
+		printf '# Each prompt run: status, then its transcript and expect stderr.\n'
+		while IFS=$'\t' read -r status name; do
+			printf '## %s: status %s\n' "$name" "$status"
+			cat -v -- "$tmp/$name" "$tmp/$name.err"
+			printf '\n'
+		done < "$tmp/runs"
+		printf '## Processes at the interrupt prompt:\n'
+		cat -- "$tmp/interrupt.processes"
+		printf '## Files left in the buffer directories:\n'
+		rg --files "$scratch" "$killed" "$setup"
+	} >&2
 fi
 exit "$fails"

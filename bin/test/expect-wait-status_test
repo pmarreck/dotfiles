@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# expect's wait reports a child killed by a signal as status 0, so a test that exits with
+# it reads a crash or a kill as success. The shared wait_status helper reports such a child
+# as 128 plus the signal's number, as a shell does. This checks the helper against real
+# children and checks that every expect script in the tests passes wait through it.
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+export EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/expect-wait-status-test.XXXXXX")" || exit 1
+trap 'rm -rf -- "$tmp"' EXIT
+fails=0
+
+check() {
+	local label="$1"
+	shift
+	if "$@"; then
+		printf 'ok - %s\n' "$label"
+	else
+		printf 'not ok - %s\n' "$label" >&2
+		fails=$((fails + 1))
+	fi
+}
+
+# child_status BODY: the status wait_status reports for Bash running BODY under expect.
+child_status() {
+	expect -f - "$1" 2> "$tmp/child.err" <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
+set timeout -1
+log_user 0
+spawn -noecho bash -c [lindex $argv 0]
+expect eof
+exit [wait_status [wait]]
+EXPECT
+}
+
+# Each signal's status is written out here rather than derived, so the helper's lookup is
+# checked against an independent value. USR1's number differs between Linux and macOS.
+case "$(uname -s)" in
+	Darwin) usr1=158 ;;
+	*) usr1=138 ;;
+esac
+for row in 'exit 0:0' 'exit 3:3' 'exit 255:255' \
+	"INT:130" "KILL:137" "PIPE:141" "TERM:143" "USR1:$usr1"; do
+	body="${row%:*}" want="${row##*:}"
+	# A child that signals itself keeps the signal's default action first: the runner
+	# may start tests with SIGINT ignored, and an ignored signal kills nothing.
+	case "$body" in
+		exit*) ;;
+		*) body="trap - $body; builtin kill -s $body \$\$; exit 99" ;;
+	esac
+	child_status "$body"
+	got=$?
+	check "a child that runs '$body' reports status $want (got $got)" test "$got" = "$want"
+done
+
+# A failed wait and an unknown kind of result end expect with an error, never a status.
+for row in '1234 exp4 -1 10' '1234 exp4 0 0 CHILDSUSP SIGSTOP {child suspended}'; do
+	expect -f - "$row" > "$tmp/odd.out" 2> "$tmp/odd.err" <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
+puts [wait_status [lindex $argv 0]]
+EXPECT
+	got=$?
+	check "the result {$row} is an error (status $got)" test "$got" != 0
+	check "the result {$row} prints no status" test ! -s "$tmp/odd.out"
+	check "the result {$row} explains the error" grep -q "expect's wait" "$tmp/odd.err"
+done
+
+# Every wait in the tests goes through the helper. A bare wait, or one whose result is
+# stored and read later, would bring back the status 0 for a killed child.
+# This file names the pattern itself, so it is left out; its own waits are exercised above.
+self="$root/bin/test/expect-wait-status_test"
+unwrapped="$tmp/unwrapped"
+scanned="$tmp/scanned"
+: > "$unwrapped"
+rg -l -F '[wait' "$root/bin/test" | sort > "$scanned"
+while IFS= read -r file; do
+	[ "$file" = "$self" ] && continue
+	sed 's/\[wait_status \[wait\]\]//g' "$file" | grep -n -F '[wait' |
+		sed "s|^|${file#"$root"/}:|" >> "$unwrapped"
+done < "$scanned"
+if [ -s "$unwrapped" ]; then
+	printf 'These lines read wait without wait_status:\n' >&2
+	cat "$unwrapped" >&2
+fi
+check 'every wait in the tests goes through wait_status' test ! -s "$unwrapped"
+check 'the scan finds the expect scripts in the tests' grep -qx "$root/bin/test/confirm_test" "$scanned"
+
+if [ "$fails" = 0 ]; then
+	printf 'expect wait status tests passed\n'
+fi
+exit "$fails"

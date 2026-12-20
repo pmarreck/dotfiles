@@ -10,6 +10,7 @@ exec </dev/null # Nothing reads the caller's stdin; cases pipe their own.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 sl="${STDERR_LOG_CMD:-$root/bin/stderr-log}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/stderr-log-test.XXXXXX") || exit 1
+export EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl"
 trap 'command rm -rf -- "$T" 2>/dev/null' EXIT
 unset STDERR_LOG_MAX_BYTES STDERR_LOG_KEEP STDERR_LOG_ICON STDERR_LOG_UNSEEN
 export STDERR_LOG_DIR="$T/logs"
@@ -143,6 +144,7 @@ check is "$(ls -A "$T/elsewhere")" ""
 # Each event is awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
 # and a hang is caught by the test runner's watchdog.
 cat >"$T/tty.exp" <<'EOF'
+source $env(EXPECT_WAIT_STATUS)
 log_user 0
 set timeout -1
 spawn -noecho {*}$argv
@@ -155,14 +157,14 @@ expect {
 	eof {}
 }
 puts -nonewline $expect_out(buffer)
-puts "WAIT: [lrange [wait] 3 end]"
+puts "WAIT: [wait_status [wait]]"
 EOF
 reset_logs
 out=$(expect "$T/tty.exp" "$sl" 2>&1)
 check matches "$out" 'nothing is piped in'
 check matches "$out" 'WAIT: 2$'
 out=$(INTERRUPT_AFTER=ready expect "$T/tty.exp" "$sl" --name intr -- bash -c 'echo before >&2; echo ready; sleep 30' 2>&1)
-check matches "$out" 'WAIT: .*CHILDKILLED SIGINT'
+check matches "$out" 'WAIT: 130$'
 show
 check is "$(cat "$T/shown")" "before"
 check matches "$err" ', intr, .*, exit 130, '

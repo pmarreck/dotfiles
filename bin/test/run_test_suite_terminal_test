@@ -35,14 +35,14 @@ LAUNCH
 # expect waits for the runner's end of file with no wall-clock limit. A runner that
 # hangs under the controlling PTY is stopped by the outer runner's watchdog.
 cat > "$work/drive.exp" <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 log_user 0
 spawn -noecho $env(TEST_BASH) --noprofile --norc $env(TEST_LAUNCH) $env(TEST_RUNNER) $env(TEST_JOBS) $env(TEST_CASES)
 expect {
     eof { puts -nonewline $expect_out(buffer) }
 }
-set outcome [wait]
-exit [lindex $outcome 3]
+exit [wait_status [wait]]
 EXPECT
 
 fails=0
@@ -50,6 +50,7 @@ for jobs in 1 2; do
 	out=$(env -i HOME="$work/home" PATH="$PATH" TERM=xterm \
 		XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" \
 		XDG_CACHE_HOME="$work/home/cache" XDG_DATA_HOME="$work/home/data" \
+		EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl" \
 		TEST_BASH="$bash_bin" TEST_LAUNCH="$work/launch" TEST_RUNNER="$runner" \
 		TEST_JOBS="$jobs" TEST_CASES="$work/tests" expect "$work/drive.exp" 2>&1)
 	rc=$?

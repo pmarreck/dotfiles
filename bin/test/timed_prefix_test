@@ -6,6 +6,7 @@
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 # shellcheck source=fixtures/timed/harness.bash
 . "$REPO_ROOT/bin/test/fixtures/timed/harness.bash"
+export EXPECT_WAIT_STATUS="$REPO_ROOT/bin/test/_expect_wait_status.tcl"
 
 # Test functions
 test_non_interactive_line_prefix() {
@@ -131,6 +132,7 @@ test_times_live_pty() {
 	# through each eof branch; a hang is caught by the test runner's watchdog.
 	local output
 	output=$(TIMES_COMMAND="$REPO_ROOT/bin/times" expect <<'EOF' 2>"$TEST_TEMP_DIR/times-pty.err"
+source $env(EXPECT_WAIT_STATUS)
 log_user 0
 set timeout -1
 spawn -noecho $env(TIMES_COMMAND) --interactive --no-color --no-resources bash -c {IFS= read -r line}
@@ -142,8 +144,7 @@ expect {
 	eof { exit 125 }
 }
 expect eof
-set child_status [wait]
-exit [lindex $child_status 3]
+exit [wait_status [wait]]
 EOF
 )
 	local exit_code=$?
@@ -241,6 +242,7 @@ test_prefix_live_pty() {
 
 	local output
 	output=$(TIMES_COMMAND="$REPO_ROOT/bin/times" expect <<'EOF' 2>"$TEST_TEMP_DIR/prefix-pty.err"
+source $env(EXPECT_WAIT_STATUS)
 log_user 0
 set timeout -1
 spawn -noecho $env(TIMES_COMMAND) --prefix 17 --interactive --no-color --no-resources bash -c {stty -echo; printf al; IFS= read -r gate; printf "pha\nbeta\n"; exit 42}
@@ -253,8 +255,7 @@ expect {
 	eof { exit 127 }
 }
 expect eof
-set child_status [wait]
-exit [lindex $child_status 3]
+exit [wait_status [wait]]
 EOF
 	)
 	local exit_code=$?
@@ -285,6 +286,7 @@ EOF
 	output=$(TIMED_COMMAND="$REPO_ROOT/bin/timed" \
 		FIXTURE_COMMAND="$TEST_TEMP_DIR/stdout-kind" expect <<'EOF' \
 		2>"$TEST_TEMP_DIR/prefix-child-tty.err"
+source $env(EXPECT_WAIT_STATUS)
 log_user 0
 set timeout -1
 spawn -noecho $env(TIMED_COMMAND) --prefix 8 --interactive --quiet --no-color --no-resources $env(FIXTURE_COMMAND)
@@ -295,8 +297,7 @@ expect {
 	eof { exit 125 }
 }
 expect eof
-set child_status [wait]
-exit [lindex $child_status 3]
+exit [wait_status [wait]]
 EOF
 	)
 	local exit_code=$?

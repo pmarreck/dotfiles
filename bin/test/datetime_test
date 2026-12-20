@@ -10,6 +10,7 @@ exec </dev/null # Nothing reads the caller's stdin; stdin cases pipe their own.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 dt="${DATETIME:-$root/bin/datetime}"
 T=$(mktemp -d "${TMPDIR:-/tmp}/datetime-test.XXXXXX") || exit 1
+export EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl"
 trap 'command rm -rf -- "$T"' EXIT
 tests=0 failures=0
 check() { tests=$((tests + 1)); "$@" && return; printf 'FAIL (line %s): %s\n' "${BASH_LINENO[0]}" "$*" >&2; failures=$((failures + 1)); }
@@ -82,6 +83,7 @@ run --from-epoch; check is "$rc|$out" "2|"; check matches "$err" "found no value
 # expect gives datetime a real pseudo-terminal. It waits for end of file with no
 # wall-clock limit; the test runner's watchdog catches a hang.
 cat >"$T/tty.exp" <<'EOF'
+source $env(EXPECT_WAIT_STATUS)
 log_user 0
 set timeout -1
 spawn -noecho {*}$argv
@@ -90,7 +92,7 @@ expect {
 	eof {}
 }
 puts -nonewline $expect_out(buffer)
-exit [lindex [wait] 3]
+exit [wait_status [wait]]
 EOF
 # on_tty ARGS...: run datetime on a terminal; output (stdout and stderr) in $out.
 on_tty() { out=$(expect "$T/tty.exp" "$dt" "$@" 2>&1); rc=$?; out=${out//$'\r'/}; }

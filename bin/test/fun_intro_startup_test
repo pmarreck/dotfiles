@@ -34,15 +34,17 @@ run_case() {
 		XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
 		XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/run"
 		PATH="$PATH" TERM=xterm TERM_PROGRAM="$terminal" SHELL_STARTUP_BENCHMARK="$benchmark"
-		INTRO_STUB_LUAJIT="$work/stub-luajit")
+		INTRO_STUB_LUAJIT="$work/stub-luajit"
+		EXPECT_WAIT_STATUS="$root/bin/test/_expect_wait_status.tcl")
 	if [[ "$use_pty" == yes ]]; then
 		# End of file is awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
 		# and a hang is caught by the test runner's watchdog.
 		out=$(env -i "${clean_env[@]}" expect -N -n -f - "$BASH" --noprofile --norc "$@" -c "$probe" 2>&1 <<'TCL'
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 spawn -noecho {*}$argv
 expect {
-    eof { exit [lindex [wait] 3] }
+    eof { exit [wait_status [wait]] }
 }
 TCL
 		) || { printf 'FAIL %s: %s\n' "$label" "$out" >&2; return 1; }

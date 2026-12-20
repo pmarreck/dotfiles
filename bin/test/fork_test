@@ -5,6 +5,8 @@ fork_command="${FORK_COMMAND:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P
 fork_original_home=$HOME
 fork_original_tmp=${TMPDIR:-/tmp}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fork-test.XXXXXXXX") || exit 1
+EXPECT_WAIT_STATUS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_expect_wait_status.tcl" || exit 1
+export EXPECT_WAIT_STATUS
 export HOME="$scratch/home" TMPDIR="$scratch/tmp" FORK_TEST_ROOT="$scratch"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_RUNTIME_DIR="$HOME/.run"
 
@@ -184,6 +186,7 @@ PATH="$scratch/bin:$PATH" check_layout $'^0:0:[0-9]+:([0-9]+)\n[1-9][0-9]*:0:[0-
 # An attached fork must accept mouse drags at the pane border, deliver keyboard
 # input to a child and return the aggregate once the client exits.
 TERM=xterm-256color FORK_TEST_COMMAND="$fork_command" expect <<'TCL' || fail "interactive title, input, resize, or exit status check failed"
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 set stty_init {rows 36 columns 100}
 log_user 0
@@ -228,6 +231,5 @@ send -- "go\r"
 expect {
     eof {}
 }
-set child [wait]
-if {[lindex $child 2] != 0 || [lindex $child 3] != 13} {exit 1}
+if {[wait_status [wait]] != 13} {exit 1}
 TCL

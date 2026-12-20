@@ -20,6 +20,7 @@ utf8_len() {
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 hr_cmd=${HR_BIN:-"$script_dir/../hr"}
+export EXPECT_WAIT_STATUS="$script_dir/_expect_wait_status.tcl"
 if [[ ! -x "$hr_cmd" ]]; then
 	echo "hr_test: unable to locate hr executable at $hr_cmd" >&2
 	exit 1
@@ -62,15 +63,16 @@ echo "Testing: hr detects a deterministic PTY width..."
 # and a hang is caught by the test runner's watchdog.
 pty_line=$(
 	HR_CMD="$hr_cmd" expect <<'EXPECT'
+source $env(EXPECT_WAIT_STATUS)
 set timeout -1
 log_user 0
 spawn -noecho sh -c {unset HR_WIDTH COLUMNS; stty cols 37; exec "$HR_CMD"}
 expect {
 	eof {}
 }
-set child_status [wait]
+set child_status [wait_status [wait]]
 puts -nonewline $expect_out(buffer)
-exit [lindex $child_status 3]
+exit $child_status
 EXPECT
 )
 pty_status=$?
