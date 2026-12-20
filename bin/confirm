@@ -8,7 +8,8 @@ Usage: confirm
 Buffer all stdin, display it for review, and emit it only after explicit
 approval. The prompt is "Pass the complete buffered input? [y/N]"; only y or
 yes approves. Denial, an empty response, EOF, interruption, and empty input
-emit zero stdout bytes.
+emit zero stdout bytes. Ctrl-C ends confirm with SIGINT, so a calling script
+stops as well, and the buffer never outlives confirm, even after SIGKILL.
 
 Examples:
   printf '%s\n' 'some code' | confirm | ssh user@host
@@ -20,9 +21,17 @@ producer. A plain byte-stream pipeline cannot communicate that status.
 EOF
 }
 
+# Until the buffer is unlinked, a signal removes it and then ends confirm with
+# that same signal, so a calling shell knows it was interrupted.
+_confirm_abandon() {
+	[ -z "$tmpfile" ] || RM_SAFE_NOTICE=0 rm -f -- "$tmpfile"
+	trap - "$1"
+	builtin kill -s "$1" "$BASHPID"
+}
+
 # A subshell contains traps and file descriptors when the file is sourced.
 confirm() (
-	local tmpfile="" response="" producer_status=0 producer_mode=0
+	local tmpfile="" response="" size="" status=0 producer_status=0 producer_mode=0
 
 	case "${1:-}" in
 		-h|--help)
@@ -47,33 +56,56 @@ confirm() (
 			return 64
 			;;
 	esac
+	# Nothing in this setup reads from a terminal or pipe, so these traps run promptly.
+	trap '_confirm_abandon HUP' HUP
+	trap '_confirm_abandon INT' INT
+	trap '_confirm_abandon QUIT' QUIT
+	trap '_confirm_abandon TERM' TERM
 	tmpfile="$(mktemp "${TMPDIR:-/tmp}/confirm.XXXXXX")" || {
 		printf 'confirm: cannot create temporary buffer\n' >&2
 		return 74
 	}
-	trap 'rm -f -- "$tmpfile"' EXIT
-	trap 'exit 129' HUP
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
+	# Descriptor 4 writes the buffer. 5 measures it, 6 displays it and 7 emits it,
+	# each from its own offset. With the name unlinked, no way of ending confirm,
+	# SIGKILL included, can leave the buffer behind.
+	# shellcheck disable=SC2094  # One writer and three readers of a file that is then unlinked.
+	if ! exec 4> "$tmpfile" 5< "$tmpfile" 6< "$tmpfile" 7< "$tmpfile"; then
+		RM_SAFE_NOTICE=0 rm -f -- "$tmpfile"
+		printf 'confirm: cannot open temporary buffer\n' >&2
+		return 74
+	fi
+	# rm_safe, a Trash-based rm shadow, stays silent with this; a system rm ignores it.
+	if ! RM_SAFE_NOTICE=0 rm -f -- "$tmpfile"; then
+		printf 'confirm: cannot unlink temporary buffer\n' >&2
+		return 74
+	fi
+	tmpfile=""
+	# From here every signal keeps its default action, which ends confirm at once.
+	# A trap would wait for a blocked read to return before it ran.
+	trap - HUP INT QUIT TERM
 
 	if [ "$producer_mode" = 1 ]; then
-		"$@" > "$tmpfile"
+		"$@" >&4
 		producer_status=$?
 		if [ "$producer_status" != 0 ]; then
 			printf 'confirm: producer failed with status %s; buffered output refused\n' "$producer_status" >&2
 			return "$producer_status"
 		fi
 	else
-		if ! cat > "$tmpfile"; then
+		if ! cat >&4; then
 			printf 'confirm: could not buffer complete input\n' >&2
 			return 74
 		fi
 	fi
-	if [ ! -s "$tmpfile" ]; then
+	if ! size="$(wc -c <&5)"; then
+		printf 'confirm: could not measure buffered input\n' >&2
+		return 74
+	fi
+	if [ "$size" -eq 0 ]; then
 		printf 'confirm: empty input; nothing can be approved\n' >&2
 		return 65
 	fi
-	if ! cat -- "$tmpfile" >&2; then
+	if ! cat <&6 >&2; then
 		printf 'confirm: could not display buffered input\n' >&2
 		return 74
 	fi
@@ -83,14 +115,28 @@ confirm() (
 		printf 'confirm: no controlling terminal for approval\n' >&2
 		return 69
 	fi
-	printf 'Pass the complete buffered input? [y/N] ' >&3
-	if ! IFS= read -r response <&3; then
+	# A freshly started Bash prints the prompt and reads the answer. Its SIGINT has
+	# the default action before the prompt can appear, so Ctrl-C at the prompt ends
+	# it at once. A shell that handles SIGINT itself checks for it just before it
+	# blocks in read, and an interrupt landing after that check would wait for a
+	# line. This shell only waits for the reader, which the same Ctrl-C ends.
+	# BASH_ENV is cleared so no startup file can install a trap in the reader.
+	# The script stays on one line, so a process listing shows the reader on one line.
+	# shellcheck disable=SC2016  # $line expands in the reader, not here.
+	response="$(BASH_ENV='' "${BASH:-bash}" -c \
+		'printf "Pass the complete buffered input? [y/N] " >&3; IFS= read -r line <&3 || exit 1; printf "%s" "$line"' \
+		confirm-approval)"
+	status=$?
+	if [ "$status" = 1 ]; then
 		printf 'confirm: approval input ended; canceled\n' >&2
+		return 1
+	elif [ "$status" != 0 ]; then
+		printf 'confirm: the approval prompt failed with status %s; canceled\n' "$status" >&2
 		return 1
 	fi
 	case "$response" in
 		[yY]|[yY][eE][sS])
-			if ! cat -- "$tmpfile"; then
+			if ! cat <&7; then
 				printf 'confirm: could not emit approved input\n' >&2
 				return 74
 			fi

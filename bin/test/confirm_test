@@ -24,25 +24,48 @@ check() {
 
 # The prompts are awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
 # and a hang is caught by the test runner's watchdog.
+# expect's wait reports a child killed by a signal as status 0 plus CHILDKILLED and the
+# signal's name. The exit status here is the shell's 128 + N, so a kill never reads as success.
+# INT answers with Ctrl-C on the terminal. KILL sends SIGKILL to every process in the session.
+# NONE expects the session to end before any prompt; a prompt then exits 96.
+# With a fourth argument, the session's process list at the prompt is written to that file.
 run_prompt() {
-	local answer="$1" command="$2" transcript="$3"
+	local answer="$1" command="$2" transcript="$3" processes="${4:-}"
 	env CONFIRM_TEST_ANSWER="$answer" CONFIRM_TEST_COMMAND="$command" \
+		CONFIRM_TEST_PROCESSES="$processes" \
 		expect > "$transcript" 2> "$tmp/expect.err" <<'EXPECT'
 set timeout -1
 log_user 1
 spawn -noecho bash -o pipefail -c $env(CONFIRM_TEST_COMMAND)
 expect {
 	-exact {Pass the complete buffered input? [y/N] } {
-		if {$env(CONFIRM_TEST_ANSWER) eq "INT"} {
+		if {$env(CONFIRM_TEST_PROCESSES) ne ""} {
+			# spawn starts a session whose process group ID is the spawned PID.
+			exec bash -c {ps -A -ww -o pgid= -o args= | awk -v group="$1" '$1 == group' > "$2"} \
+				confirm-test [exp_pid] $env(CONFIRM_TEST_PROCESSES)
+		}
+		if {$env(CONFIRM_TEST_ANSWER) eq "NONE"} {
+			exit 96
+		} elseif {$env(CONFIRM_TEST_ANSWER) eq "INT"} {
 			send -- "\003"
+		} elseif {$env(CONFIRM_TEST_ANSWER) eq "KILL"} {
+			# The shell's own kill sends one signal to the whole group, whatever kill is on PATH.
+			exec bash -c {builtin kill -s KILL -- "-$1"} confirm-test [exp_pid]
 		} else {
 			send -- "$env(CONFIRM_TEST_ANSWER)\r"
 		}
+		expect eof
 	}
-	eof { exit 97 }
+	eof {
+		if {$env(CONFIRM_TEST_ANSWER) ne "NONE"} { exit 97 }
+	}
 }
-expect eof
 set result [wait]
+if {[lindex $result 4] eq "CHILDKILLED"} {
+	set numbers {SIGHUP 1 SIGINT 2 SIGQUIT 3 SIGKILL 9 SIGPIPE 13 SIGTERM 15}
+	if {![dict exists $numbers [lindex $result 5]]} { exit 98 }
+	exit [expr {128 + [dict get $numbers [lindex $result 5]]}]
+}
 exit [lindex $result 3]
 EXPECT
 }
@@ -127,10 +150,65 @@ done
 check 'approval responses are classified over accepted and rejected sets' test "$classifier_fails" = 0
 
 printf -v command 'cat %q | TMPDIR=%q %q > %q' "$payload" "$scratch" "$tool" "$tmp/interrupted"
-run_prompt INT "$command" "$tmp/interrupt.transcript"
+run_prompt INT "$command" "$tmp/interrupt.transcript" "$tmp/interrupt.processes"
 status=$?
 check 'interrupt returns the conventional status' test "$status" = 130
 check 'interrupt emits zero stdout bytes' test ! -s "$tmp/interrupted"
+# A shell that handles SIGINT itself checks for it just before it blocks in read, and an
+# interrupt landing after that check waits for a line. That window is too narrow to hit on
+# demand, so this checks the design that closes it: the answer is read by a freshly started
+# process, which begins with SIGINT's default action and prints the prompt itself.
+check 'a freshly started reader prints the prompt and reads the answer' \
+	grep -q 'confirm-approval$' "$tmp/interrupt.processes"
+
+# A program that catches SIGINT and exits 130 tells a calling shell that it handled the
+# interrupt, so the caller carries on. confirm keeps SIGINT's default action, which also
+# means no trap can wait for a blocked read to return before acting on the interrupt.
+printf -v command 'cat %q | TMPDIR=%q %q > /dev/null; printf after > %q' \
+	"$payload" "$scratch" "$tool" "$tmp/caller-continued"
+run_prompt INT "$command" "$tmp/caller.transcript"
+status=$?
+check 'an interrupt reaches the calling shell as SIGINT' test "$status" = 130
+check 'an interrupt also stops the calling script' test ! -e "$tmp/caller-continued"
+
+# SIGKILL cannot be caught, so only a buffer that was never left in a directory can be cleaned up.
+killed="$tmp/killed"
+mkdir -p "$killed"
+printf -v command 'cat %q | TMPDIR=%q %q > %q' "$payload" "$killed" "$tool" "$tmp/killed.out"
+run_prompt KILL "$command" "$tmp/killed.transcript"
+status=$?
+check 'SIGKILL at the prompt ends the session' test "$status" = 137
+check 'SIGKILL at the prompt emits zero stdout bytes' test ! -s "$tmp/killed.out"
+check 'SIGKILL at the prompt leaves no buffer behind' test -z "$(rg --files "$killed")"
+
+# Between creating its buffer and unlinking it, confirm cleans up after a signal and then
+# ends with that signal. This stand-in rm makes an interrupt land in exactly that window:
+# its first call signals the whole process group, itself included, before removing
+# anything. Later calls remove files with the real rm.
+stub="$tmp/stub-bin"
+setup="$tmp/setup"
+mkdir -p "$stub" "$setup"
+# The Nix sandbox has no /usr/bin/env, so the stand-in names this Bash directly.
+printf '#!%s\n' "$BASH" > "$stub/rm"
+cat >> "$stub/rm" <<'STUB'
+if [ ! -e "$CONFIRM_TEST_STUB_FIRED" ]; then
+	: > "$CONFIRM_TEST_STUB_FIRED"
+	builtin kill -s INT 0
+fi
+exec "$CONFIRM_TEST_REAL_RM" "$@"
+STUB
+chmod +x "$stub/rm"
+command="CONFIRM_TEST_STUB_FIRED=$(printf %q "$tmp/stub.fired")"
+command+=" CONFIRM_TEST_REAL_RM=$(printf %q "$(type -P rm)") PATH=$(printf %q "$stub"):\$PATH"
+printf -v command 'cat %q | %s TMPDIR=%q %q > %q; printf after > %q' \
+	"$payload" "$command" "$setup" "$tool" "$tmp/setup.out" "$tmp/setup-continued"
+run_prompt NONE "$command" "$tmp/setup.transcript"
+status=$?
+check 'an interrupt while the buffer is set up fired' test -e "$tmp/stub.fired"
+check 'an interrupt while the buffer is set up ends confirm with SIGINT' test "$status" = 130
+check 'an interrupt while the buffer is set up stops the calling script' test ! -e "$tmp/setup-continued"
+check 'an interrupt while the buffer is set up emits zero stdout bytes' test ! -s "$tmp/setup.out"
+check 'an interrupt while the buffer is set up leaves no buffer behind' test -z "$(rg --files "$setup")"
 
 printf '' | TMPDIR="$scratch" "$tool" > "$tmp/empty.out" 2> "$tmp/empty.err"
 status=$?

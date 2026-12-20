@@ -78,6 +78,9 @@
           shellcheck   # the oracle shellcheck-gate-hook wraps; its test needs the real linter
           shfmt        # glob-state-check parses scripts with it; no other tool here parses bash
         ]) ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.procps ]
+          # Apple's ps for Darwin, where the check's PATH holds only these tools;
+          # confirm_test lists the processes waiting at its prompt.
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.ps ]
           ++ [
             glob.packages.${system}.default
             jumpscript.packages.${system}.default
