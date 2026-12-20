@@ -32,7 +32,8 @@ record_run() {
 # The prompts are awaited with no wall-clock limit (timeout -1): a slow start under load is not a failure,
 # and a hang is caught by the test runner's watchdog.
 # The exit status is the one a shell would report, so a child killed by a signal ends with
-# 128 + N rather than the 0 that expect's wait gives it.
+# 128 + N rather than the 0 that expect's wait gives it. wait_status refuses an exit status
+# above 128, so a status above 128 here always means the session was killed by that signal.
 # INT answers with Ctrl-C on the terminal. KILL sends SIGKILL to every process in the session.
 # NONE expects the session to end before any prompt; a prompt then exits 96.
 # With a fourth argument, the session's process list at the prompt is written to that file.
@@ -156,7 +157,7 @@ check 'approval responses are classified over accepted and rejected sets' test "
 printf -v command 'cat %q | TMPDIR=%q %q > %q' "$payload" "$scratch" "$tool" "$tmp/interrupted"
 run_prompt INT "$command" "$tmp/interrupt.transcript" "$tmp/interrupt.processes"
 status=$?
-check 'interrupt returns the conventional status' test "$status" = 130
+check 'an interrupt kills the session with SIGINT' test "$status" = 130
 check 'interrupt emits zero stdout bytes' test ! -s "$tmp/interrupted"
 # A shell that handles SIGINT itself checks for it just before it blocks in read, and an
 # interrupt landing after that check waits for a line. That window is too narrow to hit on
@@ -181,7 +182,7 @@ mkdir -p "$killed"
 printf -v command 'cat %q | TMPDIR=%q %q > %q' "$payload" "$killed" "$tool" "$tmp/killed.out"
 run_prompt KILL "$command" "$tmp/killed.transcript"
 status=$?
-check 'SIGKILL at the prompt ends the session' test "$status" = 137
+check 'SIGKILL at the prompt kills the session' test "$status" = 137
 check 'SIGKILL at the prompt emits zero stdout bytes' test ! -s "$tmp/killed.out"
 check 'SIGKILL at the prompt leaves no buffer behind' test -z "$(rg --files "$killed")"
 
@@ -209,7 +210,7 @@ printf -v command 'cat %q | %s TMPDIR=%q %q > %q; printf after > %q' \
 run_prompt NONE "$command" "$tmp/setup.transcript"
 status=$?
 check 'an interrupt while the buffer is set up fired' test -e "$tmp/stub.fired"
-check 'an interrupt while the buffer is set up ends confirm with SIGINT' test "$status" = 130
+check 'an interrupt while the buffer is set up kills the calling shell with SIGINT' test "$status" = 130
 check 'an interrupt while the buffer is set up stops the calling script' test ! -e "$tmp/setup-continued"
 check 'an interrupt while the buffer is set up emits zero stdout bytes' test ! -s "$tmp/setup.out"
 check 'an interrupt while the buffer is set up leaves no buffer behind' test -z "$(rg --files "$setup")"
