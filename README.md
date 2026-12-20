@@ -1,14 +1,30 @@
 # dotfiles
 
-[![Mechatron Prime CI](https://img.shields.io/endpoint?url=https%3A%2F%2Fthelio-nixos.tail66c90.ts.net%2Fbadges%2Fdotfiles.json&style=for-the-badge)](https://thelio-nixos.tail66c90.ts.net/mechatron-prime/)
+Keep the same Bash prompt, aliases and tools on Linux (including NixOS) and macOS. Peter Marreck’s dotfiles include `group_with_count`, which turns repeated lines into a sorted tally.
 
-Welcome to my dotfiles, for Linux (NixOS included) and macOS. Truly exciting stuff. Enjoy.
+```console
+$ printf '%s\n' build test lint test build test | group_with_count
+build	2
+lint	1
+test	3
+```
 
-I got tired of manually syncing my commandline config across machines and losing old versions of things. I took some tips from [rtomayko/dotfiles](https://web.archive.org/web/20180611032507/https://github.com/rtomayko/dotfiles) (archived; the repository is gone) as well as [ryanb/dotfiles](https://github.com/ryanb/dotfiles). This is a work in progress and (hopefully) all sensitive information has been removed. [INTENT.md](INTENT.md) says what this repository is for, and what it isn't.
+[Try the interactive README](https://pmarreck.github.io/dotfiles/README.html) to edit a sample file, count lines and compare text with JSON in your browser. The simulation runs locally.
 
-Bash is assumed. (I decided to skip the zsh bandwagon once oh-my-bash showed up.) I may eventually move to my fork of [es-shell](https://github.com/pmarreck/es-shell).
+## Try the tools
+
+With the helpers on your path, pipe one record per line into either command.
+
+```sh
+printf '%s\n' build test lint test build test | group_with_count --json
+printf '%s\n' 'build app' 'test "cli"' | quote-lines
+```
+
+The first pipeline produces an ordered array of keys and counts. The second wraps each line in double quotes and escapes embedded quotes. See [group_with_count](bin/group_with_count) and [quote-lines](bin/quote-lines) for the implementations.
 
 ## Install
+
+Review [the project’s scope](INTENT.md) and [the installer](install_dotfiles) first. This setup manages links in your home directory. Back up existing files before using it.
 
 1. Install [direnv](https://direnv.net/) and [Starship](https://starship.rs/). The tests also need [Nix](https://nixos.org/download/).
 2. Clone this repository right inside your home directory, at `~/dotfiles`.
@@ -26,3 +42,5 @@ Run `./test` in the repository. It builds or reuses the hermetic Nix check, then
 - [docs/](docs/) holds the design notes, such as [shell startup and PATH](docs/shell-startup-path.md) and [repository awareness and push evidence](docs/repository-awareness.md).
 
 The deterministic fixture generator that used to live here is its own project now: [gen_fake_fs_tree](https://github.com/pmarreck/gen_fake_fs_tree), installed with `nix profile install github:pmarreck/gen_fake_fs_tree`.
+
+The original setup drew on [rtomayko/dotfiles](https://web.archive.org/web/20180611032507/https://github.com/rtomayko/dotfiles) (archived) and [ryanb/dotfiles](https://github.com/ryanb/dotfiles).
