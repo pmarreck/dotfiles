@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import {execFileSync} from 'node:child_process'
 import assert from 'node:assert/strict'
-import {simulate, commands} from './jobs.mjs'
+import {simulate, catalog} from './jobs.mjs'
 
 const read = path => fs.readFileSync(path, 'utf8')
 const html = input => execFileSync('pandoc', ['-f','gfm-raw_html','-t','html5','--wrap=none','--no-highlight'], {input, encoding:'utf8'})
@@ -11,7 +11,7 @@ const md = read('README.md')
 const repo = 'https://github.com/pmarreck/dotfiles'
 const base = 'https://pmarreck.github.io/dotfiles/'
 const title = 'dotfiles · Bash command playground'
-const description = 'Count repeated lines and quote text in a simulated Bash session with an editable sample file.'
+const description = 'Explore Bash tools with editable examples, from word frequency charts and Markdown sections to calculators and cellular automata.'
 const card = base + 'card.png'
 const alt = 'dotfiles, Bash tools for Linux and macOS, with a sleeping tabby'
 const meta = {
@@ -22,14 +22,27 @@ const meta = {
 }
 const example = md.match(/\x60{3}console\n([^\x60]+)\x60{3}/)[1]
 const [command, ...output] = example.split('\n')
-const seed = command.match(/^\$ printf '%s\\n' ([a-z ]+) \| group_with_count$/)[1].split(' ').join('\n')
+const seed = command.match(/^\$ printf '%s\\n' ([a-z ]+) \| group_with_count$/)[1].split(' ').join('\n') + '\n'
 const wasm = fs.readFileSync('group.wasm')
 const {instance} = await WebAssembly.instantiate(wasm)
-assert.equal(simulate(commands[0][1], seed, instance.exports), output.join('\n'))
+const examples = catalog(seed)
+assert.equal(simulate(examples[0], seed, instance.exports), output.join('\n'))
+const tools = [...new Set(examples.map(e => e.tool))]
+assert(md.includes(tools.length+' commands from [bin/]'))
+const groups = Map.groupBy(examples, e => e.category)
+const choices = [...groups].map(([name,items]) =>
+  '<div><h3>'+name+'</h3>'+items.map(e =>
+    '<a href="#demo-'+e.id+'"><code>'+e.tool+'</code><span>'+e.label+'</span></a>').join('')+'</div>').join('\n')
+const fallback = '<p>Static examples · Enable JavaScript and WebAssembly to edit the samples.</p>'+
+  examples.map(e => '<article id="demo-'+e.id+'"><h3>'+e.label+'</h3><pre><code>'+
+    escape((e.pattern ? '' : '$ cat '+e.path+'\n'+e.seed.trimEnd()+'\n')+
+      '$ '+e.cmd+'\n'+simulate(e,e.seed,instance.exports))+'</code></pre></article>').join('\n')
+for (const [,id] of md.matchAll(/README\.html#demo-([\w.-]+)/g)) assert(examples.some(e=>e.id===id), id)
 const guide = md.split('## Try the tools\n')[1].split('\n## Install')[0]
 const pieces = {
+  COUNT:examples.length, TOOLS:tools.length, CHOICES:choices, FALLBACK:fallback,
   LEAD:html(md.split('\n\n')[1]), CONSOLE:escape(example.trimEnd()), SEED:json(seed),
-  GUIDE:html(guide.replaceAll('](bin/', ']('+repo+'/blob/master/bin/')),
+  GUIDE:html(guide.replaceAll('](bin/', ']('+repo+'/blob/master/bin/').replaceAll(base+'README.html#demo-', '#demo-')),
   DESCRIPTION:description, REPO:repo,
   PREVIEW:Object.entries(meta).map(([k,v]) =>
     '<meta '+(k.startsWith('og:') ? 'property' : 'name')+'="'+k+'" content="'+v+'">').join('\n'),

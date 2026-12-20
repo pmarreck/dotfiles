@@ -1,6 +1,6 @@
 # dotfiles
 
-Keep the same Bash prompt, aliases and tools on Linux (including NixOS) and macOS. Peter Marreck’s dotfiles include `group_with_count`, which turns repeated lines into a sorted tally.
+Keep the same Bash prompt, aliases and tools on Linux (including NixOS) and macOS. Peter Marreck’s scripts chart word frequencies, extract Markdown sections and calculate with a stack. Try `group_with_count` to turn repeated lines into a sorted tally.
 
 ```console
 $ printf '%s\n' build test lint test build test | group_with_count
@@ -9,7 +9,7 @@ lint	1
 test	3
 ```
 
-[Try the interactive README](https://pmarreck.github.io/dotfiles/README.html) to edit a sample file, count lines and compare text with JSON in your browser. The simulation runs locally.
+[Try the interactive README](https://pmarreck.github.io/dotfiles/README.html) to explore 22 commands from [bin/](bin/). Edit sample files, try a calculation or grow a cellular automaton. The simulations run locally in your browser.
 
 ## Try the tools
 
@@ -21,6 +21,16 @@ printf '%s\n' 'build app' 'test "cli"' | quote-lines
 ```
 
 The first pipeline produces an ordered array of keys and counts. The second wraps each line in double quotes and escapes embedded quotes. See [group_with_count](bin/group_with_count) and [quote-lines](bin/quote-lines) for the implementations.
+
+Try a few more tools on synthetic data. The playground links open the same examples with editable inputs.
+
+| Task | Command | Playground |
+| --- | --- | --- |
+| Plot frequent words | `printf '%s\n' 'Sun, sun, sun!' 'Rain or sun?' 'Rain and wind.' 'Wind, rain.' \| wordhist -n 5` | [wordhist](https://pmarreck.github.io/dotfiles/README.html#demo-wordhist) |
+| Truncate a fraction | `div 22 7 5` | [div](https://pmarreck.github.io/dotfiles/README.html#demo-div) |
+| Count days across leap day | `date_difference_days 2024-02-28 2024-03-01` | [date_difference_days](https://pmarreck.github.io/dotfiles/README.html#demo-date_difference_days) |
+| Add two squares | `rpn 3 dup '*' 4 dup '*' +` | [rpn](https://pmarreck.github.io/dotfiles/README.html#demo-rpn) |
+| Draw 12 generations | `WIDTH=41 LINES=12 rule30` | [rule30](https://pmarreck.github.io/dotfiles/README.html#demo-rule30) |
 
 ## Install
 

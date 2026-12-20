@@ -19,39 +19,51 @@
 </header>
 <main>
   <section class="hero">
-    <div><h1>dotfiles<span>_</span></h1><div class="intro">@@LEAD@@</div></div>
+    <div><h1>dotfiles<span>_</span></h1><div class="intro">@@LEAD@@</div><div class="picks">Try <a href="#demo-wordhist">wordhist</a> <a href="#demo-md-section">md-section</a> <a href="#demo-rpn">rpn</a> <a href="#demo-rule30">rule30</a></div></div>
     @@CAT@@
   </section>
   <noscript><p>Enable JavaScript to edit the sample file, or use the examples below.</p></noscript>
   <section id="playground" aria-labelledby="title">
     <div class="row heading"><h2 id="title">Command playground</h2>
-      <button id="reset" hidden><span aria-hidden="true">↺</span> Reset</button>
+      <a href="#examples" class="browse">Browse @@COUNT@@ examples ↓</a>
     </div>
-    <p id="hint" hidden>Edit the sample file, then select a command or type it after <code>$</code> and press Enter.</p>
+
     <div id="workbench" hidden>
+      <div class="toolbar">
+        <select id="picker" aria-label="Choose an example"></select>
+        <div class="pager"><a id="prev" aria-label="Previous example">←</a><span id="position"></span><a id="next" aria-label="Next example">→</a></div>
+        <button id="reset"><span aria-hidden="true">↺</span> Reset sample</button>
+      </div>
+      <p id="hint"></p>
       <div class="panes">
         <section class="editor">
-          <div class="bar"><label for="file"><span aria-hidden="true">▤</span> ~/jobs</label><span id="total"></span></div>
+          <div class="bar"><label for="file"><span aria-hidden="true">▤</span> <span id="filename">~/jobs</span></label><span id="total"></span><button id="read" type="button">Read file</button></div>
           <div class="paper"><pre id="numbers" aria-hidden="true"></pre>
             <textarea id="file" maxlength="1000" rows="7" spellcheck="false" autocapitalize="off" wrap="off" aria-describedby="hint"></textarea>
           </div>
+          <div id="sliders" hidden><label>Columns <input type="range" min="9" max="64" id="width"></label><label>Rows <input type="range" min="1" max="24" id="steps"></label></div>
         </section>
         <section class="console" aria-label="Terminal">
-          <div class="bar"><span><i></i> Simulated Bash</span><span id="engine">Local WASM</span></div>
+          <div class="bar"><span><i></i> Simulated Bash</span><span id="engine">Local preview</span></div>
           <div class="screen">
             <div id="tty" aria-hidden="true" hidden></div>
             <pre id="result" role="status"></pre>
           </div>
           <form autocomplete="off">
             <label for="cmd">$</label>
-            <input id="cmd" aria-label="Command" aria-describedby="hint" maxlength="48" spellcheck="false" autocapitalize="off" placeholder="Type a command" enterkeyhint="go">
+            <input id="cmd" aria-label="Command" aria-describedby="hint" maxlength="160" spellcheck="false" autocapitalize="off" placeholder="Type a tool name" enterkeyhint="go">
             <button type="submit">Run ↵</button>
           </form>
         </section>
       </div>
-      <div id="choices" aria-label="Run a sample command" role="group"></div>
+      <div class="row under"><span>Edits run instantly. At <code>$</code>, enter a listed command or tool name.</span><a id="source">View source ↗</a></div>
     </div>
-    <p class="fine">This simulation uses one temporary file in a fictional home directory. It accepts only the four commands shown above. Nothing is saved or sent.</p>
+    <div id="fallback">@@FALLBACK@@</div>
+  </section>
+  <section id="examples">
+    <div class="row"><h2>Explore <code>bin/</code></h2><span class="fine">@@TOOLS@@ tools · @@COUNT@@ examples</span></div>
+    <p class="fine">These simulations use temporary samples. Only the listed tools are available. Nothing you type is stored or sent.</p>
+    <div id="choices">@@CHOICES@@</div>
   </section>
   <section id="guide">
     <h2>In your terminal</h2>
@@ -60,7 +72,7 @@
   </section>
   <details id="runtime">
     <summary>How the simulation works and licenses</summary>
-    <p>The editor accepts 24 lines of printable ASCII, up to 1,000 characters including line breaks. Grouping and sorting run in a small WebAssembly implementation of the counting rules. JavaScript formats the results and simulates quoting and file reads. Ghostty Web renders the output using libghostty. The original shell and Lua programs never run here.</p>
+    <p>The editor accepts 24 lines of printable ASCII, up to 1,000 characters including line breaks. Grouping and sorting run in a small WebAssembly implementation of the counting rules. JavaScript models the other commands with the options shown here. Argument examples accept up to 96 characters. Rule 30 and Rule 110 show at most 24 rows with no delay. The terminal shows plain text for large or graphical output. Ghostty Web renders the output using libghostty. The original shell and Lua programs never run here.</p>
     <pre>@@LICENSE@@</pre>
   </details>
 </main>
@@ -72,10 +84,10 @@
 const bytes = Uint8Array.from(atob('@@WASM@@'), c => c.charCodeAt(0))
 try {
   const {instance} = await WebAssembly.instantiate(bytes)
-  await mount({seed: @@SEED@@, commands, execute: (cmd, file) => simulate(cmd, file, instance.exports)})
+  await mount({examples: catalog(@@SEED@@), lookup, commandFor, execute: (example, input) => simulate(example, input, instance.exports)})
 } catch {
-  document.querySelector('#hint').hidden = false
-  document.querySelector('#hint').textContent = 'The interactive terminal is unavailable. Try the copyable examples below.'
+  document.querySelector('#workbench').hidden = true
+  document.querySelector('#fallback').hidden = false
 }
 </script>
 </body>
