@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # plan-open-items-hook: an agent hook that reminds the agent, and the user, when
-# the PLAN.md it works under has many open items, gently suggesting working
-# through some backlog. It never blocks and never fails a prompt or command.
+# the PLAN.md it works under has many open items. Suggest reviewing commitments.
+# Never edit the plan, block or fail a prompt or command.
 #
 # Wording (owner, 2026-11-30): it must never discourage recording new, valid
 # items, and must not invite closing items without evidence; a test pins both.
@@ -156,12 +156,14 @@ retirable=$(jq -r '.done_retirable // 0' <<<"$stats" 2>/dev/null)
 [[ $retirable =~ ^[0-9]+$ ]] || retirable=0
 (( open > limit )) || exit 0
 
-context="PLAN.md ($plan) has $open open items (reminder above $limit). Please consider working through some backlog before adding more items, closing only items you can show are done or obsolete. The user can raise MAX_OPEN_PLAN_REMINDER_LIMIT if this becomes noisy. Under no circumstances should this keep you from adding new, valid, pertinent items: recording them is always good."
+summary="PLAN.md ($plan) has $open open items (reminder above $limit)."
+triage='Reserve open checkboxes for work you definitely expect to finish soon. For prospective, lower-priority, deferred or shelved work, use `plans demote --id ID` to keep the item as a plain bullet.'
+context="$summary $triage Record why priorities changed. Keep active requests and blocked commitments visible. Review the backlog, closing only items you can show are done or obsolete. The user can raise MAX_OPEN_PLAN_REMINDER_LIMIT if this becomes noisy. Under no circumstances should this keep you from adding new, valid, pertinent items: recording them is always good."
 if (( retirable > 10 )); then
 	context="$context It also holds $retirable completed items that plan-retire can move to docs/PLAN_LOG.md."
 fi
 context="$context (This reminder repeats at most hourly.)"
-notice="📋 PLAN.md ($plan) has $open open items (reminder above $limit). Consider working through some backlog; new valid items are always welcome. Raise MAX_OPEN_PLAN_REMINDER_LIMIT if this gets noisy."
+notice="📋 $summary $triage New valid items are always welcome. Raise MAX_OPEN_PLAN_REMINDER_LIMIT if this gets noisy."
 
 mkdir -p "$state/fired" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null
 if [[ "$harness" == agy ]]; then
