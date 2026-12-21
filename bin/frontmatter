@@ -3,7 +3,7 @@
 local ffi = require("ffi")
 
 local PROGRAM = "frontmatter"
-local VERSION = "0.1.0"
+local VERSION = "0.2.0"
 
 local source = debug.getinfo(1, "S").source
 if source:sub(1, 1) == "@" then source = source:sub(2) end
@@ -17,12 +17,20 @@ if not loaded then
 end
 
 local function help()
-	io.write([[Usage: frontmatter [OPTIONS] FILE...
+	io.write([=[Usage: frontmatter [OPTIONS] FILE...
+
+       frontmatter --search TAG [--search TAG ...] [OPTIONS] [DIRECTORY...]
 
 Extract and render initial JSON or legacy frontmatter from Markdown documents.
 
 Input:
   FILE              One or more Markdown paths; use - or @stdin once for stdin.
+
+Search:
+  --search TAG       Search *.frontmatter.md under supplied roots (default .).
+                     Repeat for distinct tags. All matches come first, then
+                     partial matches by count, then path. Quote multiword tags.
+                     Exact tags ignore ASCII case and one leading #. Uses rg.
 
 Output:
   --json             Emit a stable documents array with format and frontmatter.
@@ -39,7 +47,7 @@ Other:
 
 ANSI styling is used only when stdout is an interactive terminal, TERM is not
 dumb, NO_COLOR is unset, and no suppression option was given.
-]])
+]=])
 end
 
 local function die(code, message)
@@ -108,6 +116,56 @@ local function render_with(command, markdown)
 	return status == 0
 end
 
+-- Use ripgrep as a NUL-delimited file inventory, never as a parser. Traverse
+-- no directory symlinks. rg omits file links, so include the real SKILL.md
+-- only when it has the same-directory SKILL.frontmatter.md alias.
+local function search_paths(roots)
+	if #roots == 0 then roots = { "." } end
+	if ffi.os == "Windows" then die(69, "directory search requires a POSIX shell and rg") end
+	local cmd = { "rg --no-config --files -0 -g '*.frontmatter.md' -g 'SKILL.md' --" }
+	for _, root in ipairs(roots) do cmd[#cmd + 1] = shell_quote(root) end
+	-- LuaJIT does not reliably return child status from pipe:close().
+	local pipe = io.popen(table.concat(cmd, " ") .. [=[; printf '\000%d' "$?"]=], "r")
+	if not pipe then die(69, "could not start rg") end
+	local output = pipe:read("*a")
+	pipe:close()
+	local status = tonumber(output:match("%z(%d+)$"))
+	if status == 127 then die(69, "--search requires rg") end
+	if status ~= 0 and status ~= 1 then die(66, "rg could not list search roots") end
+	ffi.cdef("long readlink(const char *path, char *buf, size_t size);")
+	local buffer = ffi.new("char[9]")
+	local paths, seen = {}, {}
+	for path in output:gmatch("([^%z]+)%z") do
+		local candidate = path
+		if path:match("([^/]+)$") == "SKILL.md" then
+			local alias = path:sub(1, -9) .. "SKILL.frontmatter.md"
+			if ffi.C.readlink(alias, buffer, 9) == 8 and ffi.string(buffer, 8) == "SKILL.md" then
+				candidate = alias
+			end
+		end
+		if candidate:match("%.frontmatter%.md$") and not seen[candidate] then
+			paths[#paths + 1] = candidate
+			seen[candidate] = true
+		end
+	end
+	return paths
+end
+
+-- Stop before the Markdown body, which can contain large examples or data.
+local function read_header(path)
+	local file, err = io.open(path, "rb")
+	if not file then return nil, "cannot read " .. path .. ": " .. tostring(err) end
+	local lines = {}
+	for line in file:lines() do
+		line = line:gsub("\r$", "")
+		lines[#lines + 1] = line
+		if #lines > 1 and (line == "---" or line == "...") then break end
+	end
+	file:close()
+	return table.concat(lines, "\n")
+end
+
+local terms, search, query = {}
 local mode = "human"
 local suppress_ansi = false
 local paths = {}
@@ -129,6 +187,10 @@ while index <= #arg do
 			PROGRAM, VERSION, jit.version, jit.os, jit.arch
 		))
 		os.exit(0)
+	elseif value == "--search" then
+		index = index + 1
+		if not arg[index] or arg[index]:sub(1, 1) == "-" then die(64, "expected a tag after --search") end
+		terms[#terms + 1] = arg[index]
 	elseif value == "--json" then
 		mode = "json"
 	elseif value == "--markdown" then
@@ -148,7 +210,13 @@ while index <= #arg do
 	index = index + 1
 end
 
-if #paths == 0 then die(64, "expected at least one Markdown path (-h for help)") end
+if #terms > 0 then
+	search = require("frontmatter_search")
+	local err
+	query, err = search.query(terms)
+	if not query then die(64, err) end
+	paths = search_paths(paths)
+elseif #paths == 0 then die(64, "expected at least one Markdown path (-h for help)") end
 local stdin_count = 0
 for _, path in ipairs(paths) do
 	if path == "-" or path == "@stdin" then stdin_count = stdin_count + 1 end
@@ -157,15 +225,28 @@ if stdin_count > 1 then die(64, "stdin may be specified only once") end
 
 local documents = {}
 for _, path in ipairs(paths) do
-	local text, read_error = read_all(path)
+	local text, read_error = (search and read_header or read_all)(path)
 	if not text then die(66, read_error) end
 	local metadata, format, parse_error, status = core.extract(text)
 	if not metadata then die(status or 65, path .. ": " .. parse_error) end
-	documents[#documents + 1] = {
+	local doc = {
 		path = path == "-" and "@stdin" or path,
 		format = format,
 		frontmatter = metadata,
 	}
+	if not search or search.match(doc, query) then documents[#documents + 1] = doc end
+end
+
+if search then
+	table.sort(documents, search.before)
+	if mode == "human" then
+		for _, doc in ipairs(documents) do io.write(search.line(doc, #query), "\n") end
+		return
+	end
+	if #documents == 0 then
+		if mode == "json" then io.write('{"documents":[]}\n') end
+		return
+	end
 end
 
 if mode == "json" then

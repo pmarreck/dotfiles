@@ -173,6 +173,33 @@ expect_eq "about keeps stderr clean" "" "$(cat "$scratch/about.err")"
 expect_eq "the executable has no YAML parser dependency" false \
 	"$(rg -q 'lyaml|luaPackages[.]lyaml' "$repo_root/bin/frontmatter" "$repo_root/lib/frontmatter.lua" "$repo_root/flake.nix" && printf true || printf false)"
 
+# Search shares the existing file fixtures. Body text, prefixes and duplicate
+# tags cannot promote a result. The SKILL.md entry point must stay a real file.
+mkdir "$scratch/team's docs"
+search_dir="$scratch/team's docs"
+printf '%s\n' '---json' '{"tags":["zig","zig","wasm32"],"subject":"Partial"}' '---' 'tags: wasm, simd' > "$search_dir/a.frontmatter.md"
+printf '%s\n' '---json' '{"tags":["zig","wasm"],"description":"Two hits"}' '---' > "$search_dir/b.frontmatter.md"
+printf '%s\n' '---' 'name: sample' 'description: Full match' 'metadata:' '  tags: "Zig, WASM, SIMD"' '---' > "$search_dir/SKILL.md"
+ln -s SKILL.md "$search_dir/SKILL.frontmatter.md"
+printf '%s\n' '---json' '{"tags":["zig","simd","wasm"]}' '---' > "$search_dir/ignored.md"
+printf '%s\n' '---' 'description: |' '  tags: zig, wasm, simd' '---' 'tags: zig' > "$search_dir/negative.frontmatter.md"
+found="$("$cli" --search '#zig' --search wasm --search simd --search ZIG --json -- "$search_dir")"
+expect_eq 'repeated searches succeed' 0 "$?"
+expect_eq 'all, two, one distinct tag in order with no body matches' \
+  $'SKILL.frontmatter.md 3\nb.frontmatter.md 2\na.frontmatter.md 1' \
+  "$(jq -r '.documents[] | ((.path|split("/")|last) + " " + (.matched_tags|length|tostring))' <<<"$found")"
+expect_eq 'no matches return an empty JSON array' '{"documents":[]}' \
+  "$("$cli" --search 'z.*' --json "$search_dir" | jq -c .)"
+expect_eq 'search a tag with spaces as one literal' "$document" \
+  "$("$cli" --search 'release pin' --json "$scratch" | jq -r '.documents[].path')"
+expect_eq 'legacy list tags and plain output' true \
+  "$("$cli" --search old --plain "$scratch" | grep -Fq "$legacy" && printf true || printf false)"
+expect_contains 'the default root is the current directory' "$(cd "$search_dir" && "$cli" --search simd)" 'Full match'
+"$cli" --search >/dev/null 2>&1
+expect_eq 'missing search term' 64 "$?"
+"$cli" --search zig "$search_dir/not-found" >/dev/null 2>&1
+expect_eq 'missing search root fails instead of returning no results' 66 "$?"
+
 if [ "$fails" -eq 0 ]; then
 	printf 'All %s frontmatter tests passed!\n' "$tests"
 else
