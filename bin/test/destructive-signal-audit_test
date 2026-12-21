@@ -29,22 +29,25 @@ capture env HOME="$scratch/private-home" bash --noprofile --norc -c '
 check 'child Bash imports audited kill with a private HOME' "$rc" 0
 # A queued signal skips a second Dotfiles copy before picking native kill.
 # It must also read all of `type -a -p kill`: stopping early closed the pipe
-# while type could still be
-# writing, and with SIGPIPE ignored type then reported a broken pipe. 2000
-# copies of one directory outgrow any pipe buffer. Its kill only records the
+# while type could still be writing, and with SIGPIPE ignored type then
+# reported a broken pipe. Repeat a fixed-length relative path so the listing
+# exceeds 64 KiB without multiplying TMPDIR into an oversized PATH that
+# prevents external commands from starting. Its kill only records the
 # call and the wrapper nesting count it received (bin/src/wrapper_depth.bash:
 # one more than the caller's), so this runs on any platform.
-mkdir -p "$scratch/copy/bin/src" "$scratch/many"
+many=./repeated-native-kill-search-path-fixture
+mkdir -p "$scratch/copy/bin/src" "$scratch/$many"
 cp "$root/bin/kill" "$scratch/copy/bin/kill"
 cp "$root/bin/src/signal-audit.bash" "$root/bin/src/destructive-audit.bash" \
 	"$root/bin/src/wrapper_depth.bash" "$scratch/copy/bin/src/"
 printf '#!/bin/sh\nprintf "%%s depth=%%s\\n" "$*" "${DOTFILES_WRAPPER_DEPTH-unset}" >> "%s"\n' "$scratch/queued" \
-	> "$scratch/many/kill"
-chmod +x "$scratch/many/kill"
+	> "$scratch/$many/kill"
+chmod +x "$scratch/$many/kill"
 # shellcheck disable=SC2016 # Expanded by the child shell.
 pipe_err=$( (trap '' PIPE; DOTFILES_WRAPPER_DEPTH=5 exec bash --noprofile --norc -c '
+	cd "$TMPDIR" || exit 1
 	p=$1; for ((i = 0; i < 2000; i++)); do p+=":$1"; done
-	PATH="$4:$p:$PATH"; . "$2" && signal_logged kill CONT false 7 "$3"' _ "$scratch/many" \
+	PATH="$4:$p:$PATH"; . "$2" && signal_logged kill CONT false 7 "$3"' _ "$many" \
 	"$root/bin/src/signal-audit.bash" "$fixture_pid" "$scratch/copy/bin") 2>&1 >/dev/null)
 check 'queued native lookup with SIGPIPE ignored keeps stderr clean' "$pipe_err" ''
 check 'queued signal goes through the native kill, one wrapper level deeper' "$(cat "$scratch/queued" 2>/dev/null)" \
