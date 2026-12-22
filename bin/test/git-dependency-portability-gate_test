@@ -535,6 +535,15 @@ run_gate
 check test "$rc" -eq 1
 git reset -q HEAD -- '.cargo/config.toml'
 
+# Cargo.toml cannot use Nix staging exceptions for untracked relative paths:
+# external Cargo consumers fetch the Git tree without running flake.nix.
+stage_manifest Cargo.toml $'[dependencies]\nsafe = { path = "deps/safe" }\n'
+stage_manifest .dependency-portability.json $'{\n  "schema": "dependency-portability/v1",\n  "nixStaging": [\n    {\n      "manifest": "Cargo.toml",\n      "path": "deps/safe",\n      "input": "safe",\n      "staging": "flake.nix"\n    }\n  ]\n}\n'
+run_gate
+check test "$rc" -eq 1
+check test "${output#*build.zig.zon}" != "$output"
+git reset -q HEAD -- Cargo.toml .dependency-portability.json
+
 # Exception records match exact literal paths and cannot excuse host paths.
 stage_manifest .dependency-portability.json $'{\n  "schema": "dependency-portability/v1",\n  "nixStaging": [\n    {\n      "manifest": "build.zig.zon",\n      "path": ".deps/other",\n      "input": "safe",\n      "staging": "flake.nix"\n    }\n  ]\n}\n'
 run_gate

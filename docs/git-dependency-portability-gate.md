@@ -66,8 +66,12 @@ absent from Git. The only static exception is a tracked staged
 }
 ```
 
-Each record names one exact Cargo/ZON manifest and literal dependency path, one
-root flake input, and the tracked regular file defining the staging operation.
+Each record names one exact `build.zig.zon` manifest and literal dependency
+path, one root flake input, and the tracked regular file defining the staging
+operation. `Cargo.toml` cannot use `nixStaging` exceptions: Cargo `path`
+dependencies are reserved for tracked intra-repository workspace members, while
+external Rust crates must use pinned `git` + `rev` or registry declarations so
+downstream Cargo and Nix consumers can resolve the Git tree directly.
 No wildcard or directory-wide exception exists. The destination must remain
 inside the repository and absent from Git. The staged lock graph must resolve
 the named input, including a bounded `follows` path, to a known nonlocal source
