@@ -187,6 +187,54 @@ bash_case "egrep uses a quoted ERE as data" \
 	"printf x | egrep -in 'at /nix/store/[^:]+:[0-9]+'" ALLOWED
 bash_case "grep explicit quoted regexp with a named log" \
 	"grep -n -e 'at /nix/store/[^:]+:[0-9]+' log.txt" ALLOWED
+bash_case "grep -a short flag with store regex" \
+	"grep -aoE '/nix/store/[a-z0-9]{32}-app' build.log" ALLOWED
+bash_case "grep extra no-value short flags with store regex" \
+	"grep -bITUyZoE '/nix/store/[a-z0-9]{32}-app' build.log" ALLOWED
+bash_case "grep long --text and --no-filename with store regex" \
+	"grep --text --no-filename -oE '/nix/store/[a-z0-9]{32}-app' build.log" ALLOWED
+bash_case "grep double-quoted store regex without expansion" \
+	'grep -oE "/nix/store/[a-z0-9]{32}-app" build.log' ALLOWED
+bash_case "grep double-quoted store regex with escaped dot and quoted log" \
+	'grep -aoE "/nix/store/[a-z0-9]{32}-exnative-application-0\.0\.0\.drv" "build.log" | sort -u' ALLOWED
+bash_case "grep single-quoted file operand" \
+	"grep -oE '/nix/store/[a-z0-9]{32}-app' 'build.log'" ALLOWED
+bash_case "grep input redirect from file" \
+	"grep -oE '/nix/store/[a-z0-9]{32}-app' < build.log" ALLOWED
+bash_case "grep input redirect from quoted file" \
+	'grep -oE "/nix/store/[a-z0-9]{32}-app" < "build.log"' ALLOWED
+bash_case "grep non-recursive with quoted var-prefixed log path" \
+	'grep -aoE "/nix/store/[a-z0-9]{32}-exnative-application-0\.0\.0\.drv" "$W/maps-test/test.log" | sort -u' ALLOWED
+bash_case "grep non-recursive with braced quoted var log path" \
+	'grep -oE "/nix/store/[a-z0-9]{32}-app" "${W}/maps-test/test.log"' ALLOWED
+bash_case "rg with literal-prefixed quoted var log path" \
+	'rg -o "/nix/store/[a-z0-9]{32}-app" "/tmp/$W/test.log"' ALLOWED
+bash_case "command substitution wrapping simple grep" \
+	"x=\$(grep -oE '/nix/store/[a-z0-9]{32}-app' build.log)" ALLOWED
+bash_case "command substitution wrapping grep pipeline with quoted var path" \
+	'x=$(grep -aoE "/nix/store/[a-z0-9]{32}-app" "$W/build.log" | sort -u)' ALLOWED
+bash_case "unquoted var file operand stays blocked (can word-split)" \
+	'grep -oE "/nix/store/[a-z0-9]{32}-app" $W/build.log' BLOCKED "glob over the store"
+bash_case "command substitution inside double-quoted pattern blocks" \
+	'grep -oE "$(find /nix/store)" build.log' BLOCKED "find over /nix/store"
+bash_case "backtick inside double-quoted pattern blocks" \
+	'grep -oE "`find /nix/store`" build.log' BLOCKED "find over /nix/store"
+bash_case "variable expansion inside double-quoted pattern stays checked" \
+	'grep -oE "/nix/store/${X}*" build.log' BLOCKED "glob over the store"
+bash_case "recursive grep over quoted store path still blocks" \
+	'grep -roE "/nix/store/[a-z0-9]{32}-app" "/nix/store"' BLOCKED "grep over /nix/store"
+bash_case "input redirect over store glob still blocks" \
+	"grep -oE '/nix/store/[a-z0-9]{32}-app' < /nix/store/*" BLOCKED "glob over the store"
+bash_case "recursive grep with leading var operand stays blocked" \
+	'grep -r "/nix/store" "$OPT/x"' BLOCKED "grep over /nix/store"
+bash_case "rg with leading var operand stays blocked" \
+	'rg "/nix/store" "$OPT/x"' BLOCKED "rg over /nix/store"
+bash_case "quoted -e flag in tail changes pattern into path" \
+	'grep -r "/nix/store" "-e" needle' BLOCKED "grep over /nix/store"
+bash_case "command substitution recursive store walk still blocks" \
+	"x=\$(grep -roE '/nix/store/[a-z0-9]{32}-app' /nix/store)" BLOCKED "grep over /nix/store"
+bash_case "command substitution with later find still blocks" \
+	"x=\$(grep -oE '/nix/store/[a-z0-9]{32}-app' build.log; find /nix/store)" BLOCKED "find over /nix/store"
 bash_case "grep recursive path after quoted ERE still blocks" \
 	"grep -rE 'at /nix/store/[^:]+:[0-9]+' /nix/store" BLOCKED "grep over /nix/store"
 bash_case "grep file glob still blocks" \

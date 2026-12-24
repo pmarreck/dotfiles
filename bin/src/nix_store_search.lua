@@ -21,10 +21,11 @@
 -- Quoted words stay checked because the commands that evaluate a string are an
 -- open set: sh -c, ssh, eval, watch, flock -c, an interpreter's -e or -c (its
 -- glob or os.execute), awk's system() and sed's e flag among them (2026-12-10).
--- A simple rg or grep stage's single-quoted pattern is recognized before splitting,
--- including a count glued to short flags (-oEm1) or written as -m, --max-count
--- or --max-count=1, for rg and grep alike. A nix command's quoted DRV^* output
--- selector is not a glob.
+-- A simple rg or grep stage's quoted pattern (single-quoted, or double-quoted
+-- without $ or backticks) is recognized before splitting via
+-- grep_pattern_mask.lua, including counts (-oEm1, -m 1, --max-count=1),
+-- quoted file operands, < redirects, and simple $(grep ...) substitutions.
+-- A nix command's quoted DRV^* output selector is not a glob.
 --
 -- The owner's interactive and login shells run set -f, but bash -c, sh -c and
 -- scripts start with globbing on, so a word is still checked as a shell glob.
@@ -37,6 +38,7 @@ local source = debug.getinfo(1, "S").source:sub(2)
 local here = source:match("^(.*)/") or "."
 local walk = dofile(here .. "/search_walk.lua")
 local glob = dofile(here .. "/glob_plan.lua")
+local pattern_mask = dofile(here .. "/grep_pattern_mask.lua")
 
 local function set(list)
 	local s = {}
@@ -51,24 +53,6 @@ local WALKERS = set {
 }
 -- These walk only with a recursion flag.
 local GREPS = set { "grep", "egrep", "fgrep", "ggrep", "ugrep" }
-local GREP_PATTERN_FLAGS = set {
-	"--basic-regexp", "--extended-regexp", "--fixed-strings", "--perl-regexp",
-	"--ignore-case", "--line-number", "--invert-match", "--only-matching",
-	"--quiet", "--silent", "--word-regexp", "--line-regexp", "--recursive", "--dereference-recursive",
-}
--- rg flags that take no value, so a quoted pattern after them is still the pattern. rg's -r takes a value
--- (--replace), unlike grep's, so the two lists differ.
-local RG_PATTERN_FLAGS = set {
-	"--invert-match", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--line-regexp",
-	"--fixed-strings", "--count", "--count-matches", "--files-with-matches", "--files-without-match",
-	"--only-matching", "--quiet", "--line-number", "--no-line-number", "--with-filename", "--no-filename",
-	"--multiline", "--multiline-dotall", "--pcre2", "--follow", "--null", "--hidden", "--no-ignore",
-	"--no-ignore-vcs", "--no-ignore-dot", "--unrestricted", "--no-heading", "--heading", "--vimgrep", "--json",
-	"--trim", "--text", "--byte-offset", "--column", "--no-messages", "--search-zip", "--crlf", "--null-data",
-	"--passthru", "--stats", "--no-config",
-}
-local RG_SHORT_FLAGS = "^%-[abciFHIlLnNopPqsSuUvwxz0]+$"
-local GREP_SHORT_FLAGS = "^%-[EFGPHhcilLnoqrRsvwx]+$"
 -- Options whose next word is their value: a pattern, glob, count or separator, never a directory to walk. A path
 -- elsewhere among the words still counts. The lists are per tool: rg's -r, -E and -T take values, while grep's
 -- mean recursive, extended regexp and initial tab. Other walkers give their options other meanings again.
@@ -86,13 +70,6 @@ local GREP_VALUE_OPTIONS = set {
 }
 local VALUE_OPTIONS = { rg = RG_VALUE_OPTIONS, grep = GREP_VALUE_OPTIONS, egrep = GREP_VALUE_OPTIONS,
 	fgrep = GREP_VALUE_OPTIONS, ggrep = GREP_VALUE_OPTIONS, ugrep = GREP_VALUE_OPTIONS }
--- Options whose argument is a count, not the pattern and not a path. rg and grep
--- share them. rg's -r takes a replacement instead, so it is not here and a quoted
--- word after it is never taken for the pattern.
-local COUNT_FLAGS = set {
-	"-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context",
-}
-local COUNT_LETTERS = "ABCm"
 -- A heredoc fed to one of these is a script, not data.
 local SHELLISH = set {
 	"bash", "sh", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "su",
@@ -259,180 +236,6 @@ local function mask_output_selectors(text)
 	return table.concat(out)
 end
 
--- Skip one shell word. A single-quoted word can contain spaces. The word stays
--- in the line, so a store glob used as that word is still checked later.
-local function skip_shell_word(line, i)
-	local s = line:match("^%s*()", i)
-	if s > #line then return nil end
-	local after
-	if line:sub(s, s) == "'" then
-		local close = line:find("'", s + 1, true)
-		if not close then return nil end
-		after = close + 1
-	else
-		after = line:match("^%S+()", s)
-		if not after then return nil end
-	end
-	return line:match("^%s*()", after)
-end
-
--- A short cluster whose value-taking letter carries a count: -oEm1 (the rest of
--- the token) or -m (the next word). Letters before that letter must be known
--- no-value flags. A glob metacharacter in the attached count refuses the mask.
-local function count_cluster(flag, short_flags)
-	if flag:sub(1, 1) ~= "-" or flag:sub(2, 2) == "-" then return nil end
-	local i = 2
-	while i <= #flag do
-		local c = flag:sub(i, i)
-		if COUNT_LETTERS:find(c, 1, true) then
-			local rest = flag:sub(1, i - 1)
-			if rest ~= "-" and not rest:match(short_flags) then return nil end
-			local attached = flag:sub(i + 1)
-			if attached:find("[%*%?%[]") then return nil end
-			if attached ~= "" then return "attached" end
-			return "needs-word"
-		end
-		i = i + 1
-	end
-	return nil
-end
-
--- Only consume flags whose effect on argument positions is known. A long count
--- may carry its value after = (--max-count=1). That word stays in the line, and
--- bash globs it whole, so it can never expand into store paths.
-local function grep_pattern_start(line, args, long_flags, short_flags)
-	while true do
-		local flag, next_arg = line:match("^(%-[^%s]+)%s+()", args)
-		if not flag then return args, false end
-		if flag == "-e" or flag == "--regexp" or flag == "--" then return next_arg, true end
-		local long_name = flag:match("^(%-%-[^=]+)=")
-		if long_flags[flag] or flag:match(short_flags) then
-			args = next_arg
-		elseif COUNT_FLAGS[flag] then
-			args = skip_shell_word(line, next_arg)
-			if not args then return nil end
-		elseif long_name and COUNT_FLAGS[long_name] then
-			args = next_arg
-		else
-			local kind = count_cluster(flag, short_flags)
-			if kind == "attached" then
-				args = next_arg
-			elseif kind == "needs-word" then
-				args = skip_shell_word(line, next_arg)
-				if not args then return nil end
-			else
-				return nil
-			end
-		end
-	end
-end
-
--- Return the start of the next stage for a literal command separator.
--- Keep the punctuation inside redirects out of the list operators.
-local function after_separator(line, i)
-	local ch, next_char = line:sub(i, i), line:sub(i + 1, i + 1)
-	local prev = line:sub(i - 1, i - 1)
-	if ch == "|" then
-		if prev ~= ">" then return i + ((next_char == "|" or next_char == "&") and 2 or 1) end
-	elseif ch == ";" then
-		return i + 1
-	elseif ch == "&" then
-		if next_char ~= ">" and prev ~= "<" and prev ~= ">" then
-			return i + (next_char == "&" and 2 or 1)
-		end
-	end
-end
-
--- Recognize plain file operands and output redirects without masking them.
--- A later option can still change the pattern into a file operand.
-local function plain_pattern_tail(line, i)
-	while true do
-		local word = line:match("^%s*()", i)
-		if word > #line or after_separator(line, word) then return true end
-
-		local output = line:match("^>>?%s*()", word)
-		if word > i then output = output or line:match("^%d+>>?%s*()", word) end
-		if not output and (word == i or line:sub(word, word) == "-") then return false end
-
-		i = line:match("^[%w_./+@,%-]+()", output or word)
-		if not i then return false end
-	end
-end
-
--- Mask only the single-quoted pattern in a known command form.
-local function pattern_range(line, stage)
-	local tool, args = line:match("^%s*(%w+)%s+()", stage)
-	if not args then return nil end
-	local explicit = false
-	if tool == "rg" then
-		args, explicit = grep_pattern_start(line, args, RG_PATTERN_FLAGS, RG_SHORT_FLAGS)
-		if not args then return nil end
-	elseif GREPS[tool] then
-		args, explicit = grep_pattern_start(line, args, GREP_PATTERN_FLAGS, GREP_SHORT_FLAGS)
-		if not args then return nil end
-	else
-		return nil
-	end
-	local first, last, pattern = line:find("^'([^']*)'", args)
-	if not first or (not explicit and pattern:sub(1, 1) == "-") then return nil end
-
-	if not plain_pattern_tail(line, last + 1) then return nil end
-	return first, last
-end
-
--- Preserve the rest of the command so actual paths and cwd are checked.
-local function mask_patterns(line)
-	local parts, start = {}, 1
-	local standalone = true
-	local function mask_stage(stage)
-		local first, last = pattern_range(line, stage)
-		if first then
-			parts[#parts + 1] = line:sub(start, first - 1) .. "pattern"
-			start = last + 1
-		end
-		return last
-	end
-	local quote, i = nil, (mask_stage(1) or 0) + 1
-	while i <= #line do
-		local c = line:sub(i, i)
-		if quote == "'" then
-			if c == quote then quote = nil end
-		elseif c == "\\" then
-			if i == #line then return line, false end
-			i = i + 1
-		elseif c == "$" or c == "\x60" then
-			-- Do not try to follow shell expansions or nested executable text.
-			return line, false
-		elseif quote then
-			if c == quote then quote = nil end
-		elseif c == "'" or c == '"' then
-			quote = c
-		elseif c == "(" or c == ")" then
-			standalone = false
-		elseif c == "|" or c == ";" or c == "&" then
-			local next_stage = after_separator(line, i)
-			if next_stage then i = mask_stage(next_stage) or next_stage - 1 end
-		end
-		i = i + 1
-	end
-	if quote then return line, false end
-	if #parts == 0 then return line, standalone end
-	parts[#parts + 1] = line:sub(start)
-	return table.concat(parts), standalone
-end
-
--- A physical newline can be inside shell syntax. Apply the same pattern
--- recognition to a multi-line command only if every line is self-contained.
-local function mask_pattern_lines(lines, single_line)
-	local masked = {}
-	for i, line in ipairs(lines) do
-		local rewritten, standalone = mask_patterns(line)
-		if not single_line and not standalone then return lines end
-		masked[i] = rewritten
-	end
-	return masked
-end
-
 local function recursive_grep(words, k)
 	for j = k + 1, #words do
 		local a = words[j]
@@ -541,7 +344,7 @@ function M.check_command(text, cwd)
 	for line in (mask_output_selectors(table.concat(scripts, "\n")) .. "\n"):gmatch("([^\n]*)\n") do
 		selected[#selected + 1] = line
 	end
-	local scanned = (heredoc and not single_line) and selected or mask_pattern_lines(selected, single_line)
+	local scanned = (heredoc and not single_line) and selected or pattern_mask.mask_pattern_lines(selected, single_line)
 	for _, line in ipairs(scanned) do
 		for segment in (line:gsub("[;&|()`]", "\n") .. "\n"):gmatch("([^\n]*)\n") do
 			local reason = check_words(words_of(segment), state)
