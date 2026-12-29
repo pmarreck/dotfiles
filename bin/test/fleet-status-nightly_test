@@ -36,6 +36,12 @@ expect_eq() {
 
 expect_eq "daily service runs repository maintenance" "true" \
 	"$(test -f "$service" && rg -q '^ExecStart=/run/current-system/sw/bin/nix develop %h/dotfiles -c %h/dotfiles/bin/repo-maintenance$' "$service" && printf true || printf false)"
+expect_eq "daily service opts out of switch restarts and uses idle I/O" "true" \
+	"$(test -f "$service" &&
+		rg -Fxq 'X-RestartIfChanged=false' "$service" &&
+		rg -Fxq 'X-StopIfChanged=false' "$service" &&
+		rg -Fxq 'IOSchedulingClass=idle' "$service" &&
+		rg -Fxq 'IOWeight=10' "$service" && printf true || printf false)"
 expect_eq "timer is nightly and catches missed runs" "true" \
 	"$(test -f "$timer" &&
 		rg -Fxq 'OnCalendar=*-*-* 03:15:00' "$timer" &&
