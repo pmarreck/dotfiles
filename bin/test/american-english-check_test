@@ -36,6 +36,49 @@ check test "$rc" -eq 0
 for literal in VMAxeKQI data:text/plain,VMAxeKQI 'metadata:image/png;base64,VMAxeKQI'; do
 	printf '%s\n' "$literal" > "$work/input"; scan; check test "$rc" -eq 1
 done
+# External network URLs keep their upstream hostnames and paths; surrounding
+# prose, link text, relative paths and local file URLs are still checked.
+printf '%s\n' '[Reading outside a buffer](https://cwe.mitre.org/data/definitions/125)' > "$work/input"
+output=$("$gate" --file "$work/input" --label README.md 2>&1); rc=$?
+check test "$rc" -eq 0
+check test -z "$output"
+for line in \
+	'HTTPS://CWE.MITRE.ORG/data/definitions/125' \
+	'http://user:pass@cwe.mitre.org:8080/theatre/programme?colour=1#centre' \
+	'ftp://ftp.mitre.org/pub/colour.txt' \
+	'ftps://ftp.mitre.org/pub/colour.txt' \
+	'git://git.mitre.org/colour-picker.git' \
+	'ssh://git@mitre.org/colour-picker.git' \
+	'sftp://mitre.org/colour-picker' \
+	'ws://cwe.mitre.org/colour' \
+	'wss://cwe.mitre.org/colour' \
+	'<https://en.wikipedia.org/wiki/Colour>'; do
+	printf '%s\n' "$line" > "$work/input"; scan
+	check test "$rc" -eq 0
+	check test -z "$output"
+done
+printf '%s\n' \
+	'ok' \
+	'[Colourful buffer](https://cwe.mitre.org/data/definitions/125) neighbour' \
+	'<a href="https://cwe.mitre.org/data">organisation</a>' \
+	'(see https://cwe.mitre.org/data) centre' \
+	'behaviour' > "$work/input"; scan
+check test "$rc" -eq 1
+check test "${output#*':2: colourful -> colorful'}" != "$output"
+check test "${output#*':2: neighbour -> neighbor'}" != "$output"
+check test "${output#*':3: organisation -> organization'}" != "$output"
+check test "${output#*':4: centre -> center'}" != "$output"
+check test "${output#*':5: behaviour -> behavior'}" != "$output"
+check test "${output#*'mitre -> miter'}" = "$output"
+for bad in \
+	'The mitre joint' \
+	'[Reading outside a buffer](colour/mitre.md)' \
+	'file:///home/user/colour.md' \
+	'foohttps://cwe.mitre.org/data/definitions/125' \
+	'https:// colour'; do
+	printf '%s\n' "$bad" > "$work/input"; scan
+	check test "$rc" -eq 1
+done
 # Spellings the owner accepts as American English, although VarCon prefers
 # another form. The generator excludes them; the dictionary must not regain one.
 for word in oversized acknowledgement acknowledgements; do
@@ -76,6 +119,10 @@ git config core.hooksPath "$root/.global-githooks"
 printf '<img src="%s" alt="map">\n' "$image" > example
 git add example
 printf 'colour\n' > example
+output=$("$gate" --staged 2>&1); rc=$?; check test "$rc" -eq 0
+check test -z "$output"
+printf '%s\n' '[Reading outside a buffer](https://cwe.mitre.org/data/definitions/125)' > example
+git add example
 output=$("$gate" --staged 2>&1); rc=$?; check test "$rc" -eq 0
 check test -z "$output"
 printf 'colour\n' > example; git add example

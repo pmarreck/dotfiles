@@ -15,6 +15,11 @@ elsewhere on the line, or after `-- ` or a single `-`, is still checked.
 In a data URL such as `data:image/png;base64,...`, the checker skips the
 contiguous Base64 payload before splitting identifiers. It still checks the
 URL header, image alt text and surrounding words on their original lines.
+External network URLs (`http://`, `https://`, `ftp://`, `ftps://`, `ws://`,
+`wss://`, `ssh://`, `sftp://`, `git://`) are also skipped before splitting
+identifiers so upstream hostnames and paths are preserved; link text,
+surrounding prose, relative paths and `file://` URLs are still checked on their
+original lines.
 No historical commit is rewritten.
 
 Examples include `colour`, `COLOURS`, `colouring`, `neighbours` and

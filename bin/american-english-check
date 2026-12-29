@@ -4,6 +4,14 @@ local PROGRAM = "american-english-check"
 -- Keep the data URL header. Only the contiguous Base64 bytes after its
 -- comma are opaque. Neither the header nor the payload can span lines.
 local base64_url = "(%f[%w_][Dd][Aa][Tt][Aa]:[^%s:,\"'<>]*;[Bb][Aa][Ss][Ee]64,)[A-Za-z0-9+/]+=?=?"
+-- External network URLs keep their upstream hostnames and paths. Skip only
+-- recognized network schemes up to whitespace or markup/prose delimiters so
+-- link text, surrounding prose, local file URLs and line numbers stay intact.
+local external_url_schemes = {
+	http = true, https = true, ftp = true, ftps = true,
+	ws = true, wss = true, ssh = true, sftp = true, git = true,
+}
+local external_url = "%f[%w_](%a[%w+%-%.]*)://[^%s\"'<>()%[%]{}`]+"
 local directory = arg[0]:match("^(.*)/[^/]+$") or "."
 local scratch
 local scratch_files = {}
@@ -151,6 +159,10 @@ local function main()
 			if not data:find("\0", 1, true) then
 				-- Encoded bytes can look like words after identifier splitting.
 				data = data:gsub(base64_url, "%1 ")
+				-- External network URLs keep their upstream hostnames and paths.
+				data = data:gsub(external_url, function(scheme)
+					if external_url_schemes[scheme:lower()] then return " " end
+				end)
 				-- Command-line flags keep their upstream spelling (`--realise`): blank
 				-- every word that begins with --. Newlines are untouched, so reported
 				-- line numbers stay exact; `-- word` and `-word` are still checked.
