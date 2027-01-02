@@ -237,5 +237,73 @@ check test "$(size_git show HEAD:part-4.txt | head -1)" = 501
 check jq -e 'map(.action) == ["blocked","blocked","blocked","overridden","overridden"]
 	and .[-1].value == 4000 and .[-1].limit == 4000' <<< "$(size_events)" >/dev/null
 check test "$(grep -c DO_NOT_LOG "$XDG_STATE_HOME/gate-stats/events.jsonl")" = 0
+
+# A scan killed mid-collect (e.g. Codex 5s PostToolUse timeout) must back off for 30s
+# instead of immediately re-scanning and timing out in a consecutive cluster.
+real_git="$(git --exec-path)/git"
+[ -x "$real_git" ] || real_git=$(command -v git)
+mkdir -p "$work/fake-git"
+cat > "$work/fake-git/git" <<EOF
+#!$BASH
+for a in "\$@"; do
+	if [ "\$a" = ls-files ]; then
+		printf 'scan\n' >> "\$SCAN_LOG"
+		if [ "\${KILL_ON_SCAN:-0}" = 1 ] && [ -n "\${TEST_HOOK_PID:-}" ]; then
+			kill -KILL "\$TEST_HOOK_PID" 2>/dev/null || true
+			exit 137
+		fi
+		break
+	fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$work/fake-git/git"
+scan_log="$work/scan-calls.log"
+kill_hook() { # SESSION NOW EVENT [SOURCE]
+	(
+		payload=$(printf '{"cwd":"%s","session_id":"%s","hook_event_name":"%s","source":"%s"}' \
+			"$work/repo" "$1" "$3" "${4:-}")
+		exec env "PATH=$work/fake-git:$PATH" "SCAN_LOG=$scan_log" "REPO_AWARENESS_NOW=$2" \
+			"TEST_HOOK_PID=$BASHPID" "$root/bin/repo-awareness" --harness codex <<< "$payload"
+	)
+}
+# Case 1: First-ever scan killed mid-collect (no prior state.sample).
+: > "$scan_log"
+KILL_ON_SCAN=1 kill_hook killed-first 30000 PostToolUse >/dev/null 2>&1; status=$?
+check test "$status" -ne 0
+check test "$(wc -l < "$scan_log")" -eq 1
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-first 30005 PostToolUse)" = ''
+check test "$(wc -l < "$scan_log")" -eq 1
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-first 30029 PostToolUse)" = ''
+check test "$(wc -l < "$scan_log")" -eq 1
+# Compaction during backoff must still back off and preserve the pending compaction trigger.
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-first 30010 SessionStart compact)" = ''
+check test "$(wc -l < "$scan_log")" -eq 1
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-first 30030 PostToolUse)
+check test "$(wc -l < "$scan_log")" -eq 2
+check test -n "$out"
+
+# Case 2: Deadline-due scan (now >= deadline) killed mid-collect must still back off 30s.
+: > "$scan_log"
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-deadline 40000 PostToolUse)
+check test -n "$out"
+check test "$(wc -l < "$scan_log")" -eq 1
+KILL_ON_SCAN=1 REPO_DIRTY_LINES=1 kill_hook killed-deadline 43600 PostToolUse >/dev/null 2>&1; status=$?
+check test "$status" -ne 0
+check test "$(wc -l < "$scan_log")" -eq 2
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-deadline 43605 PostToolUse)" = ''
+check test "$(wc -l < "$scan_log")" -eq 2
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-deadline 43630 PostToolUse)
+check test "$(wc -l < "$scan_log")" -eq 3
+check test -n "$out"
+
+# Case 3: Clock moving backwards must not wedge the kill backoff.
+: > "$scan_log"
+KILL_ON_SCAN=1 kill_hook killed-clock 50000 PostToolUse >/dev/null 2>&1
+check test "$(wc -l < "$scan_log")" -eq 1
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-clock 49990 PostToolUse)
+check test "$(wc -l < "$scan_log")" -eq 2
+check test -n "$out"
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

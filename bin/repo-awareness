@@ -287,10 +287,16 @@ local function repository_context()
 	if marker then state.compacted=true; save(); close(); return nil end
 	local force=compact_start or state.compacted
 	if grok_prompt then close(); return nil end
+	-- Back off for 30s if the previous scan was killed before saving (e.g. a hook timeout).
+	if state.attempt_at and now>=state.attempt_at and now-state.attempt_at<30 then
+		if compact_start and not state.compacted then state.compacted=true; save() end
+		close(); return nil
+	end
 	local previous_drift_interval=state.drift_interval or 3600
 	local deadline=math.min((state.dirty_at or math.huge)+interval,(state.drift_at or math.huge)+previous_drift_interval)
 	if not force and now<deadline and state.sample and now-(state.sample_at or 0)<30 and now>=(state.sample_at or 0) then close(); return nil end
-	local s=collect(); state.sample=s; state.sample_at=now
+	state.attempt_at=now; save()
+	local s=collect(); state.attempt_at=nil; state.sample=s; state.sample_at=now
 	local function due(name,active,seconds)
 		if not active then state[name]=nil; return false end
 		if not state[name] or now-state[name]>=seconds or now<state[name] then return true end
@@ -317,10 +323,15 @@ local function host_context()
 	if marker then state.compacted=true; save(); close(); return nil end
 	if grok_prompt then close(); return nil end
 	local force=compact_start or state.compacted
+	if state.attempt_at and now>=state.attempt_at and now-state.attempt_at<30 then
+		if compact_start and not state.compacted then state.compacted=true; save() end
+		close(); return nil
+	end
 	local wait=state.warned_at and host_interval or 600
 	local checked=state.checked_at
 	if not force and checked and now>=checked and now-checked<wait then close(); return nil end
-	local found=host_drift(now); state.checked_at=now; state.compacted=nil
+	state.attempt_at=now; save()
+	local found=host_drift(now); state.attempt_at=nil; state.checked_at=now; state.compacted=nil
 	local text
 	if #found==0 then state.warned_at=nil else text=host_message(found); state.warned_at=now end
 	save(); close()

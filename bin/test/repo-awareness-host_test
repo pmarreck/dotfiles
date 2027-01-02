@@ -133,5 +133,45 @@ inside=$(hook $((base + 80000)) PostToolUse '' codex "$work/project")
 check test "${inside#*Host configuration drift}" != "$inside"
 check test "${inside#*Git checkpoint}" = "$inside"
 
+# A host-drift scan killed mid-run must back off for 30s before retrying.
+real_git="$(git --exec-path)/git"
+[ -x "$real_git" ] || real_git=$(command -v git)
+mkdir -p "$work/fake-git"
+cat > "$work/fake-git/git" <<EOF
+#!$BASH
+for a in "\$@"; do
+	if [ "\$a" = rev-list ]; then
+		printf 'host-scan\n' >> "\$HOST_SCAN_LOG"
+		if [ "\${KILL_ON_HOST_SCAN:-0}" = 1 ] && [ -n "\${TEST_HOOK_PID:-}" ]; then
+			kill -KILL "\$TEST_HOOK_PID" 2>/dev/null || true
+			exit 137
+		fi
+		break
+	fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$work/fake-git/git"
+host_scan_log="$work/host-scan-calls.log"
+kill_host_hook() { # NOW EVENT [SOURCE]
+	(
+		payload=$(printf '{"cwd":"%s","session_id":"killed-host","hook_event_name":"%s","source":"%s"}' \
+			"$work/plain" "$2" "${3:-}")
+		exec env "PATH=$work/fake-git:$PATH" "HOST_SCAN_LOG=$host_scan_log" "REPO_AWARENESS_NOW=$1" \
+			"TEST_HOOK_PID=$BASHPID" "$root/bin/repo-awareness" --harness codex <<< "$payload"
+	)
+}
+: > "$host_scan_log"
+KILL_ON_HOST_SCAN=1 kill_host_hook $((base + 90000)) PostToolUse >/dev/null 2>&1; status=$?
+check test "$status" -ne 0
+check test "$(wc -l < "$host_scan_log")" -eq 1
+check test "$(kill_host_hook $((base + 90005)) PostToolUse)" = ''
+check test "$(wc -l < "$host_scan_log")" -eq 1
+check test "$(kill_host_hook $((base + 90010)) SessionStart compact)" = ''
+check test "$(wc -l < "$host_scan_log")" -eq 1
+recovered=$(kill_host_hook $((base + 90030)) PostToolUse | jq -r '.hookSpecificOutput.additionalContext // empty')
+check test "$(wc -l < "$host_scan_log")" -gt 1
+check test "${recovered#*Host configuration drift}" != "$recovered"
+
 if (( failures )); then printf '%d/%d repo-awareness host checks failed\n' "$failures" "$tests" >&2; exit 1; fi
 printf 'All %d repo-awareness host checks passed\n' "$tests"
