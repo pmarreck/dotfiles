@@ -380,5 +380,40 @@ check test "$(jq -r '.changed_lines' <<< "$data")" = 10
 check test "$(jq -r '.staged_lines' <<< "$data")" = 6
 check grep -Fq -- 'untracked-dir/' "$git_log"
 
+# More untracked directories than one pathspec list holds: list the whole tree
+# once, and do not count the loose untracked files a second time.
+crowd="$work/crowd-repo"
+git init -qb main "$crowd" || exit 1
+git -C "$crowd" config user.name Test
+git -C "$crowd" config user.email test@example.invalid
+git -C "$crowd" config core.hooksPath /dev/null
+printf 'line1\n' > "$crowd/tracked.lua"
+git -C "$crowd" add tracked.lua
+git -C "$crowd" commit -qm init > "$work/commit.log" 2>&1 || { cat "$work/commit.log" >&2; exit 1; }
+for ((n = 1; n <= 65; n++)); do
+	mkdir "$crowd/dir-$n"; printf 'd\n' > "$crowd/dir-$n/file.lua"
+done
+printf 'l1\nl2\n' > "$crowd/loose.lua"
+check test "$("$root/bin/repo-awareness" --json --repo "$crowd" | jq -r .added)" = 67
+
+# An upstream whose remote-tracking ref is gone is unusable, not "cached".
+git -C "$crowd" update-ref refs/remotes/origin/main HEAD
+git -C "$crowd" config remote.origin.url "$work/nowhere.git"
+git -C "$crowd" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git -C "$crowd" config branch.main.remote origin
+git -C "$crowd" config branch.main.merge refs/heads/main
+check test "$("$root/bin/repo-awareness" --json --repo "$crowd" | jq -c '[.upstream, .ahead, .behind]')" = '["origin/main",0,0]'
+
+# A failed status is incomplete, but it must not invent a detached HEAD or lose
+# the upstream that Git can still report.
+cp "$crowd/.git/index" "$work/crowd-index"
+printf 'junk' > "$crowd/.git/index"
+check test "$("$root/bin/repo-awareness" --json --repo "$crowd" 2>/dev/null |
+	jq -c '[.incomplete, .detached, .branch, .upstream, .ahead, .behind]')" = '[true,false,"main","origin/main",0,0]'
+cp "$work/crowd-index" "$crowd/.git/index"
+
+git -C "$crowd" update-ref -d refs/remotes/origin/main
+check test "$("$root/bin/repo-awareness" --json --repo "$crowd" | jq -c '[.upstream, .ahead, .behind]')" = '[null,null,null]'
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

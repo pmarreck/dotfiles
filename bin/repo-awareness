@@ -273,6 +273,13 @@ local function collect()
 	local status_out=git(root,'--no-optional-locks -c core.fsmonitor=false status --porcelain=v2 --branch -z --untracked-files=normal')
 	if not status_out then
 		s.incomplete=true; s.changed_lines=0; s.pending_lines=0
+		-- The index may be unreadable while refs are fine: still report the branch.
+		s.branch=trim(git(root,'symbolic-ref --quiet --short HEAD')); s.detached=not s.branch
+		s.upstream=trim(git(root,"rev-parse --abbrev-ref --symbolic-full-name '@{u}'"))
+		if s.upstream then
+			local b,a=(git(root,'rev-list --left-right --count '..quote(s.upstream..'...HEAD')) or ''):match('(%d+)%s+(%d+)')
+			s.behind=tonumber(b); s.ahead=tonumber(a)
+		end
 		return s
 	end
 	local entries={}
@@ -318,6 +325,9 @@ local function collect()
 			else untracked_files[#untracked_files+1]=p end
 		end
 	end
+	-- Status names a configured upstream even when its ref is gone, but then
+	-- omits branch.ab. Such an upstream cannot be compared, so it is unusable.
+	if not s.ahead then s.upstream=nil end
 	s.incomplete=false
 	if has_head and (has_staged or has_worktree) then
 		local diff=diff_numstat('HEAD', head_paths)
@@ -337,6 +347,8 @@ local function collect()
 		if #untracked_dirs<=64 then
 			expanded=git(root,'--literal-pathspecs ls-files --others --exclude-standard -z -- '..join_quoted(untracked_dirs))
 		else
+			-- This lists the loose untracked files again, so start over.
+			untracked_files={}
 			expanded=git(root,'ls-files --others --exclude-standard -z')
 		end
 		if not expanded then s.incomplete=true
