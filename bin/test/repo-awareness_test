@@ -245,8 +245,11 @@ real_git="$(git --exec-path)/git"
 mkdir -p "$work/fake-git"
 cat > "$work/fake-git/git" <<EOF
 #!$BASH
+if [ -n "\${GIT_CALL_LOG:-}" ]; then
+	printf '%s\n' "\$*" >> "\$GIT_CALL_LOG"
+fi
 for a in "\$@"; do
-	if [ "\$a" = ls-files ]; then
+	if [ "\$a" = status ] || [ "\$a" = ls-files ]; then
 		printf 'scan\n' >> "\$SCAN_LOG"
 		if [ "\${KILL_ON_SCAN:-0}" = 1 ] && [ -n "\${TEST_HOOK_PID:-}" ]; then
 			kill -KILL "\$TEST_HOOK_PID" 2>/dev/null || true
@@ -318,6 +321,64 @@ out=$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60130 PostToolUse)
 check test -n "$out"
 # It is delivered once.
 check test "$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60170 PostToolUse)" = ''
+
+# Performance contract: collect() must use status --porcelain=v2 --untracked-files=normal
+# (which honors core.untrackedCache) instead of full-tree ls-files, avoid git hash-object,
+# skip git diff on clean repos, and avoid git config/hash-object on throttled PostToolUse.
+perf_repo="$work/perf-repo"
+git init -qb main "$perf_repo" || exit 1
+git -C "$perf_repo" config user.name Test
+git -C "$perf_repo" config user.email test@example.invalid
+git -C "$perf_repo" config core.hooksPath /dev/null
+printf '*.ignored\n' > "$perf_repo/.gitignore"
+printf 'line1\nline2\n' > "$perf_repo/tracked.lua"
+git -C "$perf_repo" add .gitignore tracked.lua
+git -C "$perf_repo" commit -qm init > "$work/commit.log" 2>&1 || { cat "$work/commit.log" >&2; exit 1; }
+git_log="$work/git-calls.log"
+perf_hook() { # NOW
+	(
+		payload=$(printf '{"cwd":"%s","session_id":"perf-sess","hook_event_name":"PostToolUse"}' "$perf_repo")
+		exec env "PATH=$work/fake-git:$PATH" "SCAN_LOG=$scan_log" "GIT_CALL_LOG=$git_log" \
+			"REPO_AWARENESS_NOW=$1" "$root/bin/repo-awareness" --harness codex <<< "$payload"
+	)
+}
+# Clean repo scan: uses status --porcelain=v2 --untracked-files=normal, no ls-files, no diff, no hash-object.
+: > "$git_log"; : > "$scan_log"
+perf_hook 70000 >/dev/null
+check grep -Fq -- '--porcelain=v2' "$git_log"
+check grep -Fq -- '--untracked-files=normal' "$git_log"
+check test "$(grep -Fc 'ls-files' "$git_log")" -eq 0
+check test "$(grep -Fc 'hash-object' "$git_log")" -eq 0
+check test "$(grep -Fc ' diff ' "$git_log")" -eq 0
+# State file key matches git hash-object --stdin byte-for-byte.
+perf_top=$(cd "$perf_repo" && pwd -P)
+expected_key=$(printf 'perf-sess\n%s' "$perf_top" | "$real_git" hash-object --stdin)
+check test -f "$XDG_STATE_HOME/repo-awareness/$expected_key"
+# Throttled PostToolUse (5s later): at most 1 git call (rev-parse), no config, no hash-object, no status.
+: > "$git_log"
+perf_hook 70005 >/dev/null
+check test "$(wc -l < "$git_log")" -le 1
+check test "$(grep -Fc 'config' "$git_log")" -eq 0
+check test "$(grep -Fc 'hash-object' "$git_log")" -eq 0
+check test "$(grep -Fc 'status' "$git_log")" -eq 0
+
+# Untracked subdirectories still expand unignored files while skipping ignored files,
+# and scoped diff handles glob-like filenames and staged renames accurately.
+mkdir -p "$perf_repo/untracked-dir/nested"
+printf 'u1\nu2\nu3\n' > "$perf_repo/untracked-dir/nested/new.lua"
+printf 'skip1\nskip2\n' > "$perf_repo/untracked-dir/nested/skip.ignored"
+printf 's1\ns2\n' > "$perf_repo/a[1].lua"
+git -C "$perf_repo" add 'a[1].lua'
+git -C "$perf_repo" mv tracked.lua renamed.lua
+printf 'line3\n' >> "$perf_repo/renamed.lua"
+: > "$git_log"
+data=$(env "PATH=$work/fake-git:$PATH" "SCAN_LOG=$scan_log" "GIT_CALL_LOG=$git_log" \
+	"$root/bin/repo-awareness" --json --repo "$perf_repo")
+# tracked.lua deleted (-2) + renamed.lua added (+3) + a[1].lua (+2) + new.lua (+3) = +8/-2 => 10 changed_lines
+# staged: tracked.lua (-2) + renamed.lua (+2) + a[1].lua (+2) = 6 staged_lines
+check test "$(jq -r '.changed_lines' <<< "$data")" = 10
+check test "$(jq -r '.staged_lines' <<< "$data")" = 6
+check grep -Fq -- 'untracked-dir/' "$git_log"
 
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

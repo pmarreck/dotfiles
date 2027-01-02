@@ -93,8 +93,57 @@ if not has_json then
 	io.stderr:write('repo-awareness: no LuaJIT with lua-cjson found on PATH or in '..candidates..'\n')
 	os.exit(1)
 end
+local bit = require('bit')
+local has_lfs, lfs = pcall(require, 'lfs')
 local ffi = require('ffi')
 ffi.cdef[=[int open(const char*, int, ...); int close(int); int flock(int,int); int getpid(void);]=]
+local function u32(x) return x < 0 and x + 4294967296 or x end
+-- Matches `git hash-object --stdin` without spawning a subprocess.
+local function blob_sha1(data)
+	local msg = 'blob ' .. tostring(#data) .. '\0' .. data
+	local len = #msg
+	local pad = (55 - (len % 64)) % 64
+	local bits = len * 8
+	local hi = math.floor(bits / 4294967296)
+	local lo = bits % 4294967296
+	local function be32(n)
+		return string.char(
+			math.floor(n / 16777216) % 256,
+			math.floor(n / 65536) % 256,
+			math.floor(n / 256) % 256,
+			n % 256
+		)
+	end
+	msg = msg .. '\128' .. string.rep('\0', pad) .. be32(hi) .. be32(lo)
+	local h0, h1, h2, h3, h4 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0
+	local band, bor, bxor, bnot, rol, tobit = bit.band, bit.bor, bit.bxor, bit.bnot, bit.rol, bit.tobit
+	local w = {}
+	for off = 1, #msg, 64 do
+		for j = 0, 15 do
+			local b1, b2, b3, b4 = msg:byte(off + j * 4, off + j * 4 + 3)
+			w[j] = tobit(b1 * 16777216 + b2 * 65536 + b3 * 256 + b4)
+		end
+		for j = 16, 79 do
+			w[j] = rol(bxor(w[j - 3], w[j - 8], w[j - 14], w[j - 16]), 1)
+		end
+		local a, b, c, d, e = h0, h1, h2, h3, h4
+		for j = 0, 79 do
+			local f, k
+			if j < 20 then f = bor(band(b, c), band(bnot(b), d)); k = 0x5a827999
+			elseif j < 40 then f = bxor(b, c, d); k = 0x6ed9eba1
+			elseif j < 60 then f = bor(band(b, c), band(b, d), band(c, d)); k = 0x8f1bbcdc
+			else f = bxor(b, c, d); k = 0xca62c1d6 end
+			local t = tobit(rol(a, 5) + f + e + k + w[j])
+			e = d; d = c; c = rol(b, 30); b = a; a = t
+		end
+		h0 = tobit(h0 + a); h1 = tobit(h1 + b); h2 = tobit(h2 + c); h3 = tobit(h3 + d); h4 = tobit(h4 + e)
+	end
+	return string.format('%08x%08x%08x%08x%08x', u32(h0), u32(h1), u32(h2), u32(h3), u32(h4))
+end
+local function is_regular_file(full)
+	if has_lfs then return lfs.symlinkattributes(full, 'mode') == 'file' end
+	return run('test -f '..quote(full)..' && test ! -L '..quote(full)..' && printf yes') ~= nil
+end
 local function env_count(name, default)
 	local n=tonumber(os.getenv(name)); if n and n>=1 and n==math.floor(n) then return n end
 	return default
@@ -186,35 +235,119 @@ if mode=='hook' then
 end
 -- Outside a repository the hook still reports host configuration drift.
 local root=trim(git(repo,'rev-parse --show-toplevel')); if not root and mode~='hook' then os.exit(0) end
-local function setting(env, key, default)
-	local v=os.getenv(env) or (root and trim(git(root,'config --get '..key)))
-	local n=tonumber(v); if n and n>=1 and n==math.floor(n) then return n end
-	return default
-end
-local threshold=setting('REPO_DIRTY_LINES','repoAwareness.dirtyLines',500)
-local interval=setting('REPO_DIRTY_INTERVAL','repoAwareness.dirtyInterval',3600)
-local function collect()
-	local s={added=0,removed=0,binary_files=0,untracked_unmeasured=0,threshold=threshold}
-	s.branch=trim(git(root,'symbolic-ref --quiet --short HEAD')); s.detached=not s.branch
-	s.upstream=trim(git(root,"rev-parse --abbrev-ref --symbolic-full-name '@{u}'"))
-	if s.upstream then
-		local b,a=(git(root,'rev-list --left-right --count '..quote(s.upstream..'...HEAD')) or ''):match('(%d+)%s+(%d+)')
-		s.behind=tonumber(b); s.ahead=tonumber(a)
+local threshold,interval
+local function ensure_settings()
+	if threshold then return end
+	local ev_t,ev_i=os.getenv('REPO_DIRTY_LINES'),os.getenv('REPO_DIRTY_INTERVAL')
+	local cfg={}
+	if root and (not ev_t or not ev_i) then
+		local out=git(root,"config --get-regexp '^repoawareness\\.(dirtylines|dirtyinterval)$'")
+		for line in (out or ''):gmatch('[^\r\n]+') do
+			local k,v=line:match('^(%S+)%s+(.*)$')
+			if k then cfg[k:lower()]=v end
+		end
 	end
-	local has_head=git(root,'rev-parse --verify HEAD')~=nil
-	local diff=has_head and git(root,numstat..'HEAD --') or ''
-	s.incomplete=diff==nil
-	s.added,s.removed,s.binary_files=counts(diff)
-	local staged=git(root,numstat..'--cached --')
-	local sa,sr=counts(staged); s.staged_lines=sa+sr
-	if not staged then s.incomplete=true end
-	local untracked=git(root,'ls-files --others --exclude-standard -z'..(has_head and '' or ' --cached --deduplicate'))
-	if not untracked then s.incomplete=true end
+	local function parse(v,default)
+		local n=tonumber(v); if n and n>=1 and n==math.floor(n) then return n end
+		return default
+	end
+	threshold=parse(ev_t or cfg['repoawareness.dirtylines'],500)
+	interval=parse(ev_i or cfg['repoawareness.dirtyinterval'],3600)
+end
+local function join_quoted(paths)
+	local out={}
+	for k=1,#paths do out[k]=quote(paths[k]) end
+	return table.concat(out,' ')
+end
+local function diff_numstat(base_args, paths)
+	if paths and #paths>0 and #paths<=64 then
+		return git(root,'--literal-pathspecs '..numstat..base_args..' -- '..join_quoted(paths))
+	end
+	return git(root,numstat..base_args..' --')
+end
+local function collect()
+	ensure_settings()
+	local s={added=0,removed=0,staged_lines=0,binary_files=0,untracked_unmeasured=0,threshold=threshold,detached=true}
+	-- One status --porcelain=v2 --untracked-files=normal call honors core.untrackedCache
+	-- and core.preloadIndex, avoiding full-tree untracked walks on large repositories.
+	local status_out=git(root,'--no-optional-locks -c core.fsmonitor=false status --porcelain=v2 --branch -z --untracked-files=normal')
+	if not status_out then
+		s.incomplete=true; s.changed_lines=0; s.pending_lines=0
+		return s
+	end
+	local entries={}
+	for part in status_out:gmatch('([^%z]+)%z') do entries[#entries+1]=part end
+	local has_head=true
+	local has_staged,has_worktree=false,false
+	local head_paths,staged_paths,head_seen,staged_seen={},{},{},{}
+	local untracked_files,untracked_dirs={},{}
+	local function add_path(list,seen,p)
+		if p and p~='' and not seen[p] then seen[p]=true; list[#list+1]=p end
+	end
+	local idx=1
+	while idx<=#entries do
+		local rec=entries[idx]; idx=idx+1
+		local tag=rec:sub(1,2)
+		if tag=='# ' then
+			if rec=='# branch.oid (initial)' then has_head=false
+			elseif rec=='# branch.head (detached)' then s.branch=nil; s.detached=true
+			elseif rec:sub(1,14)=='# branch.head ' then s.branch=rec:sub(15); s.detached=false
+			elseif rec:sub(1,18)=='# branch.upstream ' then s.upstream=rec:sub(19)
+			elseif rec:sub(1,12)=='# branch.ab ' then
+				local a,b=rec:match('^# branch%.ab %+(%d+) %-(%d+)$')
+				s.ahead=tonumber(a); s.behind=tonumber(b)
+			end
+		elseif tag=='1 ' then
+			local x,y,p=rec:match('^1 (.)(.) %S+ %S+ %S+ %S+ %S+ %S+ (.*)$')
+			if x and x~='.' then has_staged=true; add_path(staged_paths,staged_seen,p) end
+			if y and y~='.' then has_worktree=true end
+			if (x and x~='.') or (y and y~='.') then add_path(head_paths,head_seen,p) end
+		elseif tag=='2 ' then
+			local x,y,p=rec:match('^2 (.)(.) %S+ %S+ %S+ %S+ %S+ %S+ %S+ (.*)$')
+			local orig=entries[idx]; idx=idx+1
+			if x and x~='.' then has_staged=true; add_path(staged_paths,staged_seen,p); add_path(staged_paths,staged_seen,orig) end
+			if y and y~='.' then has_worktree=true end
+			add_path(head_paths,head_seen,p); add_path(head_paths,head_seen,orig)
+		elseif tag=='u ' then
+			local p=rec:match('^u %S+ %S+ %S+ %S+ %S+ %S+ %S+ %S+ %S+ (.*)$')
+			has_staged=true; has_worktree=true
+			add_path(staged_paths,staged_seen,p); add_path(head_paths,head_seen,p)
+		elseif tag=='? ' then
+			local p=rec:sub(3)
+			if p:sub(-1)=='/' then untracked_dirs[#untracked_dirs+1]=p
+			else untracked_files[#untracked_files+1]=p end
+		end
+	end
+	s.incomplete=false
+	if has_head and (has_staged or has_worktree) then
+		local diff=diff_numstat('HEAD', head_paths)
+		if not diff then s.incomplete=true else s.added,s.removed,s.binary_files=counts(diff) end
+	end
+	if has_staged then
+		local staged=diff_numstat('--cached', staged_paths)
+		if not staged then s.incomplete=true else local sa,sr=counts(staged); s.staged_lines=sa+sr end
+	end
+	if not has_head then
+		untracked_files={}
+		local unborn=git(root,'ls-files --others --exclude-standard -z --cached --deduplicate')
+		if not unborn then s.incomplete=true
+		else for p in unborn:gmatch('([^%z]+)%z') do untracked_files[#untracked_files+1]=p end end
+	elseif #untracked_dirs>0 then
+		local expanded
+		if #untracked_dirs<=64 then
+			expanded=git(root,'--literal-pathspecs ls-files --others --exclude-standard -z -- '..join_quoted(untracked_dirs))
+		else
+			expanded=git(root,'ls-files --others --exclude-standard -z')
+		end
+		if not expanded then s.incomplete=true
+		else for p in expanded:gmatch('([^%z]+)%z') do untracked_files[#untracked_files+1]=p end end
+	end
 	local budget=4*1024*1024
-	for path in (untracked or ''):gmatch('([^%z]+)%z') do
+	for k=1,#untracked_files do
+		local path=untracked_files[k]
 		if not docs(path) then
 			-- Never follow an untracked symlink into arbitrary user data or a device.
-			local safe=run('test -f '..quote(root..'/'..path)..' && test ! -L '..quote(root..'/'..path)..' && printf yes')
+			local safe=is_regular_file(root..'/'..path)
 			local f=safe and budget>0 and io.open(root..'/'..path,'rb')
 			if f then
 				local data=f:read(budget+1) or ''; f:close()
@@ -269,7 +402,7 @@ local compact_start=event=='SessionStart' and input.source=='compact'
 local grok_prompt=harness=='grok' and event~='PostToolUse' and event~='PreToolUse'
 -- One locked JSON state file per session and subject (a repository root, or the host).
 local function open_state(subject)
-	local key=trim(run('printf %s '..quote(session..'\n'..subject)..' | git hash-object --stdin')); if not key then return nil end
+	local key=blob_sha1(session..'\n'..subject)
 	local path=directory..'/'..key
 	local fd=ffi.C.open(path..'.lock',2+(jit.os=='OSX' and 512 or 64),ffi.cast('int',384))
 	if fd<0 then return nil end
@@ -293,7 +426,9 @@ local function repository_context()
 		close(); return nil
 	end
 	local previous_drift_interval=state.drift_interval or 3600
-	local deadline=math.min((state.dirty_at or math.huge)+interval,(state.drift_at or math.huge)+previous_drift_interval)
+	local dirty_deadline=math.huge
+	if state.dirty_at then ensure_settings(); dirty_deadline=state.dirty_at+interval end
+	local deadline=math.min(dirty_deadline,(state.drift_at or math.huge)+previous_drift_interval)
 	if not force and now<deadline and state.sample and now-(state.sample_at or 0)<30 and now>=(state.sample_at or 0) then close(); return nil end
 	-- Record a compaction first, so a killed scan still owes its checkpoint.
 	if compact_start then state.compacted=true end
