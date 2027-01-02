@@ -305,5 +305,19 @@ out=$(REPO_DIRTY_LINES=1 kill_hook killed-clock 49990 PostToolUse)
 check test "$(wc -l < "$scan_log")" -eq 2
 check test -n "$out"
 
+# Case 4: A compaction scan killed mid-collect still owes its checkpoint, even
+# though the ordinary reminder is not due again yet.
+: > "$scan_log"
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60000 PostToolUse)
+check test -n "$out"
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60040 PostToolUse)" = ''
+KILL_ON_SCAN=1 REPO_DIRTY_LINES=1 kill_hook killed-compact 60100 SessionStart compact >/dev/null 2>&1; status=$?
+check test "$status" -ne 0
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60105 PostToolUse)" = ''
+out=$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60130 PostToolUse)
+check test -n "$out"
+# It is delivered once.
+check test "$(REPO_DIRTY_LINES=1 kill_hook killed-compact 60170 PostToolUse)" = ''
+
 printf '%s checks, %s failures\n' "$tests" "$failures"
 test "$failures" -eq 0

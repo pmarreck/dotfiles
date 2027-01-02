@@ -295,6 +295,8 @@ local function repository_context()
 	local previous_drift_interval=state.drift_interval or 3600
 	local deadline=math.min((state.dirty_at or math.huge)+interval,(state.drift_at or math.huge)+previous_drift_interval)
 	if not force and now<deadline and state.sample and now-(state.sample_at or 0)<30 and now>=(state.sample_at or 0) then close(); return nil end
+	-- Record a compaction first, so a killed scan still owes its checkpoint.
+	if compact_start then state.compacted=true end
 	state.attempt_at=now; save()
 	local s=collect(); state.attempt_at=nil; state.sample=s; state.sample_at=now
 	local function due(name,active,seconds)
@@ -330,6 +332,8 @@ local function host_context()
 	local wait=state.warned_at and host_interval or 600
 	local checked=state.checked_at
 	if not force and checked and now>=checked and now-checked<wait then close(); return nil end
+	-- Record a compaction first, so a killed scan still owes its checkpoint.
+	if compact_start then state.compacted=true end
 	state.attempt_at=now; save()
 	local found=host_drift(now); state.attempt_at=nil; state.checked_at=now; state.compacted=nil
 	local text

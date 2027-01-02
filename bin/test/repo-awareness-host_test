@@ -173,5 +173,14 @@ recovered=$(kill_host_hook $((base + 90030)) PostToolUse | jq -r '.hookSpecificO
 check test "$(wc -l < "$host_scan_log")" -gt 1
 check test "${recovered#*Host configuration drift}" != "$recovered"
 
+# A compaction scan killed mid-run still owes its warning, although the ordinary
+# warning interval has not passed.
+KILL_ON_HOST_SCAN=1 kill_host_hook $((base + 90100)) SessionStart compact >/dev/null 2>&1; status=$?
+check test "$status" -ne 0
+check test "$(kill_host_hook $((base + 90105)) PostToolUse)" = ''
+recovered=$(kill_host_hook $((base + 90130)) PostToolUse)
+check test "${recovered#*Host configuration drift}" != "$recovered"
+check test "$(kill_host_hook $((base + 90170)) PostToolUse)" = ''
+
 if (( failures )); then printf '%d/%d repo-awareness host checks failed\n' "$failures" "$tests" >&2; exit 1; fi
 printf 'All %d repo-awareness host checks passed\n' "$tests"
